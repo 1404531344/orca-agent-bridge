@@ -14,6 +14,7 @@ Orca  ──stdio ndJSON(ACP)──▶  *_acp.py  ──CDP(127.0.0.1)──▶ 
 
 | 目录 | 内容 |
 | --- | --- |
+| `install.ps1` | 一键安装 / 修复 / 体检（`-DryRun` `-Doctor` `-SkipOrca`） |
 | `doubao/` | 豆包桥：ACP 服务、CDP 问答器、模型切换器、C# stdio 垫片 |
 | `workbuddy/` | WorkBuddy 桥：ACP 服务（本地 CDP 模式 + 旧 HTTP 网关模式）、CDP 问答器、模型切换器 |
 | `orca/` | 给 Orca 打补丁用的一组脚本（重打包 asar、修 unpacked 头、各功能补丁） |
@@ -30,7 +31,49 @@ Orca  ──stdio ndJSON(ACP)──▶  *_acp.py  ──CDP(127.0.0.1)──▶ 
 | 切模型是否真的生效 | 是（写回应用） | 是（写回应用） |
 | 权限模式 | 每次询问 / 完全访问 | 每次询问 / 完全访问 |
 
-## 安装
+## 安装（一条命令）
+
+```powershell
+git clone https://github.com/1404531344/orca-agent-bridge.git
+cd orca-agent-bridge
+pwsh -File .\install.ps1
+```
+
+就这样。脚本会自己做完下面这些事，并且是幂等的——重跑只补没做的部分：
+
+| 阶段 | 做什么 |
+| --- | --- |
+| 探测 | Python / Node / csc / Orca / 豆包 / WorkBuddy 的实际路径 |
+| 部署 | 把桥脚本按实际路径改写后放到 `D:\Tools\{doubao-agent,db\v2,wb-agent,wb,orca}` |
+| 垫片 | 编译 `doubao.exe`、`codebuddy.exe` 到 `%APPDATA%\npm`，并生成 `codebuddy.cmd` |
+| 参数 | 设 `WORKBUDDY_REMOTE_DEBUGGING_PORT=9223` 并广播环境块变更 |
+| 补丁 | 解包 Orca 的 `app.asar` → 打补丁 → 重打包 → 修 unpacked 头 → 重启 Orca |
+| 自检 | 探 9222 / 9223、跑两个桥的 `--version` |
+
+常用开关：
+
+```powershell
+.\install.ps1 -DryRun       # 只报告要做什么，不落盘、不杀进程
+.\install.ps1 -Doctor       # 只体检
+.\install.ps1 -SkipOrca     # 不碰 Orca（只装桥和垫片）
+.\install.ps1 -NoRestart    # 打完补丁不自动重启 Orca
+.\install.ps1 -DeployRoot E:\Tools   # 换部署位置
+```
+
+补丁是按**内容特征**定位的，不依赖 Orca 文件名里的哈希，所以 Orca 小版本升级后直接重跑即可；大版本若改写了锚点，脚本会报 `[FAIL]` 且**不动** Orca，不会留下半截状态。
+
+### 装完之后
+
+打开 Orca → 新建 bot → 智能体下拉选「豆包」或「WorkBuddy」。模型下拉会跟着应用里真实显示的模型走。
+
+两个应用必须先各启动一次并且已登录；豆包用 `start_doubao_cdp.bat` 启动（带 9222），WorkBuddy 直接启动即可（环境变量已固化 9223）。
+
+---
+
+## 手动安装（分步版，排查时用）
+
+<details>
+<summary>展开查看原始 6 步流程</summary>
 
 ### 0. 前置
 
@@ -85,14 +128,18 @@ WorkBuddy 另外需要 `codebuddy.cmd`（Orca 实际会走它）：把 `--acp` /
 ### 4. 给 Orca 打补丁
 
 ```powershell
-python orca\patch_doubao_models.py      # 豆包：把 modelDiscovery 从 unavailable 改成 session
-python orca\patch_wb_models.py          # WorkBuddy：同上
-python orca\repack_asar.py              # 重新打包 app.asar
-python orca\fix_unpacked_header.py      # 修 unpacked 头（改了 unpacked 文件才需要）
-powershell -File orca\restart-orca.ps1  # 重启 Orca
+python orca\extract_asar.py                              # 解包 app.asar（首次）
+python orca\patch_orca.py                                # 全部补丁，按内容定位
+python orca\repack_asar.py                               # 重新打包 app.asar
+python orca\fix_unpacked_header.py                       # 同步 unpacked 条目的 integrity
+pwsh -File orca\restart-orca.ps1                         # 重启 Orca
 ```
 
-`orca/` 里的脚本默认按 `%LOCALAPPDATA%\Programs\orca` 和 `D:\Tools\orca\asar_packed` 布局写，换机器要改顶部常量。
+> `patch_doubao_*.py` / `patch_wb_models.py` / `patch_renderer_doubao.py` / `patch_locale_workbuddy.py` 是这一轮开发时的原始补丁，已被 `patch_orca.py` 合并并改成内容定位，保留作历史参考。
+
+`orca/` 里的脚本默认按 `%LOCALAPPDATA%\Programs\orca` 和 `D:\Tools\orca\asar_packed` 布局写，换机器改顶部常量或直接用 `install.ps1`。
+
+</details>
 
 ## 关键设计
 

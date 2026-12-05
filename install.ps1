@@ -1,0 +1,406 @@
+#requires -Version 7.0
+<#
+.SYNOPSIS
+    orca-agent-bridge 一键安装 / 修复。
+
+.DESCRIPTION
+    把「豆包」「WorkBuddy」接成 Orca 原生聊天智能体的全部手工步骤收成一条命令：
+
+      1. 探测环境（Python / Node / csc / Orca / 豆包 / WorkBuddy）
+      2. 部署桥脚本并按实际路径改写
+      3. 编译 stdio 垫片到 %APPDATA%\npm
+      4. 设置 WorkBuddy 调试端口环境变量
+      5. 给 Orca 打补丁（解包 → 补丁 → 重打包 → 修 unpacked 头）
+      6. 重启 Orca
+      7. 自检
+
+    幂等：已经打过补丁的部分会 skip；Orca 无需改动时不会重启它。
+
+.EXAMPLE
+    .\install.ps1
+    默认装到 D:\Tools，全自动。
+
+.EXAMPLE
+    .\install.ps1 -DryRun
+    只探测和报告要做什么，不写任何文件、不杀进程。
+
+.EXAMPLE
+    .\install.ps1 -Doctor
+    只体检，不安装。
+#>
+[CmdletBinding()]
+param(
+    [string]$DeployRoot = 'D:\Tools',
+    [switch]$SkipDoubao,
+    [switch]$SkipWorkBuddy,
+    [switch]$SkipOrca,
+    [switch]$NoRestart,
+    [switch]$DryRun,
+    [switch]$Doctor
+)
+
+$ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue'
+$script:Fail = 0
+$script:Warn = 0
+$script:Repo = $PSScriptRoot
+$stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+
+function Step($t) { Write-Host ""; Write-Host "== $t ==" -ForegroundColor Cyan }
+function Ok($t)   { Write-Host "  [ok]   $t" -ForegroundColor Green }
+function Skip($t) { Write-Host "  [skip] $t" -ForegroundColor DarkGray }
+function Warn($t) { Write-Host "  [warn] $t" -ForegroundColor Yellow; $script:Warn++ }
+function Bad($t)  { Write-Host "  [fail] $t" -ForegroundColor Red;    $script:Fail++ }
+
+function Find-First {
+    param([string[]]$Candidates)
+    foreach ($c in $Candidates) {
+        if ($c -and (Test-Path -LiteralPath $c)) { return (Resolve-Path -LiteralPath $c).Path }
+    }
+    return $null
+}
+
+function Get-LatestWorkBuddyMjs {
+    $bases = @('D:\App\WorkBuddy\versions', "$env:LOCALAPPDATA\Programs\WorkBuddy\versions")
+    foreach ($b in $bases) {
+        if (-not (Test-Path -LiteralPath $b)) { continue }
+        $hit = Get-ChildItem -LiteralPath $b -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            ForEach-Object {
+                Join-Path $_.FullName 'resources\app.asar.unpacked\cli\dist\codebuddy-lite-wb.mjs'
+            } |
+            Where-Object { Test-Path -LiteralPath $_ } |
+            Select-Object -First 1
+        if ($hit) { return $hit }
+    }
+    return $null
+}
+
+function Get-LatestWorkBuddyNode {
+    $b = "$env:USERPROFILE\.workbuddy\binaries\node\versions"
+    if (-not (Test-Path -LiteralPath $b)) { return $null }
+    return Get-ChildItem -LiteralPath $b -Directory -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending |
+        ForEach-Object { Join-Path $_.FullName 'node.exe' } |
+        Where-Object { Test-Path -LiteralPath $_ } |
+        Select-Object -First 1
+}
+
+# ------------------------------------------------------------------ 探测
+Step '环境探测'
+
+$Python = Find-First @(
+    $env:DOUBAO_PYTHON,
+    'C:\Users\fz\AppData\Local\Programs\Python\Python312\python.exe',
+    (Get-ChildItem "$env:LOCALAPPDATA\Programs\Python" -Directory -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending |
+        ForEach-Object { Join-Path $_.FullName 'python.exe' } | Select-Object -First 1),
+    (Get-Command python -ErrorAction SilentlyContinue).Source
+)
+if ($Python) { Ok "Python  $Python  ($((& $Python -V 2>&1)))" } else { Bad 'Python 3.x 未找到（DOUBAO_PYTHON 可指定）' }
+
+$Node = Find-First @($env:NODE_EXE, (Get-LatestWorkBuddyNode), "$env:ProgramFiles\nodejs\node.exe")
+if ($Node) { Ok "Node    $Node  ($((& $Node -v 2>&1)))" } else { Warn 'Node 未找到：补丁的语法校验会跳过（不影响主流程）' }
+
+$Csc = Find-First @(
+    (Get-ChildItem "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe" -ErrorAction SilentlyContinue | Select-Object -First 1).FullName,
+    (Get-ChildItem "C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe" -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+)
+if ($Csc) { Ok "csc     $Csc" } else { Bad '找不到 .NET Framework 的 csc.exe，无法编译垫片' }
+
+$OrcaRes = Find-First @(
+    "$env:LOCALAPPDATA\Programs\orca\resources",
+    "C:\Program Files\Orca\resources"
+)
+if ($OrcaRes -and (Test-Path (Join-Path $OrcaRes 'app.asar'))) { Ok "Orca    $OrcaRes" } else { Warn "Orca resources 未找到（-SkipOrca 可跳过补丁）"; $OrcaRes = $null }
+
+$DoubaoExe = Find-First @('D:\doubao\app\Doubao.exe', 'D:\doubao\Doubao.exe',
+    "$env:LOCALAPPDATA\Programs\doubao\Doubao.exe")
+if ($DoubaoExe) { Ok "豆包    $DoubaoExe" } else { Warn '豆包 exe 未找到（DOUBAO_EXE 可指定）' }
+
+$WbMjs = Get-LatestWorkBuddyMjs
+$WbExe = Find-First @('D:\App\WorkBuddy\WorkBuddy.exe', "$env:LOCALAPPDATA\Programs\WorkBuddy\WorkBuddy.exe")
+if ($WbMjs) { Ok "行家 CLI $WbMjs" } else { Warn 'WorkBuddy CLI 未找到（只有 codebuddy.cmd 的兜底分支需要它）' }
+if ($WbExe) { Ok "WorkBuddy $WbExe" } else { Warn 'WorkBuddy 主程序未找到' }
+
+if ($Doctor) {
+    Step '运行时状态'
+    foreach ($p in 9222, 9223) {
+        try {
+            $r = Invoke-RestMethod "http://127.0.0.1:$p/json/version" -TimeoutSec 4
+            Ok "CDP $p 在线  $($r.Browser -replace '\s+', ' ')"
+        } catch { Warn "CDP $p 不通" }
+    }
+    foreach ($pair in @(
+        @{ n = '豆包桥'; p = "$DeployRoot\doubao-agent\doubao_acp.py" },
+        @{ n = 'WorkBuddy 桥'; p = "$DeployRoot\wb-agent\wb_acp.py" })) {
+        if ((Test-Path -LiteralPath $pair.p) -and $Python) {
+            $v = & $Python $pair.p --version 2>&1 | Select-Object -First 1
+            if ($LASTEXITCODE -eq 0) { Ok "$($pair.n) 可执行  $v" } else { Bad "$($pair.n) 启动失败: $v" }
+        } else { Warn "$($pair.n) 未部署" }
+    }
+    $ps = Get-Process Orca -ErrorAction SilentlyContinue
+    if ($ps) { Ok "Orca 运行中（$($ps.Count) 个进程）" } else { Warn 'Orca 未运行' }
+    Write-Host ""
+    Write-Host "体检结束：fail=$script:Fail warn=$script:Warn"
+    exit ([int]($script:Fail -gt 0))
+}
+
+if ($script:Fail -gt 0) {
+    Write-Host ""
+    Write-Host '前置条件不满足，先解决上面标红项。' -ForegroundColor Red
+    exit 1
+}
+
+if ($DryRun) { Write-Host ""; Write-Host '（DryRun：以下只报告，不落盘）' -ForegroundColor DarkGray }
+
+# ------------------------------------------------------------------ 部署
+Step '部署桥脚本'
+
+$layout = @(
+    @{ src = 'doubao\doubao_acp.py';        dst = 'doubao-agent\doubao_acp.py' }
+    @{ src = 'doubao\test_acp.py';          dst = 'doubao-agent\test_acp.py' }
+    @{ src = 'doubao\doubao_shim.cs';       dst = 'doubao-agent\doubao_shim.cs' }
+    @{ src = 'doubao\dbask.py';             dst = 'db\v2\dbask.py' }
+    @{ src = 'doubao\dbmodel.py';           dst = 'db\v2\dbmodel.py' }
+    @{ src = 'doubao\dom.json';             dst = 'db\v2\dom.json' }
+    @{ src = 'doubao\setmode.ps1';          dst = 'db\v2\setmode.ps1' }
+    @{ src = 'workbuddy\wb_acp.py';         dst = 'wb-agent\wb_acp.py' }
+    @{ src = 'workbuddy\wb_shim.cs';        dst = 'wb-agent\wb_shim.cs' }
+    @{ src = 'workbuddy\test_wb_acp.py';    dst = 'wb-agent\test_wb_acp.py' }
+    @{ src = 'workbuddy\test_wb_local.py';  dst = 'wb-agent\test_wb_local.py' }
+    @{ src = 'workbuddy\wbask.py';          dst = 'wb\wbask.py' }
+    @{ src = 'workbuddy\wbmodel.py';        dst = 'wb\wbmodel.py' }
+    @{ src = 'orca\repack_asar.py';         dst = 'orca\repack_asar.py' }
+    @{ src = 'orca\verify_asar.py';         dst = 'orca\verify_asar.py' }
+    @{ src = 'orca\fix_unpacked_header.py'; dst = 'orca\fix_unpacked_header.py' }
+    @{ src = 'orca\extract_asar.py';        dst = 'orca\extract_asar.py' }
+    @{ src = 'orca\patch_orca.py';          dst = 'orca\patch_orca.py' }
+    @{ src = 'orca\restart-orca.ps1';       dst = 'orca\restart-orca.ps1' }
+)
+
+# 旧路径 -> 新路径（长串优先，避免 wb 抢在 wb-agent 前面）
+$pathMap = [ordered]@{
+    'D:\Tools\doubao-agent' = (Join-Path $DeployRoot 'doubao-agent')
+    'D:\Tools\wb-agent'     = (Join-Path $DeployRoot 'wb-agent')
+    'D:\Tools\db\v2'        = (Join-Path $DeployRoot 'db\v2')
+    'D:\Tools\db'           = (Join-Path $DeployRoot 'db')
+    'D:\Tools\orca'         = (Join-Path $DeployRoot 'orca')
+    'D:\Tools\wb'           = (Join-Path $DeployRoot 'wb')
+}
+
+function Rewrite-TextPaths {
+    param([string]$File)
+    $orig = [IO.File]::ReadAllText($File, [Text.UTF8Encoding]::new($false))
+    $t = $orig
+    foreach ($k in $pathMap.Keys) { $t = $t.Replace($k, $pathMap[$k]) }
+    if ($Python) {
+        $t = $t.Replace('C:\Users\fz\AppData\Local\Programs\Python\Python312\python.exe', $Python)
+    }
+    if ($DoubaoExe) {
+        $t = $t.Replace('D:\doubao\app\Doubao.exe', $DoubaoExe)
+        $t = $t.Replace('D:\doubao\app', (Split-Path $DoubaoExe))
+    }
+    if ($WbMjs) {
+        $t = $t.Replace('D:\App\WorkBuddy\versions\5.12.3\resources\app.asar.unpacked\cli\dist\codebuddy-lite-wb.mjs', $WbMjs)
+    }
+    if ($t -ne $orig) {
+        if (-not $DryRun) { [IO.File]::WriteAllText($File, $t, [Text.UTF8Encoding]::new($false)) }
+        return $true
+    }
+    return $false
+}
+
+$deployed = 0; $rewritten = 0
+foreach ($item in $layout) {
+    $src = Join-Path $script:Repo $item.src
+    if (-not (Test-Path -LiteralPath $src)) { Bad "仓库缺文件：$($item.src)"; continue }
+    $dst = Join-Path $DeployRoot $item.dst
+    if ($DryRun) { $deployed++; continue }
+    $dir = Split-Path $dst
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    Copy-Item -LiteralPath $src -Destination $dst -Force
+    if (Rewrite-TextPaths -File $dst) { $rewritten++ }
+    $deployed++
+}
+Ok "部署 $deployed 个文件到 $DeployRoot$(if($rewritten){"（$rewritten 个按实际路径改写）"}else{'（路径无需改写）'})"
+
+# 两个 .bat / .cmd 由安装器生成，避免 GBK 编码在复制中乱码
+if (-not $SkipDoubao -and $DoubaoExe) {
+    $bat = Join-Path $DeployRoot 'db\v2\start_doubao_cdp.bat'
+    $body = "@echo off`r`nrem Start Doubao with CDP port (Orca's Doubao agent needs it).`r`nstart `"`" `"$DoubaoExe`" --remote-debugging-port=9222`r`n"
+    if (-not $DryRun) { [IO.File]::WriteAllText($bat, $body, [Text.Encoding]::GetEncoding(936)) }
+    Ok "生成 start_doubao_cdp.bat"
+}
+
+if (-not $SkipWorkBuddy -and $WbMjs) {
+    $cmd = Join-Path $DeployRoot 'wb-agent\codebuddy.cmd'
+    $lines = @(
+        '@echo off',
+        'rem Orca ACP entry: --acp is served by wb_acp.py, everything else goes to the real CLI.',
+        'if "%~1"=="--acp" goto bridge',
+        'if "%~1"=="--acp-transport" goto bridge',
+        'if "%~2"=="--acp" goto bridge',
+        "`"$Node`" `"$WbMjs`" %*",
+        'exit /b %errorlevel%',
+        ':bridge',
+        "`"$Python`" `"$(Join-Path $DeployRoot 'wb-agent\wb_acp.py')`" %*",
+        'exit /b %errorlevel%'
+    )
+    if (-not $DryRun) { [IO.File]::WriteAllText($cmd, ($lines -join "`r`n") + "`r`n", [Text.Encoding]::GetEncoding(936)) }
+    Ok "生成 codebuddy.cmd"
+}
+
+# ------------------------------------------------------------------ 垫片
+Step '编译 stdio 垫片'
+
+$npmBin = Join-Path $env:APPDATA 'npm'
+if (-not $DryRun -and -not (Test-Path -LiteralPath $npmBin)) { New-Item -ItemType Directory -Force -Path $npmBin | Out-Null }
+
+foreach ($s in @(
+    @{ name = 'doubao.exe';   src = "$DeployRoot\doubao-agent\doubao_shim.cs" }
+    @{ name = 'codebuddy.exe'; src = "$DeployRoot\wb-agent\wb_shim.cs" })) {
+    $out = Join-Path $npmBin $s.name
+    if ($DryRun) { Ok "将编译 $out"; continue }
+    if (-not (Test-Path -LiteralPath $s.src)) { Bad "缺垫片源码 $($s.src)"; continue }
+    & $Csc /nologo /target:exe "/out:$out" $s.src 2>&1 | Out-Null
+    if (Test-Path -LiteralPath $out) { Ok "$($s.name) -> $out" } else { Bad "$($s.name) 编译失败" }
+}
+
+# WorkBuddy 的 npm shim 也放一份（Orca 解析 codebuddy 时会走这里）
+if (-not $SkipWorkBuddy) {
+    $cmdSrc = "$DeployRoot\wb-agent\codebuddy.cmd"
+    $cmdDst = Join-Path $npmBin 'codebuddy.cmd'
+    if (-not $DryRun -and (Test-Path -LiteralPath $cmdSrc)) {
+        Copy-Item -LiteralPath $cmdSrc -Destination $cmdDst -Force
+        Ok "codebuddy.cmd -> $cmdDst"
+    }
+}
+
+# ------------------------------------------------------------------ 环境变量
+Step '运行参数'
+
+if (-not $SkipWorkBuddy) {
+    $cur = [Environment]::GetEnvironmentVariable('WORKBUDDY_REMOTE_DEBUGGING_PORT', 'User')
+    if ($cur -eq '9223') {
+        Skip 'WORKBUDDY_REMOTE_DEBUGGING_PORT 已是 9223'
+    } elseif ($DryRun) {
+        Ok '将设置 WORKBUDDY_REMOTE_DEBUGGING_PORT=9223'
+    } else {
+        [Environment]::SetEnvironmentVariable('WORKBUDDY_REMOTE_DEBUGGING_PORT', '9223', 'User')
+        $sig = '[DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'
+        $t = Add-Type -MemberDefinition $sig -Name 'Win32Env' -Namespace 'Bridge' -PassThru
+        $r = [UIntPtr]::Zero
+        [void]$t::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 3000, [ref]$r)
+        Ok 'WORKBUDDY_REMOTE_DEBUGGING_PORT=9223（已广播）'
+    }
+}
+
+# ------------------------------------------------------------------ Orca 补丁
+if ($SkipOrca -or -not $OrcaRes) {
+    Step 'Orca 补丁（跳过）'
+} else {
+    Step 'Orca 补丁'
+
+    $packedDir = Join-Path $DeployRoot 'orca\asar_packed'
+    $extractPy = Join-Path $DeployRoot 'orca\extract_asar.py'
+    $patchPy = Join-Path $DeployRoot 'orca\patch_orca.py'
+    $repackPy = Join-Path $DeployRoot 'orca\repack_asar.py'
+    $fixPy = Join-Path $DeployRoot 'orca\fix_unpacked_header.py'
+
+    if (-not (Test-Path -LiteralPath (Join-Path $packedDir 'out\main'))) {
+        if ($DryRun) { Ok "将解包 app.asar 到 $packedDir" }
+        else {
+            & $Python $extractPy --out $packedDir --only out/main --only out/shared 2>&1 | Select-Object -Last 2
+            if (Test-Path -LiteralPath (Join-Path $packedDir 'out\main')) { Ok 'asar 已解包' } else { Bad 'asar 解包失败' }
+        }
+    } else {
+        Skip "asar_packed 已存在（$packedDir）"
+    }
+
+    # 先 dry-run 判断到底要不要动 Orca
+    $probe = & $Python $patchPy --packed-dir $packedDir --dry-run 2>&1
+    $probe | Where-Object { $_ -match '^\s*\[' } | ForEach-Object { Write-Host "  $_" }
+    $needed = @($probe | Where-Object { $_ -match '待改' }).Count
+    $blocked = @($probe | Where-Object { $_ -match '\[FAIL\]' }).Count
+
+    if ($blocked -gt 0) {
+        Bad "补丁无法定位（$blocked 项），Orca 可能已大改版；未改动 Orca"
+    } elseif ($needed -eq 0) {
+        Skip 'Orca 侧补丁均已生效，无需重打包'
+    } else {
+        Ok "需要改动 $needed 处"
+        if ($DryRun) {
+            Ok '将执行：patch_orca → repack_asar → fix_unpacked_header → 重启 Orca'
+        } else {
+            $orcaRunning = @(Get-Process Orca -ErrorAction SilentlyContinue).Count -gt 0
+            if ($orcaRunning) {
+                Get-Process Orca -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Kill() } catch {} }
+                Start-Sleep -Seconds 4
+                Ok '已结束 Orca（改 asar 必须关掉）'
+            }
+            & $Python $patchPy --packed-dir $packedDir 2>&1 |
+                Where-Object { $_ -match '\[(ok|skip|warn|fail)\]|汇总' } | ForEach-Object { Write-Host "  $_" }
+            $prc = $LASTEXITCODE
+
+            if ($prc -eq 0) {
+                & $Python $repackPy 2>&1 | Select-Object -Last 3 | ForEach-Object { Write-Host "  $_" }
+                & $Python $fixPy 2>&1 | Select-Object -Last 3 | ForEach-Object { Write-Host "  $_" }
+                Ok 'app.asar 已重打包'
+                if (-not $NoRestart) {
+                    $pwshExe = Join-Path $PSHOME 'pwsh.exe'
+                    if (-not (Test-Path -LiteralPath $pwshExe)) { $pwshExe = (Get-Process -Id $PID).Path }
+                    & $pwshExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $DeployRoot 'orca\restart-orca.ps1') | Out-Null
+                    Start-Sleep -Seconds 3
+                    $n = @(Get-Process Orca -ErrorAction SilentlyContinue).Count
+                    if ($n -gt 0) { Ok "Orca 已重启（$n 个进程）" } else { Bad 'Orca 启动后没有进程，检查 restart 日志' }
+                }
+            } else {
+                Bad "补丁失败（rc=$prc），Orca 未改"
+            }
+        }
+    }
+}
+
+# ------------------------------------------------------------------ 自检
+Step '自检'
+
+if (-not $DryRun) {
+    $apps = @{
+        9222 = @{ name = '豆包'; proc = 'Doubao' }
+        9223 = @{ name = 'WorkBuddy'; proc = 'WorkBuddy' }
+    }
+    foreach ($p in 9222, 9223) {
+        try {
+            Invoke-RestMethod "http://127.0.0.1:$p/json/version" -TimeoutSec 3 | Out-Null
+            Ok "CDP $p 在线（$($apps[$p].name)）"
+        } catch {
+            $running = @(Get-Process $apps[$p].proc -ErrorAction SilentlyContinue).Count -gt 0
+            if ($running) {
+                Warn "$($apps[$p].name) 在跑，但没开 $p 端口 —— 关掉它再用带调试端口的方式启动（豆包用 start_doubao_cdp.bat；WorkBuddy 环境变量已设，重启即可）"
+            } else {
+                Warn "$($apps[$p].name) 没在运行，启动它之后这个端口就通"
+            }
+        }
+    }
+    foreach ($pair in @(
+        @{ n = '豆包桥'; p = "$DeployRoot\doubao-agent\doubao_acp.py"; s = $SkipDoubao },
+        @{ n = 'WorkBuddy 桥'; p = "$DeployRoot\wb-agent\wb_acp.py"; s = $SkipWorkBuddy })) {
+        if ($pair.s) { continue }
+        if (Test-Path -LiteralPath $pair.p) {
+            $v = & $Python $pair.p --version 2>&1 | Select-Object -First 1
+            if ($LASTEXITCODE -eq 0) { Ok "$($pair.n) 可用（$v）" } else { Bad "$($pair.n) 启动失败" }
+        }
+    }
+}
+
+Write-Host ""
+if ($script:Fail -gt 0) {
+    Write-Host "完成，但有 $script:Fail 项失败 / $script:Warn 项警告。" -ForegroundColor Yellow
+    Write-Host '重跑同一条命令即可继续修补（已生效的部分会 skip）。'
+    exit 1
+}
+Write-Host "完成：fail=0 warn=$script:Warn" -ForegroundColor Green
+Write-Host ''
+Write-Host '下一步：打开 Orca → 新建 bot → 智能体选「豆包」或「WorkBuddy」，模型下拉会跟着应用里的真实模型走。'
+exit 0

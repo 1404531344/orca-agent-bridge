@@ -90,7 +90,7 @@ sample = next(p for p, m in order if not m.get("unpacked") and "integrity" in m)
 calc_hash = hashlib.sha256(blobs[sample]).hexdigest()
 print("sanity packed integrity:", sample, "match:", calc_hash == meta_by_path[sample]["integrity"]["hash"])
 
-# 同步 unpacked 条目
+# 同步 unpacked 条目（按内容 hash 判断，已同步过就跳过，保证幂等）
 changed = []
 for path, meta in order:
     if not meta.get("unpacked"):
@@ -98,11 +98,10 @@ for path, meta in order:
     disk = os.path.join(UNP, path.replace("/", os.sep))
     if not os.path.isfile(disk):
         continue
-    dsize = os.path.getsize(disk)
-    need = (dsize != int(meta.get("size", -1))) or (path in PATCHED)
-    if not need:
-        continue
     integ, size = integrity_of(disk)
+    if (int(meta.get("size", -1)) == size
+            and meta.get("integrity", {}).get("hash") == integ["hash"]):
+        continue
     old_size = meta.get("size")
     meta["size"] = size
     meta["integrity"] = integ
@@ -111,6 +110,10 @@ for path, meta in order:
 print("updated unpacked entries:", len(changed))
 for c in changed:
     print("  ", c[0], c[1], "->", c[2])
+
+if not changed:
+    print("nothing to do: unpacked 条目头信息与磁盘一致，未改动 app.asar")
+    raise SystemExit(0)
 
 # 重新计算 packed offset 并写出
 off = 0
