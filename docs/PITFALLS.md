@@ -160,6 +160,86 @@ python -c "import sqlite3,base64,zstandard; ..."  # 见 docs 末尾脚本
 
 ---
 
+## 二·补、2026-12-05 串消息 / 吞话专项
+
+这五条都是「看起来像模型抽风，其实是页面与会话状态没对齐」。
+
+### 12.1 输入框残留草稿 → 每轮都回「豆包这次没返回内容」
+
+**现象**：不管问什么，Orca 里 2 秒内回一句「（豆包这次没返回内容，重发一次试试）」，豆包那边什么都没收到。
+
+**根因**：Orca 在 SOUL.md 变化时会把 `[Your SOUL.md was updated; ...]` 写进输入框却不发送；`dbask` 下一轮看到输入框非空（`draft and q not in draft`）就 `rc=4` 整轮放弃。
+
+**修复**：把「自己/Orca 留下的草稿」判定为可覆盖 —— `draft` 以 `[Your SOUL.md` / `[Orca:` 开头，或 `draft in q`，或 `q.startswith(draft[:40])`。
+
+**定位方法**：`bridge.log` 里该轮只有 `ask(stream)`、没有 `已发送（clicked）`，也没有 dbask 的 `第 1 轮`。
+
+---
+
+### 12.2 会话串线：写进别人的会话 / 读到别人的答案
+
+**现象**：A 会话的提问出现在 B 会话里；或者问一句新话，回来的却是另一条会话的旧答案（实测读到 538 字属于别处的回答）。
+
+**根因**：豆包把多条会话的 DOM 同时挂着，`document.querySelector` 取的是**第一个**（往往是隐藏会话）；另外窗口被切走时 `wait_answer` 仍在当前页面上取最后一条消息。
+
+**修复**：所有元素查询改成「取最后一个 `offsetParent !== null` 的」；`goto_chat()` 失败就中止本轮（`error=chat-switch-failed`，退出码 5）；`wait_answer(expect_chat=…)` 每轮采样前校验会话 id，切走就切回，连切 3 次失败则放弃。
+
+---
+
+### 12.3 新任务开场白被当成答案
+
+**现象**：问「你是谁」，Orca 里回 `Hi! What should I start on?`（27 个字符）。
+
+**根因**：`dbask` 新建任务后，豆包会先渲染一句自动开场白；`wait_answer` 只比较「长度变化」，把这句当成了本轮答案。
+
+**修复**：`_WELCOME` 黑名单 + `is_welcome()`（限定 60 字以内），命中就当作还没有答案。
+
+---
+
+### 12.4 Orca 前缀把用户的话一起吞掉
+
+**现象**：同一个问题，有时 19 秒正常回答，有时 0 秒回一句「（已收到这次的设定更新。）」。
+
+**根因**：Orca 会把宿主管控文本拼在用户消息前面，而且是**多层嵌套**：
+
+```
+[Your SOUL.md was updated; ...]
+<<<SOUL.md
+...
+>>>
+
+[Orca: if you asked your owner a question in this chat that's clearly still unanswered, ...]
+
+测试五：你是谁          ← 只有这一句是用户说的
+```
+
+桥早期「看到前缀就整条丢弃」，用户的话跟着被扔掉。
+
+**修复**：循环剥前缀（SOUL 段按 `>>>` 切，`[Orca:` 段按 `]` 切），剥到不再以标记开头为止；剥完真的是空，才回「已收到」。
+
+**判据**：`bridge.log` 里应出现
+`prompt 结构：blocks=1 lens=[1001]` → `剥掉一段 …（1001 字 → 剩 468 字）` → `剥掉一段 …（468 字 → 剩 7 字）` → `ask(stream): 测试五：你是谁`。
+
+---
+
+### 12.5 桥进程常驻，改代码不生效
+
+**现象**：改完 `doubao_acp.py`，在 Orca 里试还是老行为。
+
+**根因**：Orca 复用同一个 `doubao_acp.py --acp` 子进程，Python 已经把代码读进内存。
+
+**修复**：改完先杀进程再试
+
+```powershell
+Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
+  Where-Object { $_.CommandLine -like '*doubao_acp*' } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+```
+
+Orca 下一次发消息会重新 spawn 一个。
+
+---
+
 ## 三、进程 / 启动侧
 
 ### 13. 豆包没有环境变量开关

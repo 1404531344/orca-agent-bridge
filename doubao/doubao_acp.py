@@ -12,6 +12,7 @@ dbask.py（CDP 驱动豆包桌面版），再把答案以 agent_message_chunk �
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -20,12 +21,40 @@ import threading
 import time
 import uuid
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 PROTOCOL_VERSION = 1
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DBASK = os.environ.get("DOUBAO_DBASK", r"D:\Tools\db\v2\dbask.py")
 PYTHON = os.environ.get("DOUBAO_PYTHON", r"C:\Users\fz\AppData\Local\Programs\Python\Python312\python.exe")
+
+# 「停止」标记文件：桥收到 cancel 时先 touch 它（1 毫秒，写完就算桥被连锅端也无所谓），
+# 正在生成的那个 dbask 会自己轮询到、自己点停止。
+STOP_FLAG = os.path.join(os.path.dirname(DBASK), "dbask.stop")
+
+# 预热的 CDP 连接（dbask.Cdp 实例）。cancel 之后 Orca 往往一秒内就把桥杀掉，
+# 现连（~0.8s）+ 起进程（~1.5s）都来不及，只有这条热连接能在几十毫秒内点下去。
+_stop_client = None
+_stop_client_lock = threading.Lock()
+
+
+def _warm_stop_client():
+    """后台把按停用的 CDP 连接建好，别挡 serve 的主流程。"""
+    def run():
+        global _stop_client
+        try:
+            d = os.path.dirname(os.path.abspath(DBASK))
+            if d not in sys.path:
+                sys.path.insert(0, d)
+            import dbask as _db
+            _db.STREAM = True          # 让它的 log 走 stderr，别污染 ACP 的 stdout
+            c = _db.Cdp()
+            with _stop_client_lock:
+                _stop_client = (_db, c)
+            log("按停热连接已就绪")
+        except Exception as e:
+            log("按停热连接预热失败：%r" % (e,))
+    threading.Thread(target=run, name="warm-stop", daemon=True).start()
 
 # 一次问句最多等多久（秒）；dbask 自己还会补「继续」
 ASK_TIMEOUT = int(os.environ.get("DOUBAO_ASK_TIMEOUT", "900"))
@@ -34,6 +63,81 @@ ASK_MAX_CONTINUE = int(os.environ.get("DOUBAO_ASK_MAX_CONTINUE", "3"))
 
 
 LOG_FILE = os.environ.get("DOUBAO_BRIDGE_LOG", r"D:\Tools\doubao-agent\bridge.log")
+
+# 会话 → 豆包会话 id 的映射。桥是「每轮一个进程」，内存里的东西留不住，
+# 必须落盘，否则下一轮又不知道要切回哪条会话（豆包桌面只有一个窗口，
+# 显示的是用户最后点开的那条 —— 不钉住就会把话发进别的对话里）。
+SESSION_MAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chat_sessions.json")
+
+
+def _load_chat_map() -> dict:
+    try:
+        with open(SESSION_MAP, encoding="utf-8") as f:
+            return json.load(f) or {}
+    except Exception:
+        return {}
+
+
+def _save_chat_map(sid: str, chat_id: str) -> None:
+    m = _load_chat_map()
+    if chat_id and m.get(sid) != chat_id:
+        m[sid] = chat_id
+        try:
+            with open(SESSION_MAP, "w", encoding="utf-8") as f:
+                json.dump(m, f, ensure_ascii=False, indent=1)
+        except Exception as e:
+            log("保存会话映射失败：%r" % (e,))
+
+# ------------------------------------------------------------ bot 会话复用
+# 同一个 bot 的常驻设定（system prompt）没变时，没必要每次开新会话都把开头那
+# 3000 字重发一遍：直接回到上次那条豆包会话继续聊（实测首轮能省 5-9 秒）。
+# 设定变了（hash 不同）或复用到 BOT_CHAT_MAX_TURNS 轮，就重新开一条。
+BOT_CHATS = os.path.join(HERE, "bot_chats.json")
+BOT_CHAT_MAX_TURNS = 12
+
+
+def _bot_key(sys_prompt: str) -> str:
+    return hashlib.sha1((sys_prompt or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _load_bot_chats() -> dict:
+    try:
+        with open(BOT_CHATS, encoding="utf-8") as f:
+            return json.load(f) or {}
+    except Exception:
+        return {}
+
+
+def _save_bot_chats(m: dict) -> None:
+    try:
+        with open(BOT_CHATS, "w", encoding="utf-8") as f:
+            json.dump(m, f, ensure_ascii=False, indent=1)
+    except Exception as e:
+        log("保存 bot 会话表失败：%r" % (e,))
+
+
+def _bump_bot_chat(key, chat_id) -> None:
+    if not key or not chat_id:
+        return
+    m = _load_bot_chats()
+    rec = m.get(key) or {}
+    if rec.get("chat_id") != chat_id:
+        m[key] = {"chat_id": chat_id, "turns": 1, "ts": time.strftime("%Y-%m-%d %H:%M:%S")}
+    else:
+        rec["turns"] = int(rec.get("turns") or 0) + 1
+        rec["ts"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        m[key] = rec
+    _save_bot_chats(m)
+
+
+def _forget_bot_chat(key) -> None:
+    if not key:
+        return
+    m = _load_bot_chats()
+    if m.pop(key, None) is not None:
+        _save_bot_chats(m)
+        log("清掉 bot 会话记录 %s（下次重新开一条）" % key)
+
 
 # ---------------------------------------------------------------- 模型目录
 DBMODEL = os.environ.get("DOUBAO_DBMODEL", r"D:\Tools\db\v2\dbmodel.py")
@@ -182,6 +286,50 @@ def log(msg: str) -> None:
         pass
 
 
+def rotate_logs(max_bytes=2 * 1024 * 1024):
+    """日志轮转：超过 2MB 就改名成 *.log.1，只留一份旧的。
+
+    放在 serve 启动时做（此刻没人握着旧句柄），bridge.log 和 shim 写的
+    exe-invocations.log 都在同一个目录，一并处理，不用去改 C# shim。
+    """
+    d = os.path.dirname(LOG_FILE) or HERE
+    try:
+        names = [n for n in os.listdir(d) if n.endswith(".log")]
+    except Exception:
+        return
+    for name in names:
+        p = os.path.join(d, name)
+        try:
+            if os.path.getsize(p) < max_bytes:
+                continue
+            old = p + ".1"
+            if os.path.exists(old):
+                os.remove(old)
+            os.replace(p, old)
+        except Exception as e:
+            log("rotate %r 失败：%r" % (name, e))
+
+
+SETTINGS_NAME = "DOUBAO.local.md"
+
+
+def write_settings_file(cwd, text):
+    """把 bot 的整份常驻设定落到工作区，首轮只注入开头 + 指路。
+
+    豆包输入框吃不下几万字，之前一律截到 3000 字，后面的设定等于被丢掉；
+    落成文件后，豆包（工作任务模式本来就能读写文件）需要细节时自己去读。
+    """
+    try:
+        d = cwd if cwd and os.path.isdir(cwd) else HERE
+        path = os.path.join(d, SETTINGS_NAME)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return path
+    except Exception as e:
+        log("写常驻设定文件失败：%r" % (e,))
+        return None
+
+
 # ---------------------------------------------------------------- dbask 调用
 
 def run_dbask(question: str, new_task: bool, on_chunk=None, cancel_flag=None):
@@ -252,6 +400,104 @@ def run_dbask(question: str, new_task: bool, on_chunk=None, cancel_flag=None):
     return ok, answer, ""
 
 
+def run_dbask_stream(question: str, new_task: bool, want_model=None, want_effort=None,
+                     on_event=None, cancel_flag=None, chat_id=None):
+    """调 dbask --stream：边收事件边回调，返回 (ok, answer, error)。
+
+    跟 run_dbask 的区别只有一个但很要命：不再等整段答案生成完才拿到文本，
+    豆包每吐几个字就有一条 progress，桥立刻转给 Orca。
+    """
+    if not os.path.exists(PYTHON):
+        PY = "python"
+    else:
+        PY = PYTHON
+    args = [PY, DBASK, question, "--stream",
+            "--timeout", str(ASK_TIMEOUT),
+            "--idle", str(ASK_IDLE),
+            "--max-continue", str(ASK_MAX_CONTINUE)]
+    if new_task:
+        args.append("--new")
+    if want_model:
+        args += ["--want-model", str(want_model)]
+    if want_effort:
+        args += ["--want-effort", str(want_effort)]
+    if chat_id:
+        args += ["--chat-id", str(chat_id)]
+    log("ask(stream): %s%s" % (question[:80], " (new task)" if new_task else ""))
+    t0 = time.time()
+    try:
+        proc = subprocess.Popen(
+            args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=_utf8_env(),
+            text=True, encoding="utf-8", errors="replace", bufsize=1)
+    except Exception as e:
+        return False, "", "启动 dbask 失败：%r" % (e,)
+    log("spawned in %.2fs" % (time.time() - t0))
+
+    final = {"answer": "", "ok": False}
+    err_tail = []
+
+    def read_out():
+        for line in proc.stdout:
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            if ev.get("type") == "final":
+                final["answer"] = ev.get("answer") or ""
+                final["ok"] = bool(ev.get("ok"))
+            if on_event is not None:
+                try:
+                    on_event(ev)
+                except Exception as e:
+                    log("on_event failed: %r" % (e,))
+
+    def read_err():
+        for line in proc.stderr:
+            line = line.rstrip()
+            if line:
+                err_tail.append(line)
+                del err_tail[:-8]
+                log("dbask: " + line[:300])
+
+    t_out = threading.Thread(target=read_out, daemon=True)
+    t_err = threading.Thread(target=read_err, daemon=True)
+    t_out.start()
+    t_err.start()
+
+    while proc.poll() is None:
+        if cancel_flag is not None and cancel_flag.is_set():
+            # 暂停要真的传到豆包桌面端：写停止标记 → 等正在跑的 dbask 自己去按停/刷新
+            # （它拿到标记后 0.5 秒内动手，整条链路一般 3~5 秒收尾）→ 超时才强杀兜底。
+            try:
+                with open(STOP_FLAG, "w", encoding="utf-8") as f:
+                    f.write(str(os.getpid()))
+            except Exception:
+                pass
+            give = time.time() + 12
+            while proc.poll() is None and time.time() < give:
+                time.sleep(0.2)
+            if proc.poll() is None:
+                log("dbask 没在 12 秒内自行停止，强制结束")
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            return False, "", "cancelled"
+        time.sleep(0.2)
+    log("dbask exited rc=%s after %.2fs" % (proc.returncode, time.time() - t0))
+    t_out.join(timeout=5)
+    t_err.join(timeout=5)
+
+    if final["answer"]:
+        return final["ok"] or True, final["answer"], ""
+    tail = "".join(err_tail)[:400]
+    return False, "", "豆包没返回答案（dbask 退出码 %s）：%s" % (proc.returncode, tail.strip())
+
+
 # ---------------------------------------------------------------- ACP 服务
 
 class AcpServer:
@@ -259,7 +505,9 @@ class AcpServer:
         self.sessions = {}          # sessionId -> dict
         self.lock = threading.Lock()
         self.write_lock = threading.Lock()
+        self.prompt_lock = threading.Lock()   # 豆包只有一个窗口：一轮一轮来
         self.current = None         # 正在跑的 prompt 线程信息
+        self.active = 0             # 正在跑的轮数（stdin EOF 时据此决定要不要按停）
         self.mode = "default"       # 当前上报给 Orca 的权限模式（agent 侧取值）
         self.catalog = None
         self.intended = {}          # Orca 明确要求过的 model / effort
@@ -270,14 +518,16 @@ class AcpServer:
             self.catalog = load_catalog()
         return self.catalog
 
-    def config_options(self, refresh=True):
+    def config_options(self, refresh=False):
         """当前会话的 configOptions。
 
         - mode 必须带 category='mode'，否则 Orca 读不到权限模式，会被判成
           「需要重新获取权限」而无限 evict 重启（已踩过）。
         - model / thought_level 分别是 Orca 的模型下拉和思考深度下拉。
-        - currentValue 必须是豆包桌面版此刻的真实值（refresh=True 时现读），
-          否则 Orca 的 adoptSatisfiedWrite 会误判「已经是这个模型了」而跳过下发。
+        - currentValue 直接用缓存里已知的真实值。**不要在这里现读豆包**：
+          每读一次就是一个 dbmodel 进程，缓存过期时还要点开浮层重读菜单（6 秒），
+          session/new 会被卡住、模型下拉迟迟不出现。真实值由 refresh_async
+          （后台读一次）和每轮 dbask 回报的 model 事件来纠正。
         """
         cat = self.get_catalog()
         models = cat.get("models") or list(FALLBACK_MODELS)
@@ -289,13 +539,6 @@ class AcpServer:
                 if effort:
                     cat["current_effort"] = effort
                 persist_current(cat)
-            # 推理强度档位跟着模型走：模型换了就重读一次浮层
-            if model and cat.get("efforts_model") != model:
-                fresh = load_catalog(force=True)
-                self.catalog = fresh
-                cat = fresh
-                models = cat.get("models") or models
-                efforts = cat.get("efforts") or efforts
         cur_model = cat.get("current_model") or models[0]
         cur_effort = cat.get("current_effort") or efforts[min(2, len(efforts) - 1)]
         if cur_effort not in efforts:
@@ -345,6 +588,8 @@ class AcpServer:
                 cat["current_model"] = parts[0].strip() or cat.get("current_model")
                 if len(parts) > 1:
                     cat["current_effort"] = parts[1].strip() or cat.get("current_effort")
+                # 档位清单是跟着模型走的，换了模型就先标成未知，等这轮答完再补读
+                cat["efforts_model"] = None
                 persist_current(cat)
             return ok
         if cfg_id == "effort":
@@ -363,41 +608,130 @@ class AcpServer:
             return ok
         return True
 
-    def sync_model(self, sid):
-        """发问前把豆包桌面版对齐到 Orca 选定的模型 / 推理强度。
+    def on_model_event(self, sid, model, effort, switched=None):
+        """dbask 每轮开头回报的「豆包此刻真在用哪个模型」，照抄回给 Orca。
 
-        Orca 有两处会「觉得已经满足」而根本不下发（adoptSatisfiedWrite /
-        matchesNativeRestoredOption），所以不能只等它发 set_config_option；
-        这里在每轮 prompt 前实测一次，不一致就自己补上，并把真实值回推给
-        Orca 的下拉（config_option_update），避免两边显示不一样。
+        模型对齐本身也搬进 dbask 了（在它 new_task 之后切，否则会被重置），
+        这里只负责把真实值写进缓存、推给 Orca 的下拉。
         """
-        want_model = self.intended.get("model")
-        want_effort = self.intended.get("effort")
-        model, effort = live_current()
         if not model:
             return
-        if want_model and model != want_model:
-            log("sync: 豆包当前是 %r，Orca 要 %r → 重新切" % (model, want_model))
-            self.apply_config("model", want_model)
-            model, effort = live_current() or (want_model, effort)
-        if want_effort and effort and effort != want_effort:
-            log("sync: 推理强度当前 %r，Orca 要 %r → 重新切" % (effort, want_effort))
-            self.apply_config("effort", want_effort)
-            model, effort = live_current() or (model, want_effort)
-        if (model, effort) != (self.reported.get("model"), self.reported.get("effort")):
-            log("sync: 豆包侧已变 %r/%r，回推给 Orca" % (model, effort))
-            cat = self.get_catalog()
-            cat["current_model"] = model or cat.get("current_model")
-            if effort:
-                cat["current_effort"] = effort
-            persist_current(cat)
-            self.notify("session/update", {
-                "sessionId": sid,
-                "update": {
-                    "sessionUpdate": "config_option_update",
-                    "configOptions": self.config_options(refresh=False),
-                },
-            })
+        cat = self.get_catalog()
+        cat["current_model"] = model
+        if effort:
+            cat["current_effort"] = effort
+        persist_current(cat)
+        self.reported = {"model": model, "effort": effort or cat.get("current_effort")}
+        log("model: %r/%r%s" % (model, effort, "（本轮回切过）" if switched else ""))
+        self.notify("session/update", {
+            "sessionId": sid,
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": self.config_options(refresh=False),
+            },
+        })
+
+    def stop_generation(self, chat_id=None):
+        global _stop_client
+        """同步按停豆包桌面版里正在跑的那一轮。
+
+        Orca 点暂停/停止时会发 session/cancel，但豆包自己不会停 —— 早先桥只是
+        结束等待，桌面版还在那儿接着生成。**必须同步做**：Orca 发完 cancel 常常
+        一秒内就断开 stdin，桥跟着退出，后台线程根本来不及跑。
+        """
+        py = PYTHON if os.path.exists(PYTHON) else "python"
+        # ① 先写停止标记（毫秒级）：正在跑的 dbask 会自己轮询到并点停止
+        try:
+            with open(STOP_FLAG, "w", encoding="utf-8") as f:
+                f.write(str(os.getpid()))
+        except Exception:
+            pass
+        # ② 有热连接就直接点（几十毫秒，赶在桥被杀之前）；先切回这条会话，
+        #    否则点的是「当前显示的那个对话」，不是正在生成的那个。
+        with _stop_client_lock:
+            pair = _stop_client
+        if pair:
+            db, c = pair
+            try:
+                v = db.click_stop(c, chat_id=chat_id)
+                log("已请求豆包停止生成（热连接）：%r" % (v,))
+                return True
+            except Exception as e:
+                log("热连接点击失败：%r（退回起进程）" % (e,))
+                with _stop_client_lock:
+                    _stop_client = None
+        # ③ 兜底：起一个 dbask --stop（已不抢锁）
+        try:
+            cmd = [py, DBASK, "--stop"]
+            if chat_id:
+                cmd += ["--chat-id", str(chat_id)]
+            r = subprocess.run(cmd, env=_utf8_env(),
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, timeout=10,
+                               text=True, encoding="utf-8", errors="replace")
+            log("已请求豆包停止生成：%r" % ((r.stdout or "").strip()[-40:],))
+            return True
+        except Exception as e:
+            log("停止豆包生成失败：%r" % (e,))
+            return False
+
+    def refresh_async(self, sid):
+        """后台读一次豆包真实模型，读到了再推给 Orca。
+
+        只做只读的 current() 读取，不点浮层（那要 5–6 秒，而且会话刚开始时
+        点开会干扰第一条消息）。档位清单等这一轮答完再补。
+        """
+        def run():
+            try:
+                model, effort = live_current()
+                if not model:
+                    return
+                cat = self.get_catalog()
+                cat["current_model"] = model
+                if effort:
+                    cat["current_effort"] = effort
+                persist_current(cat)
+                log("refresh_async: current=%r/%r" % (model, effort))
+                self.notify("session/update", {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": self.config_options(refresh=False),
+                    },
+                })
+            except Exception as e:
+                log("refresh_async failed: %r" % (e,))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def after_turn_refresh(self, sid):
+        """模型换过之后，档位清单可能不对了（有的模型只有「自动」一档）。
+
+        放到这一轮答完之后再做：重读要真点开浮层，绝不能在豆包正在生成时点。
+        """
+        cat = self.get_catalog()
+        if not cat.get("current_model") or cat.get("efforts_model") == cat.get("current_model"):
+            return
+        fresh = load_catalog(force=True)
+        if not fresh or not fresh.get("models"):
+            return
+        fresh["current_model"] = cat.get("current_model") or fresh.get("current_model")
+        if cat.get("current_effort"):
+            fresh["current_effort"] = cat["current_effort"]
+            if fresh["current_effort"] not in (fresh.get("efforts") or []):
+                fresh["efforts"] = list(fresh.get("efforts") or []) + [fresh["current_effort"]]
+        self.catalog = fresh
+        persist_current(fresh)
+        log("after_turn_refresh: %d models / %d efforts for %r"
+            % (len(fresh.get("models") or []), len(fresh.get("efforts") or []),
+               fresh.get("current_model")))
+        self.notify("session/update", {
+            "sessionId": sid,
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": self.config_options(refresh=False),
+            },
+        })
 
 
     # ---- 传输 ----
@@ -447,16 +781,22 @@ class AcpServer:
                 sys_prompt = ((meta.get("doubao") or {}).get("systemPrompt") or "").strip()
             except Exception:
                 sys_prompt = ""
+            cwd = params.get("cwd") or os.getcwd()
+            settings_file = write_settings_file(cwd, sys_prompt) if sys_prompt else None
             with self.lock:
                 self.sessions[sid] = {
-                    "cwd": params.get("cwd") or os.getcwd(),
+                    "cwd": cwd,
                     "first": True,
                     "system_prompt": sys_prompt,
+                    "settings_file": settings_file,
+                    "chat_id": _load_chat_map().get(sid),
                     "cancelled": threading.Event(),
                 }
-            log("session/new -> %s (cwd=%s, systemPrompt=%d chars)"
-                % (sid, params.get("cwd"), len(sys_prompt)))
+            log("session/new -> %s (cwd=%s, systemPrompt=%d chars, 落盘=%s)"
+                % (sid, cwd, len(sys_prompt), settings_file or "无"))
+            # 先拿缓存立刻回，模型下拉秒出；真实值在后台读到了再推
             self.reply(rid, {"sessionId": sid, "configOptions": self.config_options()})
+            self.refresh_async(sid)
             return
         if method == "session/load":
             # Orca 会用已保存的 sessionId 重新打开会话；豆包侧无法真正恢复上下文，
@@ -467,15 +807,21 @@ class AcpServer:
                 sys_prompt = ((meta.get("doubao") or {}).get("systemPrompt") or "").strip()
             except Exception:
                 sys_prompt = ""
+            cwd = params.get("cwd") or os.getcwd()
+            settings_file = write_settings_file(cwd, sys_prompt) if sys_prompt else None
             with self.lock:
                 self.sessions[sid] = {
-                    "cwd": params.get("cwd") or os.getcwd(),
+                    "cwd": cwd,
                     "first": True,
                     "system_prompt": sys_prompt,
+                    "settings_file": settings_file,
+                    "chat_id": _load_chat_map().get(sid),
                     "cancelled": threading.Event(),
                 }
-            log("session/load -> %s (systemPrompt=%d chars)" % (sid, len(sys_prompt)))
+            log("session/load -> %s (systemPrompt=%d chars, 落盘=%s)"
+                % (sid, len(sys_prompt), settings_file or "无"))
             self.reply(rid, {"configOptions": self.config_options()})
+            self.refresh_async(sid)
             return
         if method in ("session/set_mode", "session/set_session_mode"):
             self.reply(rid, {})
@@ -520,6 +866,28 @@ class AcpServer:
                 sess = self.sessions.get(sid)
             if sess:
                 sess["cancelled"].set()
+            # 注意：Orca 的 cancel 常常发给一个新拉起的桥进程（那里面还没有这条会话），
+            # 所以不能只在 sess 存在时才动手 —— 按停豆包是全局动作，谁收到都该执行。
+            log("cancel: %s（本进程%s该会话）" % (sid, "有" if sess else "没有"))
+            # 先把停止标记落下：正在跑的 dbask（可能在别的进程里）看到就会去按停/刷新。
+            try:
+                with open(STOP_FLAG, "w", encoding="utf-8") as f:
+                    f.write(str(os.getpid()))
+            except Exception:
+                pass
+            # 再用热连接直接点一次（这条不依赖 dbask 活着，几十毫秒）
+            # 新拉起的桥进程里没有 sess —— 那就回落到 chat_sessions.json 里钉住的会话，
+            # 否则 chat_id=None 会去点「当前显示的对话」，把用户正看的那一轮误停掉。
+            cancel_chat = (sess or {}).get("chat_id") or _load_chat_map().get(sid)
+            if not cancel_chat:
+                log("cancel: 没有钉住的豆包会话，按停只作用于正在生成的那条")
+            self.stop_generation(cancel_chat)
+            # 关键：不能立刻 return —— Orca 发完 cancel 一秒内就关 stdin，桥跟着退出，
+            # 而刷新会话要几秒钟才落地。这里守着等 dbask 把停止动作做完（最多 15 秒）。
+            if self.active > 0:
+                deadline = time.time() + 15
+                while self.active > 0 and time.time() < deadline:
+                    time.sleep(0.25)
             if rid is not None:
                 self.reply(rid, {})
             return
@@ -554,7 +922,46 @@ class AcpServer:
                 if res.get("text"):
                     parts.append(res["text"])
         question = "\n".join(p for p in parts if p).strip()
+        log("prompt 结构：blocks=%d lens=%r head=%r tail=%r" % (
+            len(parts), [len(x) for x in parts],
+            question[:60].replace("\n", "\\n"), question[-60:].replace("\n", "\\n")))
         if not question:
+            self.reply(rid, {"stopReason": "end_turn"})
+            return
+        # Orca 会在 prompt 前面塞一条宿主管控前缀：`[Orca: ...]`（first-run 规则、
+        # 上下文提醒）或 `[Your SOUL.md was updated; ...]`。**用户这句话常常就拼在
+        # 前缀方括号后面**（实测 prompt 长这样："[Orca: ...] 你是谁？"）。
+        # 原样发给豆包会答非所问（回「Hi! What should I start on?」）；整条丢掉又会
+        # 把用户的话一起吞掉（表现为 0 秒回一句「（已收到这次的设定更新。）」）。
+        # 正确做法：剥掉方括号，剩下的是用户话就照常发；只有剩下的是规则全文或空串
+        # 才当纯指令丢掉。
+        # Orca 会把多条前缀串在一起发（2026-12-05 实测 blocks=1 lens=[1001]）：
+        #   [Your SOUL.md was updated; ...] <<<SOUL.md ... >>>
+        #   [Orca: if you asked your owner a question in this chat ... ]
+        #   测试四：你是谁
+        # 所以循环剥，直到剩下的不再以 [Orca: / [Your SOUL.md 开头。
+        for _ in range(4):
+            _tag = ""
+            if question.startswith("[Your SOUL.md"):
+                _tag = "SOUL 变更提醒"
+            elif question.startswith("[Orca:"):
+                _tag = "宿主管控指令"
+            if not _tag:
+                break
+            if _tag == "SOUL 变更提醒" and ">>>" in question:
+                _cut = question.rfind(">>>") + 3          # SOUL 正文以 >>> 收尾
+            else:
+                _cut = question.rfind("]") + 1            # 指令以 ] 收尾
+            if _cut <= 0 or _cut >= len(question):
+                _cut = len(question)
+            _before = question
+            question = question[_cut:].strip()
+            log("剥掉一段 Orca 的%s（%d 字 → 剩 %d 字）"
+                % (_tag, len(_before), len(question)))
+        if not question:
+            log("Orca 只发了宿主管控前缀、没有用户话，这一轮不发")
+            sess["first"] = False
+            self.send_chunk(sid, "（已收到这次的设定更新。）")
             self.reply(rid, {"stopReason": "end_turn"})
             return
 
@@ -562,56 +969,172 @@ class AcpServer:
         sess["first"] = False
         sys_prompt = (sess.get("system_prompt") or "").strip()
         if first and sys_prompt:
-            # 常驻设定可能有几万字（Orca 的 bot 框架提示），豆包输入框吃不下，截断到 3000 字
+            _key = _bot_key(sys_prompt)
+            sess["_bot_key"] = _key
+            _rec = _load_bot_chats().get(_key) or {}
+            _cid = _rec.get("chat_id")
+            if _cid and int(_rec.get("turns") or 0) < BOT_CHAT_MAX_TURNS:
+                reuse_chat = _cid
+                sess["chat_id"] = _cid
+                first = False          # 不新建任务、也不重发设定
+                log("设定未变（%s），复用豆包会话 %s（第 %d 轮），跳过注入"
+                    % (_key, _cid, int(_rec.get("turns") or 0) + 1))
+        if first and sys_prompt:
+            # 豆包输入框吃不下几万字：前 3000 字照旧内联（身份/职责通常都在开头），
+            # 其余部分不丢——整份已落到工作区文件里，给它指路。
+            head = sys_prompt
             if len(sys_prompt) > 3000:
-                sys_prompt = sys_prompt[:3000] + "\n……（其余设定已省略）"
-            question = "【以下是你在这个对话里的常驻设定，请严格遵守】\n%s\n\n【用户消息】\n%s" % (
-                sys_prompt, question)
+                head = sys_prompt[:3000] + "\n……（其余设定已省略）"
+            pointer = ""
+            if len(sys_prompt) > 3000 and sess.get("settings_file"):
+                pointer = ("\n\n【完整常驻设定（共 %d 字）已写入本工作区文件：%s\n"
+                           "需要细节时先用文件工具读它，再回答】"
+                           % (len(sys_prompt), sess["settings_file"]))
+            question = "【以下是你在这个对话里的常驻设定，请严格遵守】\n%s%s\n\n【用户消息】\n%s" % (
+                head, pointer, question)
+            # 设定原文留着：万一这一轮没送进去，下一轮要原样重注，不能丢
+            sess["_sys_prompt_full"] = sys_prompt
             sess["system_prompt"] = ""
+            log("首轮注入设定：内联 %d 字 / 全文 %d 字，文件 %s"
+                % (len(head), len(sys_prompt), sess.get("settings_file") or "无"))
 
         def worker():
+            # 豆包只有一个对话窗口：两个 session 同时发问会把面板刷乱。
+            # 排队（先给个提示），而不是让两边互相踩。
+            if not self.prompt_lock.acquire(blocking=False):
+                self.send_chunk(sid, "（豆包上一个任务还没结束，这条排队等待…）\n\n")
+                self.prompt_lock.acquire()
+            self.active += 1
             try:
-                self.sync_model(sid)
-            except Exception as e:
-                log("sync_model failed: %r" % (e,))
-            ok, answer, err = run_dbask(question, new_task=first,
-                                       cancel_flag=sess["cancelled"])
-            if err == "cancelled":
-                self.reply(rid, {"stopReason": "cancelled"})
-                return
-            if not answer:
-                self.notify("session/update", {
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": {"type": "text", "text": "（豆包没有返回内容：%s）" % err},
-                    },
-                })
-                self.reply(rid, {"stopReason": "end_turn"})
-                return
-            # 分片流回去，Orca 侧看起来像在逐段输出
-            step = 400
-            for i in range(0, len(answer), step):
-                if sess["cancelled"].is_set():
-                    self.reply(rid, {"stopReason": "cancelled"})
-                    return
-                self.notify("session/update", {
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": {"type": "text", "text": answer[i:i + step]},
-                    },
-                })
-                time.sleep(0.02)
-            self.reply(rid, {"stopReason": "end_turn"})
+                self._run_prompt_turn(rid, sid, sess, question, first)
+            finally:
+                self.active -= 1
+                self.prompt_lock.release()
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def send_chunk(self, sid, text):
+        if not text:
+            return False
+        self.notify("session/update", {
+            "sessionId": sid,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text},
+            },
+        })
+        return True
+
+    def _run_prompt_turn(self, rid, sid, sess, question, first):
+        """一轮问答：流式转发 + 结束后补档位清单。"""
+        sent = {}          # round -> 已经原样发给 Orca 的那段前缀
+        first_round = {"v": True}
+
+        def push(rnd, text):
+            """把「当前轮的全文」按前缀增量发出去。
+
+            豆包流式输出时文本只会往后长，发增量即可；万一它重写/回退，
+            这一版就先不发，等 round_end 的全文兜底，避免出现重复文字。
+            """
+            if not text:
+                return
+            prev = sent.get(rnd)
+            if prev is None:
+                prev = ""
+                sent[rnd] = ""
+                if not first_round["v"] and rnd > 0:
+                    self.send_chunk(sid, "\n\n")
+                first_round["v"] = False
+            if not text.startswith(prev):
+                return
+            delta = text[len(prev):]
+            if delta and not sess["cancelled"].is_set():
+                self.send_chunk(sid, delta)
+                sent[rnd] = text
+
+        def on_event(ev):
+            t = ev.get("type")
+            try:
+                if t in ("progress", "round_end"):
+                    push(int(ev.get("round") or 0), ev.get("text") or "")
+                elif t == "chat":
+                    cid = ev.get("chat_id")
+                    if cid:
+                        sess["chat_id"] = cid
+                        _save_chat_map(sid, cid)
+                        log("钉住豆包会话：%s" % cid)
+                elif t == "model":
+                    self.on_model_event(sid, ev.get("model"), ev.get("effort"),
+                                        ev.get("switched"))
+            except Exception as e:
+                log("on_event failed: %r" % (e,))
+
+        pin_chat = None if first else sess.get("chat_id")
+        if not first and not pin_chat:
+            # 没有钉住会话（任务模式的 URL 里可能解析不到 id）：不硬拒，
+            # 交给 dbask 认领「当前显示的会话」并把 chat 事件带回来。
+            # 真正的防线在 dbask：发送前核对会话、切走就切回、点不上就放弃。
+            log("本轮还没有钉住的豆包会话，交给 dbask 认领当前会话")
+        ok, answer, err = run_dbask_stream(
+            question, new_task=first,
+            want_model=self.intended.get("model"),
+            want_effort=self.intended.get("effort"),
+            on_event=on_event, cancel_flag=sess["cancelled"],
+            chat_id=pin_chat)
+
+        # 首轮（带常驻设定的那条）如果没拿到答案，把它补回来：
+        # 设定没送进去，后面每一轮豆包都不知道自己是谁，表现就是「串消息 / 答非所问」。
+        # 所以这里不放弃 —— 把设定放回队列，下一轮重新注入。
+        if first and not answer and err != "cancelled":
+            full = sess.get("_sys_prompt_full") or ""
+            if full:
+                sess["system_prompt"] = full
+                sess["first"] = True
+                log("首轮设定没送进去（%s），已放回队列，下一轮重新注入" % (err or "")[:80])
+
+        if err == "cancelled":
+            self.reply(rid, {"stopReason": "cancelled"})
+            return
+        if not answer:
+            # 别把桥的内部日志灌进聊天框（用户看到的应该是一句人话）
+            log("本轮没拿到答案：%s" % (err or ""))
+            if "chat-switch" in (err or "") or "left-chat" in (err or ""):
+                # 复用的那条会话已经不在了：把记录清掉，下一轮重新新建并注入
+                _forget_bot_chat(sess.get("_bot_key"))
+                sess["chat_id"] = ""
+            if not sent:
+                self.send_chunk(sid, "（豆包这次没返回内容，重发一次试试）")
+            self.reply(rid, {"stopReason": "end_turn"})
+            return
+        # 流式没覆盖到的尾巴（最后一轮被重写过 / 事件丢了）在这里补齐
+        last = max(sent) if sent else 0
+        prev = sent.get(last, "")
+        if answer.startswith(prev) and len(answer) > len(prev):
+            self.send_chunk(sid, answer[len(prev):])
+        elif not any(sent.values()):
+            for i in range(0, len(answer), 400):
+                if sess["cancelled"].is_set():
+                    break
+                self.send_chunk(sid, answer[i:i + 400])
+                time.sleep(0.02)
+        try:
+            _bump_bot_chat(sess.get("_bot_key"), sess.get("chat_id"))
+        except Exception as e:
+            log("记 bot 会话轮数失败：%r" % (e,))
+        self.reply(rid, {"stopReason": "end_turn"})
+
+        try:
+            self.after_turn_refresh(sid)
+        except Exception as e:
+            log("after_turn_refresh failed: %r" % (e,))
 
     def serve(self):
         # 注意：不能用 `for line in sys.stdin`——管道下它会预读缓冲，
         # 上一条消息处理完才吐下一条，表现为「发出去的 prompt 迟迟不响应」。
         # readline() 拿到完整一行就返回。
+        rotate_logs()
         log("serve start argv=%r" % (sys.argv,))
+        _warm_stop_client()
         while True:
             try:
                 raw = sys.stdin.buffer.readline()
@@ -619,7 +1142,22 @@ class AcpServer:
                 log("stdin read error: %r" % (e,))
                 return
             if not raw:
-                log("stdin EOF -> exit")
+                log("stdin EOF -> exit（在跑 %d 轮）" % self.active)
+                if self.active > 0:
+                    # Orca 关掉桥时豆包不会自己停，走之前先按停，别留个孤儿在写
+                    cid = None
+                    for s in list(self.sessions.values()):
+                        cid = cid or s.get("chat_id")
+                    try:
+                        with open(STOP_FLAG, "w", encoding="utf-8") as f:
+                            f.write(str(os.getpid()))
+                    except Exception:
+                        pass
+                    self.stop_generation(cid)
+                    # 守着等刷新落地（最多 15 秒），否则进程一退动作就白做了
+                    deadline = time.time() + 15
+                    while self.active > 0 and time.time() < deadline:
+                        time.sleep(0.25)
                 return
             line = raw.decode("utf-8", errors="replace").strip()
             log("recv: %s" % line[:160])

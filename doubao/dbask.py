@@ -148,8 +148,31 @@ def now() -> str:
     return time.strftime("%H:%M:%S")
 
 
+# --stream：把过程以 ndJSON 事件吐到 stdout，调用方（doubao_acp.py）可以边收边转发，
+# 用户就不用干等整段答案生成完。人看的日志一律改走 stderr，避免污染事件流。
+STREAM = False
+
+
+def emit(obj) -> None:
+    if not STREAM:
+        return
+    try:
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    except Exception:
+        pass
+
+
 def log(msg: str) -> None:
-    print("[%s] %s" % (now(), msg), flush=True)
+    line = "[%s] %s" % (now(), msg)
+    if STREAM:
+        try:
+            sys.stderr.write(line + "\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
+        return
+    print(line, flush=True)
 
 
 def norm(s: str) -> str:
@@ -226,7 +249,8 @@ class Cdp:
     # ---- 页面状态 ----
     def draft(self) -> str:
         return (self.js(
-            "(()=>{const e=document.querySelector(%r);return e?(e.innerText||''):''})()"
+            "(()=>{const es=[...document.querySelectorAll(%r)].filter(e=>e.offsetParent!==null);"
+            "const e=es.length?es[es.length-1]:null;return e?(e.innerText||''):''})()"
             % SEL_EDITOR) or "").strip()
 
     def busy(self) -> str:
@@ -304,8 +328,11 @@ class Cdp:
 
     # ---- 动作 ----
     def clear_editor(self):
+        # 2026-12-05 串消息防线：页面里同时挂着多条会话的 DOM，querySelector 取到的
+        # 「第一个编辑器」可能是隐藏会话的，文字会被写进别人那条对话里。
         self.js(
-            "(()=>{const e=document.querySelector(%r);if(!e)return 0;e.focus();"
+            "(()=>{const es=[...document.querySelectorAll(%r)].filter(e=>e.offsetParent!==null);"
+            "const e=es.length?es[es.length-1]:null;if(!e)return 0;e.focus();"
             "const s=window.getSelection(),r=document.createRange();"
             "r.selectNodeContents(e);s.removeAllRanges();s.addRange(r);"
             "document.execCommand('delete',false,null);return 1})()" % SEL_EDITOR)
@@ -318,7 +345,8 @@ class Cdp:
         for _ in range(20):
             time.sleep(0.2)
             r = self.js(
-                "(()=>{const b=document.querySelector(%r);"
+                "(()=>{const bs=[...document.querySelectorAll(%r)].filter(b=>b.offsetParent!==null);"
+                "const b=bs.length?bs[bs.length-1]:null;"
                 "if(b&&!b.disabled){b.click();return 'clicked'}return 'no-button'})()"
                 % SEL_SEND)
             if r == "clicked":
@@ -354,20 +382,79 @@ class Cdp:
         return False
 
 
+# 新建任务后豆包会先自己来一句开场白。它不是对我们这句话的回答，但正文非空、
+# 条数也够，实测被当成 27 字的「答案」直接交回 Orca（就是那句
+# "Hi! What should I start on?"）。
+_WELCOME = ("hi! what should i start on", "hi, what should i start on",
+            "你好！先从什么开始呢", "你好! 先从什么开始呢", "你好，先从什么开始呢")
+
+
+def is_welcome(text: str) -> bool:
+    s = (text or "").strip().lower()
+    if not s or len(s) > 60:
+        return False
+    return any(s.startswith(w) for w in _WELCOME)
+
+
 def wait_answer(cdp: Cdp, before: str, timeout: int, idle: int, watch_quiet: bool = True,
-                before_count=None) -> dict:
+                before_count=None, rnd: int = 0, on_progress=None,
+                expect_chat: str = "") -> dict:
     """等到「我们这个气泡之后出现了回复」且连续 idle 秒不再变。返回统计。
 
     判定用「最后一条用户气泡之后有没有回复」，而不是「文本和发问前不一样」：
     后者在两次答案相同（比如都答「测试」）时会永远为假，直接卡到超时。
+
+    on_progress(text)：文本每变一次就回调（最多 0.35 秒一次），用来做真流式。
     """
     t0 = time.time()
+    grace_until = t0 + 3.0
     last, last_change, samples, longest = None, time.time(), 0, 0
+    last_emit = 0.0
+    gap = 0.35
+    poll = 0.45 if STREAM else 0.7
+    left_tries = 0
     while time.time() - t0 < timeout:
+        if expect_chat and chat_now(cdp) != expect_chat:
+            # 取答案期间被切到别的对话。不处理的话，下一次采样会把别人会话
+            # 的最后一条回答当成这一轮的产出（实测读到过 538 字的外会话回答）。
+            now_chat = chat_now(cdp)
+            last, last_change = None, time.time()
+            if goto_chat(cdp, expect_chat):
+                left_tries = 0
+                log("取答案时窗口被切走（%s），已切回 %s" % (now_chat, expect_chat))
+            else:
+                left_tries += 1
+                log("取答案时窗口被切走且切不回（现在=%s，应为=%s），第 %d 次"
+                    % (now_chat, expect_chat, left_tries))
+                if left_tries >= 3:
+                    return {"text": "", "chars": 0,
+                            "seconds": round(time.time() - t0, 1),
+                            "stopped": False, "error": "left-chat"}
+                time.sleep(0.5)
+                continue
+        if _take_stop_flag():
+            # 桥要我们停：先按页面上的停止键，再把已经写出来的内容交回去
+            click_stop(cdp, chat_id=expect_chat or chat_now(cdp))
+            return {"text": last or "", "chars": len(last or ""),
+                    "seconds": round(time.time() - t0, 1),
+                    "stopped": True, "cancelled": True}
         cur = cdp.last_answer()
+        if cur and is_welcome(cur):
+            cur = ""
+        if cur and before and cur == before and time.time() < grace_until:
+            # 发送后气泡/回答还没换过来，读到的还是上一条回答：先当没答。
+            cur = ""
         if cur != last:
             last, last_change, samples = cur, time.time(), samples + 1
             longest = max(longest, len(cur or ""))
+            if on_progress is not None:
+                t_now = time.time()
+                if t_now - last_emit >= gap:
+                    last_emit = t_now
+                    try:
+                        on_progress(rnd, cur or "")
+                    except Exception as e:
+                        log("on_progress 失败：%r" % (e,))
         quiet = time.time() - last_change
         busy = cdp.busy()
         if watch_quiet and (last or "").strip() and not busy:
@@ -377,7 +464,7 @@ def wait_answer(cdp: Cdp, before: str, timeout: int, idle: int, watch_quiet: boo
                 if cdp.answer_count() >= 1:
                     return {"text": last, "chars": len(last or ""),
                             "seconds": round(time.time() - t0, 1), "stopped": True}
-        time.sleep(0.7)
+        time.sleep(poll)
     return {"text": last or "", "chars": len(last or ""),
             "seconds": round(time.time() - t0, 1), "stopped": False}
 
@@ -396,8 +483,220 @@ def looks_done(text: str) -> bool:
     return True
 
 
-LOCK = os.path.join(DIR, "dbask.lock")
+# ---- 模型对齐：复用本进程已有的 CDP 连接，不再单起 dbmodel 进程 ----------
+def _picker(cdp):
+    import dbmodel
+    return dbmodel.Picker(hook=cdp.call)
 
+
+def read_model(cdp):
+    """读输入框上真正显示的「模型 | 推理强度」。返回 (model, effort)。"""
+    try:
+        cur = _picker(cdp).current() or ""
+    except Exception as e:
+        log("读模型失败：%r" % (e,))
+        return None, None
+    parts = [p.strip() for p in cur.split("|")]
+    model = parts[0] if parts and parts[0] else None
+    effort = parts[1] if len(parts) > 1 and parts[1] else None
+    return model, effort
+
+
+def sync_model(cdp, want_model=None, want_effort=None):
+    """把豆包对齐到调用方要的模型 / 推理强度，返回真实值。
+
+    必须在 new_task 之后调用：新建工作任务会把模型重置成默认值。早先是桥在
+    spawn dbask 之前切模型，紧接着 dbask --new 又把它重置了，于是「Orca 里选了
+    模型、豆包纹丝不动 / 过几秒又弹回旧模型」。
+    """
+    model, effort = read_model(cdp)
+    switched = False
+    if not model:
+        return None, None, switched
+    if want_model and model != want_model:
+        log("切换模型：%r → %r" % (model, want_model))
+        try:
+            ok, info = _picker(cdp).set_model(want_model)
+        except Exception as e:
+            ok, info = False, repr(e)
+        log("set_model ok=%s info=%r" % (ok, info))
+        switched = True
+        m2, e2 = read_model(cdp)
+        model, effort = (m2 or model), (e2 or effort)
+    if want_effort and effort and effort != want_effort:
+        log("切换推理强度：%r → %r" % (effort, want_effort))
+        try:
+            ok, info = _picker(cdp).set_effort(want_effort)
+        except Exception as e:
+            ok, info = False, repr(e)
+        log("set_effort ok=%s info=%r" % (ok, info))
+        switched = True
+        m2, e2 = read_model(cdp)
+        model, effort = (m2 or model), (e2 or effort)
+    return model, effort, switched
+
+
+STOP_FLAG = os.path.join(DIR, "dbask.stop")
+STOP_FLAG_TTL = 15.0   # 停止标记只在这段时间内有效，过期即视为上一轮遗留
+
+
+def chat_now(cdp: "Cdp | None" = None) -> str:
+    """当前显示的豆包会话 id。"""
+    own = cdp is None
+    if own:
+        cdp = Cdp()
+    try:
+        u = cdp.js("location.href") or ""
+    finally:
+        if own:
+            try:
+                cdp.ws.close()
+            except Exception:
+                pass
+    m = re.search(r"/chat/(\d{6,})", u)
+    return m.group(1) if m else ""
+
+
+def goto_chat(cdp: "Cdp", cid: str, timeout: float = 15.0) -> bool:
+    """把桌面版切到指定的那条会话，切好了才继续。
+
+    2026-12-05 的血泪：豆包桌面只有一个窗口，显示的是「用户最后点开的那条」。
+    桥如果直接往当前页面里发，用户在别的对话里打字时，Orca 的话就会被塞进
+    那个对话（实测真的塞进了别人的会话，还互相串话）。所以每轮发消息、
+    每次按停之前，都必须先钉回自己这条会话。
+    """
+    if not cid:
+        return False
+    if chat_now(cdp) == cid:
+        return True
+    try:
+        cdp.call("Page.navigate", {"url": "chrome://doubao-chat/chat/%s" % cid})
+    except Exception as e:
+        log("切换会话导航失败：%r" % (e,))
+        return False
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        time.sleep(0.4)
+        if chat_now(cdp) != cid:
+            continue
+        for _ in range(12):
+            try:
+                if cdp.js("!!document.querySelector(%r)" % SEL_EDITOR):
+                    log("已切回会话 %s" % cid)
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.3)
+        return True
+    log("切回会话 %s 超时" % cid)
+    return False
+
+
+def click_stop(cdp: "Cdp | None" = None, chat_id: str | None = None) -> str:
+    """点掉豆包里的「停止生成」。
+
+    2026-12-05 两个坑：
+      1. 只点「第一个可见的」停止按钮不够用 —— 页面里同时挂着多个会话的 DOM，
+         正在生成的那个可能处在隐藏容器里（offsetParent 为 null），于是明明在写
+         却返回 none。改成把文档里所有停止按钮都点一遍：只有正在跑的那一轮会响应。
+      2. 不能走 with_lock —— 暂停要立刻见效，而排队锁正被「正在生成的那一轮」握着，
+         等锁等于永远等不到。
+    """
+    own = cdp is None
+    if own:
+        cdp = Cdp()
+    try:
+        if chat_id:
+            # 正在生成的那一轮在它自己的会话里；点之前必须切回去。
+            # 切不回去就别点：当前页面是用户正看的另一条对话，点了会误停别人的那一轮。
+            if chat_now(cdp) != chat_id and not goto_chat(cdp, chat_id):
+                log("切不回会话 %s，放弃按停（避免误停当前显示的对话）" % chat_id)
+                emit({"type": "stopped", "result": "wrong-chat"})
+                return "wrong-chat"
+        v = cdp.js(
+            "(()=>{"
+            # ① 认识的按钮（普通对话的输入框按钮 + 任务模式右下角的圆形 ■）
+            "const known=[...document.querySelectorAll(%r)]"
+            "  .concat([...document.querySelectorAll('[data-testid=\"chat_input_local_break_button\"]')]);"
+            "for(const s of known){try{s.click()}catch(e){}}"
+            "if(known.length)return 'clicked:'+known.length;"
+            # ② 不认识就按语义找：aria-label / title / data-testid 里带「停止/暂停/终止」
+            "const byAttr=[...document.querySelectorAll('[aria-label],[title],[data-testid]')]"
+            "  .filter(e=>/停止|暂停|终止/.test((e.getAttribute('aria-label')||'')+(e.getAttribute('title')||'')+(e.getAttribute('data-testid')||'')))"
+            "  .filter(e=>(e.innerText||'').trim().length<=8);"
+            "if(byAttr.length){for(const e of byAttr){try{e.click()}catch(x){}}return 'clicked-attr:'+byAttr.length;}"
+            # ③ 再按文案找：只有几个字的叶子节点里写着「停止生成 / 停止 / 暂停」
+            "const byText=[...document.querySelectorAll('button,[role=\"button\"],span,div')]"
+            "  .filter(e=>{const t=(e.innerText||'').trim();return t.length<=6&&/^(停止生成|停止|暂停|终止|取消生成)$/.test(t)});"
+            "if(byText.length){for(const e of byText){try{e.click()}catch(x){}}return 'clicked-text:'+byText.length;}"
+            "return 'none'})()" % SEL_STOP)
+        if v == "none":
+            # 2026-12-05 用户要求：删掉「刷新整个豆包」这个兜底。
+            # 任务模式下没有停止控件时就停手，不刷新页面（刷新会打断用户正在看的界面，
+            # 还会让桥自己的 CDP 连接失效）。
+            log("页面上没有停止控件，按停改为放弃（不再刷新页面）")
+    finally:
+        if own and cdp is not None:
+            try:
+                cdp.ws.close()
+            except Exception:
+                pass
+    log("停止生成：%s" % v)
+    emit({"type": "stopped", "result": v})
+    return v or "none"
+
+
+def _take_stop_flag() -> bool:
+    """桥收到 Orca 的 cancel 时只做一件事：写下这个文件（1 毫秒，写完就算桥被连锅端掉也无所谓）。
+    正在生成的 dbask 自己轮询它、自己点停止 —— 这条路径不依赖桥还活着。
+
+    必须比时间戳：上一轮留下的标记文件（那个进程已经退出了，没人消费它）
+    不能让这一轮一启动就自杀 —— 2026-12-05 踩过，首轮设定刚发出去就被自己按停。
+    """
+    try:
+        if time.time() - os.path.getmtime(STOP_FLAG) > STOP_FLAG_TTL:
+            try:
+                os.remove(STOP_FLAG)
+            except OSError:
+                pass
+            return False
+    except OSError:
+        return False
+    if not os.path.exists(STOP_FLAG):
+        return False
+    try:
+        os.remove(STOP_FLAG)
+    except OSError:
+        pass
+    return True
+
+
+def _pid_alive(pid: int) -> bool:
+    """进程还在不在。Windows 上绝不能用 os.kill(pid, 0)——那会直接 TerminateProcess。"""
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return code.value == STILL_ACTIVE
+            return True
+        finally:
+            ctypes.windll.kernel32.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+LOCK = os.path.join(DIR, "dbask.lock")
 
 def with_lock(fn):
     """豆包只有一个对话，两个调用方同时发会把面板刷乱：串行化。"""
@@ -413,6 +712,22 @@ def with_lock(fn):
                 os.close(fd)
                 break
             except FileExistsError:
+                # 2026-12-05：豆包在 Orca 里被「暂停」时，正在生成的 dbask 会被连锅端掉，
+                # finally 里的清锁来不及跑，留下一个死锁 —— 之后每个 dbask 都要白等
+                # 10 分钟。改成认 pid：锁里的进程已经不在了就当陈旧锁清掉。
+                pid = 0
+                try:
+                    with open(LOCK, encoding="utf-8", errors="replace") as lf:
+                        pid = int((lf.read().strip() or "0"))
+                except Exception:
+                    pid = 0
+                if pid and pid != os.getpid() and not _pid_alive(pid):
+                    log("清掉已经死掉的 dbask 留下的锁（pid %d）" % pid)
+                    try:
+                        os.remove(LOCK)
+                    except OSError:
+                        pass
+                    continue
                 try:
                     if time.time() - os.path.getmtime(LOCK) > 1800:  # 陈旧锁
                         os.remove(LOCK)
@@ -438,6 +753,15 @@ def with_lock(fn):
 def ask(args) -> int:
     cdp = Cdp()
 
+    if args.stop:
+        v = cdp.js(
+            "(()=>{const s=document.querySelector(%r);"
+            "if(s&&s.offsetParent!==null){s.click();return 'clicked'}return 'none'})()"
+            % SEL_STOP)
+        log("停止生成：%s" % v)
+        emit({"type": "stopped", "result": v})
+        return 0
+
     if args.status:
         a = cdp.last_answer()
         out = {"ok": True, "busy": cdp.busy(), "draft": cdp.draft()[:80],
@@ -452,9 +776,28 @@ def ask(args) -> int:
         log("缺少问题文本")
         return 2
 
+    # 先钉回自己那条会话：豆包桌面只有一个窗口，用户可能正开着别的对话
+    want_chat = getattr(args, "chat_id", None)
+    if want_chat and not goto_chat(cdp, want_chat):
+        log("切不到目标会话 %s，本轮不发送（发出去就会落进用户正看的那条）" % want_chat)
+        emit({"type": "final", "ok": False, "question": args.question, "answer": "",
+              "chars": 0, "continued": 0, "error": "chat-switch-failed"})
+        return 5
+
+    # 清掉上一轮遗留的停止标记：那个进程已经退出，没人消费它，
+    # 留着会让这一轮刚发出去就被自己按停（2026-12-05 踩过）。
+    try:
+        os.remove(STOP_FLAG)
+    except OSError:
+        pass
+
     # 有人在输入框里打草稿时不要覆盖
     draft = cdp.draft()
-    if draft and q not in draft and not args.force:
+    # 草稿如果本来就是我们自己（或 Orca）写进去的系统消息、或者只是本轮要发的半截，
+    # 就不算「别人的草稿」—— 否则一次发送失败会把输入框锁死，之后每一轮都被挡在这里。
+    _ours = (draft.startswith("[Your SOUL.md") or draft.startswith("[Orca:")
+             or draft in q or q.startswith(draft[:40]))
+    if draft and q not in draft and not _ours and not args.force:
         log("输入框里有别人的草稿：%r —— 加 --force 才覆盖" % draft[:60])
         return 4
 
@@ -476,21 +819,110 @@ def ask(args) -> int:
     if args.new:
         if cdp.new_task():
             log("已新建工作任务（任务模式，有文件能力）")
-            time.sleep(2.5)
+            # URL 里要过一会儿才出现新会话 id；短了 chat_now 就是空，
+            # 桥拿不到 chat_id，之后每轮都退化成「跟着当前窗口走」。
+            for _w in range(20):
+                time.sleep(0.4)
+                if chat_now(cdp):
+                    break
+        else:
+            log("新建工作任务失败，本轮不发送（否则会写进当前显示的对话）")
+            emit({"type": "final", "ok": False, "question": q, "answer": "",
+                  "chars": 0, "continued": 0, "error": "new-task-failed"})
+            return 5
+
+    cur_chat = chat_now(cdp)
+    if cur_chat:
+        emit({"type": "chat", "chat_id": cur_chat})
+        log("本轮豆包会话：%s" % cur_chat)
+
+    # 模型对齐必须放在 new_task 之后：新建工作任务会把模型重置成默认值，
+    # 早先在桥里「先切模型、再 new_task」，切换就被这一步冲掉了。
+    want_model = getattr(args, "want_model", None)
+    want_effort = getattr(args, "want_effort", None)
+    if want_model or want_effort:
+        m, e, sw = sync_model(cdp, want_model, want_effort)
+        emit({"type": "model", "model": m, "effort": e, "switched": sw})
+        log("模型对齐：%r/%r%s" % (m, e, "（本轮切过）" if sw else ""))
+
+    # 发送前最后一道闸：从切会话到现在，用户随时可能点开别的对话。
+    # 豆包只有一个窗口，写谁就是谁 —— 这里不确认，消息就会落进用户正看的那条。
+    expect_chat = cur_chat or want_chat or ""
+    if expect_chat and chat_now(cdp) != expect_chat:
+        log("窗口被切走（现在=%s，应为=%s），切回后再说" % (chat_now(cdp), expect_chat))
+        if not goto_chat(cdp, expect_chat):
+            log("切不回目标会话，本轮放弃发送，避免把消息塞进别的对话")
+            emit({"type": "final", "ok": False, "question": q, "answer": "",
+                  "chars": 0, "continued": 0, "error": "chat-switch-failed"})
+            return 5
 
     before = cdp.last_answer()
     before_count = cdp.answer_count()
     st = cdp.send(q)
     log("已发送（%s）：%s" % (st, q[:60]))
+    if st != "clicked":
+        # 没点上发送键就收手：继续往下会在 wait_answer 里白等到超时（实测 240 秒）。
+        # 常见于「目标会话根本不存在」或页面还是空白态。
+        log("发送键没点上（%s），本轮放弃" % st)
+        emit({"type": "final", "ok": False, "question": q, "answer": "",
+              "chars": 0, "continued": 0, "error": "send-failed"})
+        return 5
+    if expect_chat and chat_now(cdp) != expect_chat:
+        log("发送后会话已变（现在=%s，应为=%s），这一轮可能落进别的对话"
+            % (chat_now(cdp), expect_chat))
+    # 发送后再确认一次：这句话确实出现在当前会话的气泡里。
+    # 不确认的话，「发出去了但落进别人对话」要等答案回来才发现，那时已经串了。
+    # 长文本 / 多行的 markdown 在气泡里会被渲染（"## First run" 变成标题），
+    # 前缀比对必然对不上 —— 那种消息不做气泡确认，交给会话 id 与答案判定兜底。
+    _ackable = len(q) <= 200 and "\n" not in q and not q.lstrip().startswith("#")
+    acked = not _ackable
+    qk = re.sub(r"\s+", "", q)[:12]
+    for _ack in (range(14) if _ackable else range(0)):
+        time.sleep(0.3)
+        try:
+            bub = re.sub(r"\s+", "", cdp.last_bubble() or "")
+            if qk and qk in bub:
+                acked = True
+                break
+        except Exception:
+            pass
+    if not acked:
+        # 没确认到气泡就往下走，会在空窗期把上一条回答当成本轮产出（实测串过）。
+        log("发送后 4 秒没在气泡里确认到这句话，本轮放弃")
+        emit({"type": "final", "ok": False, "question": q, "answer": "",
+              "chars": 0, "continued": 0, "error": "send-unconfirmed"})
+        return 5
+    emit({"type": "sent", "round": 0, "chars": len(q)})
+
+    # 新建任务时 URL 里往往还没有会话 id，第一条发出去之后才有。
+    # 这一步拿不到，桥就永远不知道钉哪条，后面每轮都会退化成「跟着当前窗口走」。
+    _after_chat = ""
+    for _cw in range(8):          # 最多等 3.2 秒：新任务的会话 id 是发出去之后才生成的
+        _after_chat = chat_now(cdp) or ""
+        if _after_chat:
+            break
+        time.sleep(0.4)
+    if _after_chat and _after_chat != cur_chat:
+        cur_chat = _after_chat
+        emit({"type": "chat", "chat_id": _after_chat})
+        log("会话 id 发送后才出现：%s" % _after_chat)
+    if not expect_chat:
+        expect_chat = _after_chat
+
+    def on_progress(rnd, text):
+        emit({"type": "progress", "round": rnd, "text": text})
 
     rounds, answers = 0, []
     while True:
-        r = wait_answer(cdp, before, args.timeout, args.idle, before_count=before_count)
+        r = wait_answer(cdp, before, args.timeout, args.idle, before_count=before_count,
+                        rnd=rounds, on_progress=on_progress, expect_chat=expect_chat)
         answers.append(r["text"])
+        emit({"type": "round_end", "round": rounds, "text": r["text"], "chars": r["chars"],
+              "seconds": r["seconds"], "stopped": r["stopped"]})
         log("第 %d 轮：%d 字 / %.0fs / %s" % (
             rounds + 1, r["chars"], r["seconds"],
-            "已停" if r["stopped"] else "等待超时"))
-        if not r["stopped"]:
+            "已按要求停止" if r.get("cancelled") else ("已停" if r["stopped"] else "等待超时")))
+        if r.get("cancelled") or not r["stopped"]:
             break
         if not args.continue_ or rounds >= args.max_continue:
             break
@@ -502,10 +934,16 @@ def ask(args) -> int:
         rounds += 1
         before = cur
         before_count = cdp.answer_count()
+        if expect_chat and chat_now(cdp) != expect_chat and not goto_chat(cdp, expect_chat):
+            log("补继续前窗口被切走且切不回（应为=%s），停止补写" % expect_chat)
+            break
         cdp.send("继续" if rounds == 1 else "继续，接着上面往下写")
         log("补第 %d 次「继续」" % rounds)
-        r2 = wait_answer(cdp, before, args.timeout, args.idle, before_count=before_count)
+        r2 = wait_answer(cdp, before, args.timeout, args.idle, before_count=before_count,
+                         rnd=rounds, on_progress=on_progress, expect_chat=expect_chat)
         answers.append(r2["text"])
+        emit({"type": "round_end", "round": rounds, "text": r2["text"], "chars": r2["chars"],
+              "seconds": r2["seconds"], "stopped": r2["stopped"]})
         grew = len(r2["text"] or "") - prev_len
         log("  → %d 字（%+d）/ %.0fs / %s" % (
             r2["chars"], grew, r2["seconds"], "已停" if r2["stopped"] else "超时"))
@@ -516,6 +954,9 @@ def ask(args) -> int:
             break
 
     final = answers[-1] if answers else ""
+    emit({"type": "final", "ok": bool((final or "").strip()), "question": q,
+          "answer": final, "chars": len(final or ""), "continued": rounds,
+          "bubble": norm(cdp.last_bubble())[:120]})
     if args.json:
         print(json.dumps({
             "ok": bool(final.strip()),
@@ -525,7 +966,7 @@ def ask(args) -> int:
             "continued": rounds,
             "bubble": norm(cdp.last_bubble())[:120],
         }, ensure_ascii=False))
-    else:
+    elif not STREAM:
         print("\n===== 豆包回复（%d 字，补了 %d 次） =====" % (len(final or ""), rounds))
         print(final)
     return 0 if (final or "").strip() else 3
@@ -535,6 +976,7 @@ def main() -> int:
     p = argparse.ArgumentParser(description="指挥豆包：发问、等答案、停了自动补继续")
     p.add_argument("question", nargs="?", default="")
     p.add_argument("--status", action="store_true", help="只看状态，不发消息")
+    p.add_argument("--stop", action="store_true", help="让豆包停下正在进行的生成")
     p.add_argument("--json", action="store_true", help="机器可读输出")
     p.add_argument("--new", action="store_true", help="先开新工作任务（任务模式，能读写文件）")
     p.add_argument("--no-continue", dest="continue_", action="store_false", help="停下也不补继续")
@@ -544,8 +986,19 @@ def main() -> int:
     p.add_argument("--idle", type=int, default=8, help="连续多少秒无变化算停（秒）")
     p.add_argument("--force", action="store_true", help="覆盖输入框里的草稿")
     p.add_argument("--force-busy", action="store_true", help="豆包正在输出也强插")
+    p.add_argument("--stream", action="store_true",
+                   help="ndJSON 事件流（progress/round_end/final），供桥上做真流式")
+    p.add_argument("--want-model", default=None, help="发问前把豆包切到这个模型")
+    p.add_argument("--want-effort", default=None, help="发问前把推理强度切到这一档")
+    p.add_argument("--chat-id", default=None, help="钉在哪条豆包会话里（发问/按停前先切回去）")
     args = p.parse_args()
+    global STREAM
+    STREAM = bool(args.stream)
     try:
+        if args.stop:
+            # 不走 ask()/with_lock：锁此刻正被「正在生成的那一轮」握着，排队=永远等不到
+            click_stop(chat_id=getattr(args, "chat_id", None))
+            return 0
         return ask(args)
     except SystemExit as e:
         log(str(e))

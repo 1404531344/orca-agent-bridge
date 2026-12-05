@@ -41,14 +41,30 @@ def pick_page():
 
 
 class Picker:
-    def __init__(self):
+    def __init__(self, hook=None, title=""):
+        """hook: 可选，把 CDP 调用挂到调用方已有的连接上（省一次握手 + 一个进程）。
+
+        dbask.py 里就是这么用的：它本来就有一条到豆包页面的 CDP 连接，
+        读/切模型没必要再起一个 Python 进程重新连一遍。
+        """
+        if hook is not None:
+            self.title = title or ""
+            self.ws = None
+            self.mid = 0
+            self._hook = hook
+            self._own = False
+            return
         target = pick_page()
         self.title = target.get("title")
         self.ws = websocket.create_connection(target["webSocketDebuggerUrl"],
                                               suppress_origin=True, max_size=None, timeout=25)
         self.mid = 0
+        self._hook = None
+        self._own = True
 
     def call(self, method, params=None):
+        if self._hook is not None:
+            return self._hook(method, params or {})
         self.mid += 1
         my = self.mid
         self.ws.send(json.dumps({"id": my, "method": method, "params": params or {}}))
@@ -270,6 +286,8 @@ return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2});})()""" % BTN)
         return True, self.current()
 
     def close_ws(self):
+        if not getattr(self, "_own", True):
+            return          # 连接是别人的，不关
         try:
             self.ws.close()
         except Exception:
