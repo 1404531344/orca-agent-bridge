@@ -30,3 +30,7 @@ asar_packed/
 *.asar
 *.asar.bak*
 .cleanup/
+
+# 临时调试脚本
+_*.py
+_*/
