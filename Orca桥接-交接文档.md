@@ -371,3 +371,9 @@ Remove-Item 'D:\Tools\db\v2\dbask.lock','D:\Tools\db\v2\dbask.stop' -Force -Erro
 - 豆包真问题 → 11.5 秒正确回答（`我是豆包，你可以理解为…`）；
 - WorkBuddy 真问题 → 10.0 秒 `2+2 等于 4。`；
 - `dbask.py` 直连 → 12 秒 `1+1 等于 2。`。
+补充（同一天 05:26）：Orca 的 first-run 规则**不一定带 `]` 收尾**，实测 prompt 是「…Explain a feature when it comes up.\n\n？」。
+按 `rfind("]")` 只切掉 187 字，剩下的规则连同用户的「？」被整段当成宿主管控丢掉，用户看到两条
+「（我在。直接说要做什么就行。）」。现在改成：先按 `]` 切，切不动就按规则的最后一句
+（`Start your first-run setup.` / `Explain a feature when it comes up.`）切，把用户的话从尾部抠出来；
+只有一个标点（`？`、`...`）的轮次直接本地回一句，不再白开一轮豆包（实测那轮要 13 秒，豆包只会回
+「当前目录是空的，不确定你想问什么」）。

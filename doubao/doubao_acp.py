@@ -121,6 +121,42 @@ _SYS_BLOCK_PREFIXES = ("[Orca:", "[Your SOUL.md")
 _ONBOARD_HINTS = ("first-run setup", "you were just created", "start your first-run")
 
 
+_ORCA_TAIL_MARKERS = ("Start your first-run setup.", "start your first-run setup.",
+                      "Explain a feature when it comes up.", "explain a feature when it comes up.")
+_PING_CHARS = set("？?！!。.~～…，,、 \t\n")
+
+
+def _orca_tail(text: str) -> str:
+    """从「[Orca: 一大段规则] 用户的话」里取出用户的话。
+
+    实测有两种写法：规则以 `]` 收尾（直接切），或者根本没写 `]`、规则一路铺到
+    最后一句（"…Explain a feature when it comes up." / "…Start your first-run setup."），
+    用户的话紧跟在后面。后一种按「结束句」切，不能整段当规则丢掉。
+    """
+    t = (text or "").strip()
+    if not t.startswith("[Orca:"):
+        return t
+    i = t.find("]")
+    if 0 < i < len(t) - 1:
+        rest = t[i + 1:].strip()
+        if rest and not rest.startswith("[Orca:"):
+            return rest
+    cut = -1
+    for m in _ORCA_TAIL_MARKERS:
+        j = t.rfind(m)
+        if j >= 0:
+            cut = max(cut, j + len(m))
+    if cut > 0:
+        return t[cut:].strip()
+    return ""
+
+
+def _is_ping(text: str) -> bool:
+    """只有一个问号/句号这类标点：没有可答的内容，不值得开一轮豆包。"""
+    t = (text or "").strip()
+    return 0 < len(t) <= 3 and all(c in _PING_CHARS for c in t)
+
+
 def _is_sys_block(text: str) -> bool:
     return (text or "").lstrip().startswith(_SYS_BLOCK_PREFIXES)
 
@@ -1045,10 +1081,22 @@ class AcpServer:
             if _uo and not _is_onboarding(_uo):
                 question = _uo
                 log("从独立块取到用户话（%d 字）" % len(question))
+        if _is_onboarding(question):
+            # 用户的「？」常常粘在规则最后一句后面，先从尾部抠出来再判断。
+            _tail = _orca_tail(question)
+            if _tail and not _is_onboarding(_tail):
+                log("从 onboarding 文本尾部取到用户话（%d 字）" % len(_tail))
+                question = _tail
         if not question:
             log("Orca 只发了宿主管控前缀、没有用户话，这一轮不发")
             sess["first"] = False
             self.send_chunk(sid, "（已收到这次的设定更新。）")
+            self.reply(rid, {"stopReason": "end_turn"})
+            return
+
+        if _is_ping(question):
+            log("用户只发了一个标点（%r），不叫豆包" % question)
+            self.send_chunk(sid, "（我在，有具体的事直接说就行。）")
             self.reply(rid, {"stopReason": "end_turn"})
             return
 
