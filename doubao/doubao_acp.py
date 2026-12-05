@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -96,8 +97,25 @@ BOT_CHATS = os.path.join(HERE, "bot_chats.json")
 BOT_CHAT_MAX_TURNS = 12
 
 
+_WINPATH_RE = re.compile(r"[A-Za-z]:\\[^\s\"'*?<>|;,)]+")
+_RUNTOK_RE = re.compile(r"\brun-[A-Za-z0-9]+")
+
+
+def _norm_prompt(s: str) -> str:
+    """抹掉每轮都会变的路径，只留真正的设定内容。
+
+    Orca 把当前工作目录写进了 system prompt（如
+    `...\\orca\\acp-tool-free\\run-PvkbNH`、`C:\\Users\\fz\\.orca\\bots\\bot-17`），
+    每次 run 的目录都不一样；直接对整个文本取 hash 会导致「设定每轮都变」，
+    永远判成首轮、每轮都重发 3000 字设定。归一化后同一 bot 才稳定命中。
+    """
+    s = _WINPATH_RE.sub("<PATH>", s or "")
+    s = _RUNTOK_RE.sub("<RUN>", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def _bot_key(sys_prompt: str) -> str:
-    return hashlib.sha1((sys_prompt or "").encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha1(_norm_prompt(sys_prompt).encode("utf-8")).hexdigest()[:16]
 
 
 def _load_bot_chats() -> dict:
@@ -575,38 +593,60 @@ class AcpServer:
         ]
 
     def apply_config(self, cfg_id, value):
-        """真的去豆包桌面版里切模型 / 推理强度。"""
-        cat = self.get_catalog()
-        if cfg_id == "model":
-            self.intended["model"] = str(value)
-            res = _run_dbmodel(["--set-model", str(value)], timeout=60)
-            ok = bool(res and res.get("ok"))
-            info = (res or {}).get("info") or ""
-            log("apply model=%r ok=%s info=%s" % (value, ok, info))
-            if info:
-                parts = info.split("|")
-                cat["current_model"] = parts[0].strip() or cat.get("current_model")
-                if len(parts) > 1:
-                    cat["current_effort"] = parts[1].strip() or cat.get("current_effort")
-                # 档位清单是跟着模型走的，换了模型就先标成未知，等这轮答完再补读
-                cat["efforts_model"] = None
-                persist_current(cat)
-            return ok
-        if cfg_id == "effort":
-            self.intended["effort"] = str(value)
-            res = _run_dbmodel(["--set-effort", str(value)], timeout=60)
-            ok = bool(res and res.get("ok"))
-            info = (res or {}).get("info") or ""
-            log("apply effort=%r ok=%s info=%s" % (value, ok, info))
-            if info:
-                parts = info.split("|")
-                if parts[0].strip():
-                    cat["current_model"] = parts[0].strip()
-                if len(parts) > 1 and parts[1].strip():
-                    cat["current_effort"] = parts[1].strip()
-                persist_current(cat)
-            return ok
+        """切模型 / 推理强度：立刻回 Orca，真正切换丢后台。
+
+        切换要起一个 dbmodel 子进程、点一遍豆包浮层，最长 60 秒。以前这里
+        是**同步等**的：这期间 serve 主线程不读 stdin，Orca 发来的
+        session/cancel 只能躺在管道里 —— 用户看到的就是「点了暂停，过好几秒
+        才停」。现在先把 intended 记上、马上返回，后台切完再推一次
+        config_option_update 把值纠正成真实值（adoptSatisfiedWrite 要求上报
+        值必须等于应用真实值，否则 Orca 下次根本不发 set_config_option）。
+        """
+        if cfg_id not in ("model", "effort"):
+            return True
+        val = str(value)
+        self.intended[cfg_id] = val
+        # 连点两次下拉时，旧结果不能盖掉新结果
+        gen = self._cfg_gen = getattr(self, "_cfg_gen", 0) + 1
+        threading.Thread(target=self._apply_config_worker,
+                         args=(cfg_id, val, gen), daemon=True).start()
         return True
+
+    def _apply_config_worker(self, cfg_id, value, gen):
+        try:
+            res = _run_dbmodel(["--set-" + cfg_id, value], timeout=60)
+        except Exception as e:
+            log("apply %s=%r 异常：%r" % (cfg_id, value, e))
+            return
+        if gen != getattr(self, "_cfg_gen", 0):
+            log("apply %s=%r 结果过期（中间又切过），丢弃" % (cfg_id, value))
+            return
+        ok = bool(res and res.get("ok"))
+        info = (res or {}).get("info") or ""
+        log("apply %s=%r ok=%s info=%s" % (cfg_id, value, ok, info))
+        cat = self.get_catalog()
+        if info:
+            parts = info.split("|")
+            if parts[0].strip():
+                cat["current_model"] = parts[0].strip()
+            if len(parts) > 1 and parts[1].strip():
+                cat["current_effort"] = parts[1].strip()
+            if cfg_id == "model":
+                # 档位清单是跟着模型走的，换了模型先标成未知，等这轮答完再补读
+                cat["efforts_model"] = None
+            persist_current(cat)
+        if not ok:
+            return
+        opts = self.config_options(refresh=False)
+        for sid in list(self.sessions.keys()):
+            try:
+                self.notify("session/update", {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "config_option_update",
+                               "configOptions": opts},
+                })
+            except Exception as e:
+                log("apply 推 config_options 失败（%s）：%r" % (sid, e))
 
     def on_model_event(self, sid, model, effort, switched=None):
         """dbask 每轮开头回报的「豆包此刻真在用哪个模型」，照抄回给 Orca。
@@ -980,11 +1020,21 @@ class AcpServer:
                 log("设定未变（%s），复用豆包会话 %s（第 %d 轮），跳过注入"
                     % (_key, _cid, int(_rec.get("turns") or 0) + 1))
         if first and sys_prompt:
+            # Orca 的 system prompt 里有一大段 `## Tools`（gh / linear / slack / orca CLI 用法）。
+            # 豆包跑在浏览器里，既没有 shell 也发不出 orca 命令，这段对它是纯噪声：
+            # 内联时裁掉，只保留身份与行为规则（原文照旧留在 settings_file 里指路）。
+            _inline = sys_prompt
+            _ti = _inline.find("\n## Tools")
+            if _ti > 0:
+                _nx = _inline.find("\n## ", _ti + 1)
+                _inline = _inline[:_ti] + ("" if _nx < 0 else _inline[_nx:])
+                log("首轮内联裁掉 Tools 段（%d 字 → %d 字）"
+                    % (len(sys_prompt), len(_inline)))
             # 豆包输入框吃不下几万字：前 3000 字照旧内联（身份/职责通常都在开头），
             # 其余部分不丢——整份已落到工作区文件里，给它指路。
-            head = sys_prompt
-            if len(sys_prompt) > 3000:
-                head = sys_prompt[:3000] + "\n……（其余设定已省略）"
+            head = _inline
+            if len(_inline) > 3000:
+                head = _inline[:3000] + "\n……（其余设定已省略）"
             pointer = ""
             if len(sys_prompt) > 3000 and sess.get("settings_file"):
                 pointer = ("\n\n【完整常驻设定（共 %d 字）已写入本工作区文件：%s\n"

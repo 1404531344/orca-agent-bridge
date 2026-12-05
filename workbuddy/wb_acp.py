@@ -60,6 +60,26 @@ def log(msg: str) -> None:
         pass
 
 
+def rotate_logs(max_bytes=2 * 1024 * 1024):
+    """日志轮转：超过 2MB 改名成 *.log.1，只留一份旧的（serve 启动时做）。"""
+    d = os.path.dirname(LOG_FILE) or HERE
+    try:
+        names = [n for n in os.listdir(d) if n.endswith(".log")]
+    except Exception:
+        return
+    for name in names:
+        p = os.path.join(d, name)
+        try:
+            if os.path.getsize(p) < max_bytes:
+                continue
+            old = p + ".1"
+            if os.path.exists(old):
+                os.remove(old)
+            os.replace(p, old)
+        except Exception as e:
+            log("rotate %r 失败：%r" % (name, e))
+
+
 # ============================================================ 本地 CDP 模式
 try:
     import wbask  # noqa: E402
@@ -157,6 +177,7 @@ class LocalAcp:
         self.lock = threading.Lock()
         self.write_lock = threading.Lock()
         self.mode = "default"
+        self.active = 0             # 正在跑的轮数（stdin EOF 时据此决定要不要按停）
         self.catalog = None
         self.intended = {}
         self.reported = {}
@@ -299,6 +320,7 @@ class LocalAcp:
             instr, src = read_instructions(params.get("cwd"))
             with self.lock:
                 self.sessions[sid] = {"first": True, "system_prompt": instr,
+                                      "settings_path": src,
                                       "cancelled": threading.Event()}
             log("session/new -> %s (instructions %d 字，来自 %s)"
                 % (sid, len(instr), src or "无"))
@@ -309,6 +331,7 @@ class LocalAcp:
             instr, src = read_instructions(params.get("cwd"))
             with self.lock:
                 self.sessions[sid] = {"first": True, "system_prompt": instr,
+                                      "settings_path": src,
                                       "cancelled": threading.Event()}
             log("session/load -> %s（instructions %d 字）" % (sid, len(instr)))
             self.reply(rid, {"configOptions": self.config_options()})
@@ -352,6 +375,10 @@ class LocalAcp:
                 sess = self.sessions.get(sid)
             if sess:
                 sess["cancelled"].set()
+            # Orca 的 cancel 经常落到一个新拉起的桥进程上（里面没有这条会话），
+            # 所以按停 WorkBuddy 要无条件执行 —— 它本来就是个全局动作。
+            log("cancel: %s（本进程%s该会话）" % (sid, "有" if sess else "没有"))
+            self._stop_generation()
             if rid is not None:
                 self.reply(rid, {})
             return
@@ -363,6 +390,22 @@ class LocalAcp:
             self.reply(rid, {})
 
     # ---------------- 提问 ----------------
+    def _stop_generation(self):
+        """按停 WorkBuddy 桌面版里正在生成的那一轮（同步做）。
+
+        Orca 暂停/停止会发 session/cancel，但应用自己不会停 —— 早先桥只结束等待，
+        WorkBuddy 还在接着写。必须同步：Orca 发完 cancel 常常一秒内就断开 stdin。
+        这里用一条独立连接去点停止按钮，不抢正在用的那条。
+        """
+        try:
+            c = wbask.Cdp(port=CDP_PORT)
+            res = c.stop()
+            log("已请求 WorkBuddy 停止生成：%r" % (res,))
+            return res
+        except Exception as e:
+            log("停止 WorkBuddy 生成失败：%r" % (e,))
+            return None
+
     def start_prompt(self, rid, params):
         sid = params.get("sessionId")
         with self.lock:
@@ -393,13 +436,20 @@ class LocalAcp:
         sess["first"] = False
         sys_prompt = (sess.get("system_prompt") or "").strip()
         if first and sys_prompt:
-            # 常驻设定几万字，WorkBuddy 输入框吃不下，截到 3000 字
+            # 输入框吃不下几万字：前 3000 字内联，其余靠指回原文件补齐
+            head = sys_prompt
             if len(sys_prompt) > 3000:
-                sys_prompt = sys_prompt[:3000] + "\n……（其余设定已省略）"
-            question = ("【以下是你在这个对话里的常驻设定，请严格遵守】\n%s\n\n【用户消息】\n%s"
-                        % (sys_prompt, question))
+                head = sys_prompt[:3000] + "\n……（其余设定已省略）"
+            pointer = ""
+            if len(sys_prompt) > 3000 and sess.get("settings_path"):
+                pointer = ("\n\n【完整设定（共 %d 字）在 %s\n"
+                           "需要细节时先读这个文件，再回答】"
+                           % (len(sys_prompt), sess["settings_path"]))
+            question = ("【以下是你在这个对话里的常驻设定，请严格遵守】\n%s%s\n\n【用户消息】\n%s"
+                        % (head, pointer, question))
             sess["system_prompt"] = ""
-            log("首轮已注入常驻设定 %d 字" % len(sys_prompt))
+            log("首轮已注入常驻设定 %d 字（全文 %d 字，文件 %s）"
+                % (len(head), len(sys_prompt), sess.get("settings_path") or "无"))
 
         def emit(text):
             if not text:
@@ -411,17 +461,21 @@ class LocalAcp:
             })
 
         def worker():
+            self.active += 1
             try:
-                self.sync_model(sid)
-            except Exception as e:
-                log("sync_model 失败：%r" % (e,))
-            try:
-                self._ask(question, first, emit, sess["cancelled"], rid)
-            except Exception as e:
-                log("ask 异常：%r" % (e,))
-                reset_cdp()
-                emit("（WorkBuddy 没回话：%s）" % (e,))
-                self.reply(rid, {"stopReason": "end_turn"})
+                try:
+                    self.sync_model(sid)
+                except Exception as e:
+                    log("sync_model 失败：%r" % (e,))
+                try:
+                    self._ask(question, first, emit, sess["cancelled"], rid)
+                except Exception as e:
+                    log("ask 异常：%r" % (e,))
+                    reset_cdp()
+                    emit("（WorkBuddy 没回话：%s）" % (e,))
+                    self.reply(rid, {"stopReason": "end_turn"})
+            finally:
+                self.active -= 1
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -434,9 +488,10 @@ class LocalAcp:
                 cdp.new_task()
                 time.sleep(1.2)
             before = cdp.assistant_count()
+            before_ans = cdp.last_answer()
             if not cdp.send(question):
                 self.reply(rid, {"stopReason": "end_turn"})
-                emit("（WorkBuddy 发送按钮点不动）")
+                emit("（WorkBuddy 没发出去：%s）" % (getattr(cdp, "last_error", "") or "未知原因"))
                 return
             log("sent in %.1fs" % (time.time() - t0))
 
@@ -449,17 +504,20 @@ class LocalAcp:
                     self.reply(rid, {"stopReason": "cancelled"})
                     return
                 now_cnt = cdp.assistant_count()
-                if not started and now_cnt <= before:
-                    time.sleep(0.4)
-                    continue
-                started = True
+                if now_cnt > before:
+                    started = True
                 cur = cdp.last_answer()
                 # 生成中的「WorkBuddy / 已处理 Ns / 思考中」这类外壳不算正文，
                 # 只累计真正的 markdown 文本；答完再一次性分片发出去。
                 if cur != sent_text:
                     sent_text = cur
                     last_change = time.time()
-                if sent_text.strip() and not cdp.busy() and time.time() - last_change >= 1.0:
+                # 「这一轮有了新内容」有两种表现：多出一条 .cr-agent（常见），
+                # 或者还是同一个气泡但正文变了（消息续在原轮里）。早先只看条数，
+                # 第二种情况会一直 started=False，硬等满 ASK_TIMEOUT —— 表现就是
+                # 在 Orca 里暂停/停止一次之后，WorkBuddy 再也不回话。
+                fresh = started or (sent_text.strip() and sent_text != before_ans)
+                if fresh and sent_text.strip() and not cdp.busy() and time.time() - last_change >= 1.0:
                     log("done in %.1fs, %d chars" % (time.time() - t0, len(sent_text)))
                     step = 400
                     for i in range(0, len(sent_text), step):
@@ -475,6 +533,7 @@ class LocalAcp:
         self.reply(rid, {"stopReason": "end_turn"})
 
     def serve(self):
+        rotate_logs()
         log("local serve start argv=%r" % (sys.argv,))
         while True:
             try:
@@ -483,7 +542,10 @@ class LocalAcp:
                 log("stdin 读失败：%r" % (e,))
                 return
             if not raw:
-                log("stdin EOF -> exit")
+                log("stdin EOF -> exit（在跑 %d 轮）" % self.active)
+                if self.active > 0:
+                    # Orca 关掉桥时 WorkBuddy 不会自己停，走之前先按停
+                    self._stop_generation()
                 return
             line = raw.decode("utf-8", errors="replace").strip()
             if not line:
@@ -865,6 +927,7 @@ class Bridge:
         threading.Thread(target=worker, daemon=True).start()
 
     def serve(self):
+        rotate_logs()
         log("http serve start argv=%r" % (sys.argv,))
         while True:
             try:

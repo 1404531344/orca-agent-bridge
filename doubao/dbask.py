@@ -819,12 +819,16 @@ def ask(args) -> int:
     if args.new:
         if cdp.new_task():
             log("已新建工作任务（任务模式，有文件能力）")
-            # URL 里要过一会儿才出现新会话 id；短了 chat_now 就是空，
-            # 桥拿不到 chat_id，之后每轮都退化成「跟着当前窗口走」。
-            for _w in range(20):
-                time.sleep(0.4)
+            # 会话 id 要等页面切过去才出现在 URL 里。但**别在这儿死等**：
+            # 原来 20×0.4s 会把首轮硬拖慢最多 8 秒（实测 04:29 那轮 25 秒里
+            # 9 秒耗在这），而发送后还有 8×0.4s 的补取兜底，完全来得及。
+            # 这里只探 1.5 秒：拿到就钉住；拿不到就先发，发完再补。
+            for _w in range(5):
+                time.sleep(0.3)
                 if chat_now(cdp):
                     break
+            else:
+                log("新建任务后还没拿到会话 id，先发送、发完再补取")
         else:
             log("新建工作任务失败，本轮不发送（否则会写进当前显示的对话）")
             emit({"type": "final", "ok": False, "question": q, "answer": "",
