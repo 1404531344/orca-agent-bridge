@@ -1169,6 +1169,15 @@ class AcpServer:
     _IMG_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp",
                 "image/gif": "gif", "image/bmp": "bmp"}
 
+    def _emit_file(self, sid, ev):
+        """豆包的附件卡片：正文里只有文件名，把地址一并给出去。"""
+        name = (ev.get("name") or "文件").strip()[:60]
+        url = (ev.get("url") or "").strip()
+        if not url:
+            return
+        self.send_chunk(sid, "\n（附件：%s → %s）\n" % (name, url))
+        log("附件：%s -> %s" % (name, url))
+
     def _emit_image(self, sid, sess, ev):
         """豆包回答里的图片：落盘到工作区 images/，再发一段 markdown 图片。
 
@@ -1281,6 +1290,8 @@ class AcpServer:
                 elif t == "model":
                     self.on_model_event(sid, ev.get("model"), ev.get("effort"),
                                         ev.get("switched"))
+                elif t == "file":
+                    self._emit_file(sid, ev)
                 elif t == "image":
                     self._emit_image(sid, sess, ev)
             except Exception as e:

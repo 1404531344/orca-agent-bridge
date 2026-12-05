@@ -349,6 +349,28 @@ class Cdp:
             log("取图失败：%r" % (e,))
             return []
 
+    # 豆包把产物（文档/表格/压缩包）做成附件卡片时，正文里只有一行文件名，
+    # 真正能下载的是 <a href>。抓出来交给上层转成「（附件：名字 → 地址）」。
+    _FILES_JS = ("(()=>{const list=%s;if(!list.length)return [];"
+                 "const last=list[list.length-1];"
+                 "const box=(last.closest&&last.closest('[data-testid=receive_message]'))||last;"
+                 "const out=[];"
+                 "box.querySelectorAll('a[href]').forEach(a=>{"
+                 "const u=a.href||'';if(!u||u.indexOf('data:')===0)return;"
+                 "const name=(a.getAttribute('download')||a.innerText||'').trim().slice(0,120);"
+                 "const hit=/saman_temp_file|\\.(png|jpe?g|webp|gif|pdf|docx?|xlsx?|pptx?|zip|csv|md|txt|mp4)(\\?|#|$)/i.test(u);"
+                 "if(!hit&&!a.hasAttribute('download'))return;"
+                 "out.push({url:u.slice(0,600),name:name});});"
+                 "return out})()")
+
+    def answer_files(self):
+        """最后一条回复里的附件/下载链接：[{url, name}]。"""
+        try:
+            return self.js(self._FILES_JS % (self._AFTER_LAST_BUBBLE % (SEL_BUBBLE, SEL_ANSWER))) or []
+        except Exception as e:
+            log("取附件失败：%r" % (e,))
+            return []
+
     def last_bubble(self) -> str:
         return (self.js(
             "(()=>{const lists=[...document.querySelectorAll('[data-testid=\\\"message-list\\\"]')]"
@@ -457,6 +479,7 @@ def wait_answer(cdp: Cdp, before: str, timeout: int, idle: int, watch_quiet: boo
     gap = 0.35
     poll = 0.45 if STREAM else 0.7
     left_tries = 0
+    _media_next = 0.0
     while time.time() - t0 < timeout:
         if expect_chat and chat_now(cdp) != expect_chat:
             # 取答案期间被切到别的对话。不处理的话，下一次采样会把别人会话
@@ -505,6 +528,20 @@ def wait_answer(cdp: Cdp, before: str, timeout: int, idle: int, watch_quiet: boo
                         log("on_progress 失败：%r" % (e,))
         quiet = time.time() - last_change
         busy = cdp.busy()
+        if not (last or "").strip() and quiet >= 3.0 and time.time() >= _media_next:
+            # 只回图不写字时文本永远是空的，走不到下面的收尾判断（实测：
+            # 「画一张 128x128 的纯绿方块」回的就是 0 字 + 一张图）。
+            # 图是异步渲染出来的，所以每 3 秒复查一次，不能只查一次。
+            _media_next = time.time() + 3.0
+            try:
+                # 这里不能要求 not busy：豆包纯出图时会一直挂着「生成中」，
+                # 实测 busy 恒为 thinking，一要求就白等到 240 秒超时。
+                if cdp.answer_images():
+                    log("这一轮只有图片、没有文字，按已完成处理")
+                    return {"text": "", "chars": 0,
+                            "seconds": round(time.time() - t0, 1), "stopped": True}
+            except Exception as e:
+                log("空文本查图失败：%r" % (e,))
         if watch_quiet and (last or "").strip():
             # 收尾信号（preamble 变「共用时」）+ 文本 2 秒没动 → 立刻收工，
             # 不必再白等整个 idle。
@@ -1014,6 +1051,11 @@ def ask(args) -> int:
             "已按要求停止" if r.get("cancelled") else ("已停" if r["stopped"] else "等待超时")))
         if r.get("cancelled") or not r["stopped"]:
             break
+        if r["chars"] == 0 and cdp.answer_images():
+            # 纯图片回复（画图/截图）：没有文字可续写，补「继续」只会换来一段
+            # 「还要什么颜色」的寒暄，把真正的产出（图）挤掉。
+            log("这一轮只有图片、没有文字，不再补「继续」")
+            break
         if not args.continue_ or rounds >= args.max_continue:
             break
         cur = r["text"]
@@ -1044,13 +1086,25 @@ def ask(args) -> int:
             break
 
     final = answers[-1] if answers else ""
+    _fvs, _imgs = [], []
     try:
-        for _im in cdp.answer_images():
+        _fvs = cdp.answer_files()
+        for _fv in _fvs:
+            emit({"type": "file", "url": _fv.get("url") or "",
+                  "name": _fv.get("name") or ""})
+        _imgs = cdp.answer_images()
+        for _im in _imgs:
             emit({"type": "image", "data": _im.get("data") or "",
                   "src": _im.get("src") or "", "w": _im.get("w") or 0,
                   "h": _im.get("h") or 0})
     except Exception as _ie:
         log("发图事件失败：%r" % (_ie,))
+    if not (final or "").strip() and (_imgs or _fvs):
+        # 豆包可以只回一张图/一个附件、一个字都不写（实测画图就是这样）。
+        # 文字为空不代表失败，补一句占位说明，别让上层报「没拿到答案」。
+        final = "（%s）" % (
+            "图片 %d 张" % len(_imgs) if _imgs else "附件 %d 个" % len(_fvs))
+        log("文字为空但有 %d 个图片/附件，按有答案处理" % (len(_imgs) + len(_fvs)))
     emit({"type": "final", "ok": bool((final or "").strip()), "question": q,
           "answer": final, "chars": len(final or ""), "continued": rounds,
           "bubble": norm(cdp.last_bubble())[:120]})

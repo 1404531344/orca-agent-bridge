@@ -169,6 +169,11 @@ def read_instructions(cwd):
     return "", ""
 
 
+def _im_sig(im):
+    """图片指纹：src + data 前缀（有的图只有 data、没有 src）。"""
+    return (im.get("src") or "") + "|" + (im.get("data") or "")[:64]
+
+
 class LocalAcp:
     """ACP 服务：JSON-RPC 走 stdin/stdout，问题交给 WorkBuddy 桌面版回答。"""
 
@@ -468,7 +473,7 @@ class LocalAcp:
                 except Exception as e:
                     log("sync_model 失败：%r" % (e,))
                 try:
-                    self._ask(question, first, emit, sess["cancelled"], rid)
+                    self._ask(question, first, emit, sess["cancelled"], rid, sess)
                 except Exception as e:
                     log("ask 异常：%r" % (e,))
                     reset_cdp()
@@ -479,7 +484,54 @@ class LocalAcp:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _ask(self, question, first, emit, cancelled, rid):
+    _IMG_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp",
+                "image/gif": "gif", "image/bmp": "bmp"}
+
+    def _emit_media(self, cdp, emit, sess):
+        """答完之后补发图片与附件链接。
+
+        Orca 的 ACP 客户端只累加 text 块，图只能落盘给路径；附件同理。
+        """
+        base = os.path.dirname((sess or {}).get("settings_path") or "") or \
+            os.path.join(os.path.expanduser("~"), ".workbuddy", "bridge-media")
+        d = os.path.join(base, "images")
+        imgs = cdp.answer_images()
+        for im in imgs:
+            data = im.get("data") or ""
+            raw = b""
+            mime = "image/png"
+            if data.startswith("data:") and "," in data:
+                head, _, b64 = data.partition(",")
+                if ";" in head:
+                    mime = head[5:head.index(";")] or mime
+                import base64
+                try:
+                    raw = base64.b64decode(b64)
+                except Exception:
+                    raw = b""
+            dim = "%dx%d" % (int(im.get("w") or 0), int(im.get("h") or 0))
+            if not raw:
+                src = im.get("src") or ""
+                if src:
+                    emit("\n\n（WorkBuddy 回了张图，%s，地址：%s）\n" % (dim, src))
+                continue
+            try:
+                os.makedirs(d, exist_ok=True)
+                fn = time.strftime("%Y%m%d-%H%M%S") + "-%03d.%s" % (
+                    int(time.time() * 1000) % 1000, self._IMG_EXT.get(mime, "png"))
+                path = os.path.join(d, fn)
+                with open(path, "wb") as f:
+                    f.write(raw)
+            except Exception as e:
+                log("图片写盘失败：%r" % (e,))
+                continue
+            emit("\n\n（WorkBuddy 回了张图，%s %d KB，已存到：%s）\n"
+                 % (dim, max(1, len(raw) // 1024), path))
+            log("图片落盘：%s（%d 字节）" % (path, len(raw)))
+        for f in cdp.answer_files():
+            emit("\n（附件：%s → %s）\n" % ((f.get("name") or "文件")[:60], f.get("url") or ""))
+
+    def _ask(self, question, first, emit, cancelled, rid, sess=None):
         t0 = time.time()
         log("ask(first=%s): %s" % (first, question[:80].replace("\n", " ")))
         with _CDP_LOCK:
@@ -496,6 +548,10 @@ class LocalAcp:
                 time.sleep(1.2)
             before = cdp.assistant_count()
             before_ans = cdp.last_answer()
+            try:
+                before_imgs = {_im_sig(im) for im in cdp.answer_images()}
+            except Exception:
+                before_imgs = set()
             if not cdp.send(question):
                 self.reply(rid, {"stopReason": "end_turn"})
                 emit("（WorkBuddy 没发出去：%s）" % (getattr(cdp, "last_error", "") or "未知原因"))
@@ -524,6 +580,24 @@ class LocalAcp:
                 # 第二种情况会一直 started=False，硬等满 ASK_TIMEOUT —— 表现就是
                 # 在 Orca 里暂停/停止一次之后，WorkBuddy 再也不回话。
                 fresh = started or (sent_text.strip() and sent_text != before_ans)
+                # 纯图片/纯附件回复：正文是空的，下面的 fresh 永远不成立，
+                # 会硬等到 ASK_TIMEOUT。没有文字但有图，就按答完处理。
+                _media_new = False
+                if (not sent_text.strip()) and time.time() - last_change >= 3.0:
+                    try:
+                        _media_new = any(
+                            _im_sig(im) not in before_imgs
+                            for im in cdp.answer_images())
+                    except Exception:
+                        _media_new = False
+                if _media_new:
+                    log("done in %.1fs（只有图片，没有文字）" % (time.time() - t0))
+                    try:
+                        self._emit_media(cdp, emit, sess)
+                    except Exception as e:
+                        log("media failed: %r" % (e,))
+                    self.reply(rid, {"stopReason": "end_turn"})
+                    return
                 idle_ok = (time.time() - last_change >= 1.0 and not cdp.busy()) or (time.time() - last_change >= 20)
                 if idle_ok and fresh and sent_text.strip():
                     log("done in %.1fs, %d chars" % (time.time() - t0, len(sent_text)))
@@ -534,6 +608,10 @@ class LocalAcp:
                             return
                         emit(sent_text[i:i + step])
                         time.sleep(0.02)
+                    try:
+                        self._emit_media(cdp, emit, sess)
+                    except Exception as e:
+                        log("media failed: %r" % (e,))
                     self.reply(rid, {"stopReason": "end_turn"})
                     return
                 time.sleep(0.5)

@@ -328,6 +328,49 @@ class Cdp:
             const pre=document.createElement('pre');pre.textContent='\\n\\n'+out+'\\n';tb.replaceWith(pre);});
           return (n.innerText||'').replace(/\\n{3,}/g,'\\n\\n').trim()})()""" % (SEL_ASSISTANT, SEL_ANSWER)) or ""
 
+    _IMGS_JS = ("""(()=>{const a=[...document.querySelectorAll(%r)];
+      if(!a.length)return [];
+      const last=a[a.length-1];const out=[];
+      last.querySelectorAll('img').forEach(im=>{
+        const w=im.naturalWidth||0,h=im.naturalHeight||0;
+        if(w<64||h<64)return;
+        const u=im.currentSrc||im.src||'';if(!u)return;
+        let d='';
+        if(u.indexOf('data:')===0){d=u;}
+        else{try{const cv=document.createElement('canvas');cv.width=w;cv.height=h;
+          cv.getContext('2d').drawImage(im,0,0);d=cv.toDataURL('image/png');}catch(e){d='';}}
+        out.push({src:u.slice(0,500),data:d,w:w,h:h});});
+      return out})()""")
+
+    # 附件/下载项：WorkBuddy 有时把产物做成链接卡片而不是 <img>
+    _FILES_JS = ("""(()=>{const a=[...document.querySelectorAll(%r)];
+      if(!a.length)return [];
+      const last=a[a.length-1];const out=[];
+      last.querySelectorAll('a[href]').forEach(x=>{
+        const u=x.href||'';
+        if(!u||u.indexOf('data:')===0)return;
+        const name=(x.getAttribute('download')||x.innerText||'').trim().slice(0,120);
+        const hit=/saman_temp_file|\\.(png|jpe?g|webp|gif|pdf|docx?|xlsx?|pptx?|zip|csv|md|txt|mp4)(\\?|#|$)/i.test(u);
+        if(!hit && !x.hasAttribute('download'))return;
+        out.push({url:u.slice(0,600),name:name});});
+      return out})()""")
+
+    def answer_images(self):
+        """最后一条回复里的图片：[{src,data,w,h}]（>=64px，data: 直取，其余 canvas 转）。"""
+        try:
+            return self.js(self._IMGS_JS % SEL_ASSISTANT) or []
+        except Exception as e:
+            log("取图失败：%r" % (e,))
+            return []
+
+    def answer_files(self):
+        """最后一条回复里的文件/附件链接：[{url,name}]。"""
+        try:
+            return self.js(self._FILES_JS % SEL_ASSISTANT) or []
+        except Exception as e:
+            log("取附件失败：%r" % (e,))
+            return []
+
     def busy(self):
         """还没答完：最后一轮里没有收尾 footer。"""
         return self.js("""(()=>{const a=[...document.querySelectorAll(%r)];
