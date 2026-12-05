@@ -381,3 +381,23 @@ Remove-Item 'D:\Tools\db\v2\dbask.lock','D:\Tools\db\v2\dbask.stop' -Force -Erro
 会退化成「制表符分隔的一堆文字」，在 Orca 里就是一坨段落。现在取答案时先克隆节点，把每个 `table` 转成
 markdown 竖线表（`| a | b |` + `| --- |` 分隔行），并保证表格前留一个空行（GFM 要求，否则不解析）。
 `dbask.last_answer()` 与 `wbask.last_answer()` 都做了同样处理，实测输出 `表格\n\n| 格式 | 优点 / 缺点 |\n| --- | --- |`。
+
+
+## 15. 2026-12-06 07:05 追加：群聊监工模式（WorkBuddy 指挥豆包）
+
+Orca 的群聊可以让两个 bot 真正配合：一个当监工、一个当执行手，不需要外挂脚本。
+
+**已经跑通的链路**（群「联通」，成员 豆包 + workBuudy）：
+豆包写 `D:\Temp\orca-collab\step1.txt` 并回「第1步完成 → 路径」→ workBuudy 核对文件内容后回「@豆包 第1步已核对通过。第2步：写 step2.txt……」→ 豆包照做并回「@workBuudy 第3步完成 → 路径」→ workBuudy 8 秒后给出「三步核对全部通过」的汇总。老板只在第三步开头说了一句，其余全是两个 bot 自己对答。
+
+**三条硬规则**（缺一条就断）：
+1. 只有 `@名字` 才会唤醒对方，不 @ 只是贴在群里；而且按文本匹配，说明性文字里出现 `@豆包` 也会触发派发。
+2. 催活必须给具体指令，豆包会拒绝空催：「没有第二步可做：这里没有任务定义……你反复催我也不会变出活来」。
+3. 群消息对同伴是 150 字摘要（`replyChars`），长报告一律落盘，群里只传路径 + 三行结论。
+
+**身份规则放在各 bot 的 SOUL.md**（`~/.orca/bots/<name>/SOUL.md`），模板见仓库 `orca/bot-souls/supervisor.md` 与 `worker.md`；注意 Orca 默认 SOUL 写的是「只读、只报告、不改任何东西」，不改掉执行手根本不会动手。
+
+**新增第三个 agent 的三步**：
+1. 入口：写成能 `--acp` 跑 stdio ndJSON 的程序（实现 initialize / session/new / session/prompt 即可）。已有 CLI 且 Orca 认识的 id（claude / codex / copilot / cursor / antigravity / dsh / opencode）直接装好放 PATH，不用改 Orca。
+2. 垫片：Windows 的 CreateProcess 不能直接起 .cmd，用 C# 编一个转发 stdin/stdout 的 exe，再把 `<name>.cmd` 放到 `%APPDATA%\npm`（参考 `doubao/doubao_shim.cs`、`workbuddy/wb_shim.cs`）。
+3. 注册：Orca 的 agent 名单在 `app.asar` 的 `...AgentSpecOrca=` 段里，需要补 spec（id/label/command/args）、启动选择器白名单与渲染层判定，脚本见 `orca/patch_orca.py`；改完重启 Orca，新建 bot 时就能选到。
