@@ -377,3 +377,7 @@ Remove-Item 'D:\Tools\db\v2\dbask.lock','D:\Tools\db\v2\dbask.stop' -Force -Erro
 （`Start your first-run setup.` / `Explain a feature when it comes up.`）切，把用户的话从尾部抠出来；
 只有一个标点（`？`、`...`）的轮次直接本地回一句，不再白开一轮豆包（实测那轮要 13 秒，豆包只会回
 「当前目录是空的，不确定你想问什么」）。
+表格不显示（12-06 05:40，用户反馈）：豆包/WorkBuddy 的答案是**真 HTML `<table>`**，桥直接读 `innerText`
+会退化成「制表符分隔的一堆文字」，在 Orca 里就是一坨段落。现在取答案时先克隆节点，把每个 `table` 转成
+markdown 竖线表（`| a | b |` + `| --- |` 分隔行），并保证表格前留一个空行（GFM 要求，否则不解析）。
+`dbask.last_answer()` 与 `wbask.last_answer()` 都做了同样处理，实测输出 `表格\n\n| 格式 | 优点 / 缺点 |\n| --- | --- |`。

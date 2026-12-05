@@ -306,13 +306,27 @@ class Cdp:
         生成中 `cr-agent` 里只有「WorkBuddy / 已处理 Ns / 思考中」这些外壳文字，
         正文要等 `.cr-markdown` 出现；没出现就返回空串，别把外壳当答案。
         """
+        # WorkBuddy 的正文里，表格同样是真 <table>；直接 innerText 会变成制表符
+        # 分隔的散字。先克隆再把 table 换成 markdown 竖线表（与 dbask 同一个做法）。
         return self.js("""(()=>{
           const a=[...document.querySelectorAll(%r)];
           if(!a.length)return '';
           const last=a[a.length-1];
           const md=[...last.querySelectorAll(%r)];
           if(!md.length)return '';
-          return (md[md.length-1].innerText||'').trim()})()""" % (SEL_ASSISTANT, SEL_ANSWER)) or ""
+          const src=md[md.length-1];
+          if(!src.querySelector('table'))return (src.innerText||'').trim();
+          const n=src.cloneNode(true);
+          n.querySelectorAll('table').forEach(tb=>{
+            const rows=[...tb.querySelectorAll('tr')].map(tr=>[...tr.querySelectorAll('th,td')]
+              .map(td=>(td.innerText||'').replace(/\\s+/g,' ').trim()));
+            if(!rows.length)return;
+            const w=Math.max(...rows.map(r=>r.length));
+            const pad=r=>{const x=r.slice();while(x.length<w)x.push('');return x;};
+            let out='| '+pad(rows[0]).join(' | ')+' |\\n|'+Array(w).fill(' --- ').join('|')+'|\\n';
+            rows.slice(1).forEach(r=>{out+='| '+pad(r).join(' | ')+' |\\n';});
+            const pre=document.createElement('pre');pre.textContent='\\n\\n'+out+'\\n';tb.replaceWith(pre);});
+          return (n.innerText||'').replace(/\\n{3,}/g,'\\n\\n').trim()})()""" % (SEL_ASSISTANT, SEL_ANSWER)) or ""
 
     def busy(self):
         """还没答完：最后一轮里没有收尾 footer。"""

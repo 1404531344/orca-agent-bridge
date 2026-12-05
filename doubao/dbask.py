@@ -292,9 +292,24 @@ class Cdp:
 
     def last_answer(self) -> str:
         """取「最后一个用户气泡之后」的最后一条回复正文（没有则 ''）。"""
+        # 豆包会把表格渲染成真的 <table>，直接读 innerText 会退化成「制表符分隔的
+        # 一堆文字」——在 Orca 里就是一坨没法看的段落（12-06 用户报「表格不显示」）。
+        # 这里先克隆节点、把每个 table 换成 markdown 竖线表，再读文本。
         return (self.js(
             "(()=>{const list=%s;if(!list.length)return '';"
-            "return (list[list.length-1].innerText||'')})()"
+            "const src=list[list.length-1];"
+            "if(!src.querySelector('table'))return (src.innerText||'');"
+            "const n=src.cloneNode(true);"
+            "n.querySelectorAll('table').forEach(tb=>{"
+            "const rows=[...tb.querySelectorAll('tr')].map(tr=>[...tr.querySelectorAll('th,td')]"
+            ".map(td=>(td.innerText||'').replace(/\\s+/g,' ').trim()));"
+            "if(!rows.length)return;"
+            "const w=Math.max(...rows.map(r=>r.length));"
+            "const pad=r=>{const a=r.slice();while(a.length<w)a.push('');return a;};"
+            "let md='| '+pad(rows[0]).join(' | ')+' |\\n|'+Array(w).fill(' --- ').join('|')+'|\\n';"
+            "rows.slice(1).forEach(r=>{md+='| '+pad(r).join(' | ')+' |\\n';});"
+            "const pre=document.createElement('pre');pre.textContent='\\n\\n'+md+'\\n';tb.replaceWith(pre);});"
+            "return (n.innerText||'').replace(/\\n{3,}/g,'\\n\\n').trimEnd()})()"
             % (self._AFTER_LAST_BUBBLE % (SEL_BUBBLE, SEL_ANSWER))) or "")
 
     def answer_count(self) -> int:
