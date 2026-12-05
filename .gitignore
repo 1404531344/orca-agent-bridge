@@ -29,3 +29,4 @@ Thumbs.db
 asar_packed/
 *.asar
 *.asar.bak*
+.cleanup/
