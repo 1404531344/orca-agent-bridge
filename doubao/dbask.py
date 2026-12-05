@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import re
@@ -538,6 +539,31 @@ def sync_model(cdp, want_model=None, want_effort=None):
 
 STOP_FLAG = os.path.join(DIR, "dbask.stop")
 STOP_FLAG_TTL = 15.0   # 停止标记只在这段时间内有效，过期即视为上一轮遗留
+DRAFTS_DIR = os.path.join(DIR, "drafts")
+
+
+def save_draft(text: str) -> str:
+    """把输入框里的草稿存一份再覆盖。
+
+    以前遇到草稿直接 rc=4 放弃，结果一次遗留就把后面每一轮都锁死（12-06 就卡在
+    一份「4. 已完成…」的表格上，Orca 连回两次「没返回内容」）。现在改成先落盘、
+    再发；万一那是用户想留的字，去 drafts/ 里捞回来就行。
+    """
+    try:
+        os.makedirs(DRAFTS_DIR, exist_ok=True)
+        p = os.path.join(DRAFTS_DIR, time.strftime("draft-%Y%m%d-%H%M%S") + ".txt")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+        # 只留最近 20 份，别把目录塞满
+        olds = sorted(glob.glob(os.path.join(DRAFTS_DIR, "draft-*.txt")))
+        for old in olds[:-20]:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+        return p
+    except Exception as e:
+        return "(备份失败：%r)" % (e,)
 
 
 def chat_now(cdp: "Cdp | None" = None) -> str:
@@ -791,15 +817,21 @@ def ask(args) -> int:
     except OSError:
         pass
 
-    # 有人在输入框里打草稿时不要覆盖
+    # 有人在输入框里打草稿时不要直接覆盖：先备份，再确认这 0.6 秒没人接着敲
     draft = cdp.draft()
     # 草稿如果本来就是我们自己（或 Orca）写进去的系统消息、或者只是本轮要发的半截，
     # 就不算「别人的草稿」—— 否则一次发送失败会把输入框锁死，之后每一轮都被挡在这里。
     _ours = (draft.startswith("[Your SOUL.md") or draft.startswith("[Orca:")
              or draft in q or q.startswith(draft[:40]))
     if draft and q not in draft and not _ours and not args.force:
-        log("输入框里有别人的草稿：%r —— 加 --force 才覆盖" % draft[:60])
-        return 4
+        time.sleep(0.6)
+        draft2 = cdp.draft()
+        if draft2 != draft:
+            # 还在变 = 真人正在打字，这时候覆盖就是把人家的字吃掉，宁可这轮不发
+            log("输入框里的草稿还在变（有人正在输入）：%r" % draft[:60])
+            return 4
+        path = save_draft(draft)
+        log("输入框里有草稿，已备份到 %s（%d 字），继续发送" % (path, len(draft)))
 
     for _t in restore_doubao_window():
         log("窗口原先最小化，已还原：%s" % _t)

@@ -118,6 +118,28 @@ def _bot_key(sys_prompt: str) -> str:
     return hashlib.sha1(_norm_prompt(sys_prompt).encode("utf-8")).hexdigest()[:16]
 
 
+def _why_no_answer(err: str) -> str:
+    """把 dbask 的退出码/内部原因翻成用户在 Orca 里能照着做的一句话。
+
+    原来不管什么原因都回「豆包这次没返回内容，重发一次试试」，用户完全不知道
+    是草稿挡着、窗口被挡住、还是会话被切走——重发一百次也是同一个结果。
+    """
+    e = err or ""
+    if "草稿" in e:
+        return "豆包输入框里有没发出去的草稿，桥已经把它存进 drafts/ 了，正在覆盖重试"
+    if "chat-switch" in e or "left-chat" in e:
+        return "豆包那边会话被切走了，下一轮会重新新建"
+    if "no-button" in e or "no-button" in e.lower() or "发送" in e:
+        return "豆包这边没找到发送按钮（窗口是不是被最小化或被别的窗口挡住了？）"
+    if "9222" in e or "connect" in e.lower() or "连不上" in e:
+        return "连不上豆包（调试端口 9222 没开，需要带 --remote-debugging-port=9222 启动）"
+    if "退出码 3" in e or "timeout" in e.lower():
+        return "等答案超时了（豆包在跑长任务），稍后重发或者先看豆包窗口"
+    if e:
+        return "豆包没回话：%s" % e.replace("\n", " ")[:100]
+    return "豆包这次没返回内容，重发一次试试"
+
+
 def _load_bot_chats() -> dict:
     try:
         with open(BOT_CHATS, encoding="utf-8") as f:
@@ -1153,7 +1175,7 @@ class AcpServer:
                 _forget_bot_chat(sess.get("_bot_key"))
                 sess["chat_id"] = ""
             if not sent:
-                self.send_chunk(sid, "（豆包这次没返回内容，重发一次试试）")
+                self.send_chunk(sid, "（%s）" % _why_no_answer(err or ""))
             self.reply(rid, {"stopReason": "end_turn"})
             return
         # 流式没覆盖到的尾巴（最后一轮被重写过 / 事件丢了）在这里补齐
