@@ -1,0 +1,107 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+class WbShim
+{
+    const int STARTF_USESTDHANDLES = 0x00000100;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct STARTUPINFO
+    {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute;
+        public int dwFlags;
+        public short wShowWindow, cbReserved2;
+        public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROCESS_INFORMATION
+    {
+        public IntPtr hProcess, hThread;
+        public int dwProcessId, dwThreadId;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool CreateProcess(string appName, string cmdLine, IntPtr procAttr, IntPtr threadAttr,
+        bool inheritHandles, uint creationFlags, IntPtr environment, string currentDirectory,
+        ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint WaitForSingleObject(IntPtr handle, uint ms);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetExitCodeProcess(IntPtr handle, out uint code);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr h);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr GetStdHandle(int which);
+
+    static string Quote(string s)
+    {
+        if (s.Length > 0 && s.IndexOf(' ') < 0 && s.IndexOf('"') < 0) return s;
+        return "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+    }
+
+    static void Log(string line)
+    {
+        try
+        {
+            string path = Environment.GetEnvironmentVariable("WB_SHIM_LOG");
+            if (string.IsNullOrEmpty(path)) path = @"D:\Tools\wb-agent\exe-invocations.log";
+            File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + line + Environment.NewLine);
+        }
+        catch { }
+    }
+
+    static int Main(string[] args)
+    {
+        string python = Environment.GetEnvironmentVariable("WB_PY");
+        if (string.IsNullOrEmpty(python)) python = @"C:\Users\fz\AppData\Local\Programs\Python\Python312\python.exe";
+        string script = Environment.GetEnvironmentVariable("WB_ACP");
+        if (string.IsNullOrEmpty(script)) script = @"D:\Tools\wb-agent\wb_acp.py";
+
+        var sb = new StringBuilder();
+        sb.Append(Quote(python));
+        sb.Append(' ').Append(Quote(script));
+        foreach (var a in args) { sb.Append(' '); sb.Append(Quote(a)); }
+        string cmdLine = sb.ToString();
+
+        Log("start pid=" + Process.GetCurrentProcess().Id + " cmd=" + cmdLine);
+
+        var si = new STARTUPINFO();
+        si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = GetStdHandle(-10);
+        si.hStdOutput = GetStdHandle(-11);
+        si.hStdError = GetStdHandle(-12);
+
+        PROCESS_INFORMATION pi;
+        bool ok = CreateProcess(null, cmdLine, IntPtr.Zero, IntPtr.Zero, true, 0,
+            IntPtr.Zero, null, ref si, out pi);
+        if (!ok)
+        {
+            int err = Marshal.GetLastWin32Error();
+            Log("CreateProcess failed err=" + err);
+            Console.Error.WriteLine("workbuddy shim: CreateProcess failed " + err);
+            return 127;
+        }
+
+        Log("child pid=" + pi.dwProcessId);
+        WaitForSingleObject(pi.hProcess, 0xFFFFFFFF);
+        uint code;
+        GetExitCodeProcess(pi.hProcess, out code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        Log("child exit=" + code);
+        return (int)code;
+    }
+}

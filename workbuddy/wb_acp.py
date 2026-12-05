@@ -1,0 +1,902 @@
+# -*- coding: utf-8 -*-
+"""wb_acp.py — 让 Orca 把 WorkBuddy 当成原生聊天智能体（ACP over stdio）。
+
+两条路：
+  * 默认（local）：**CDP 直接驱动 WorkBuddy 桌面版**（9223），和豆包那条完全同构。
+    不开 CLI、不用 API key、不碰云端校验，用的是应用自己已登录的会话。
+    模型下拉直接读/写应用里的模型菜单（快速/均衡/极致 + 16 个模型）。
+  * WB_MODE=http：退回旧的 CLI HTTP 网关翻译层（受云端 key 校验影响，通常 504）。
+
+用法：
+    python wb_acp.py --acp        # ACP 服务（Orca 用）
+    python wb_acp.py --version    # 版本探测（Orca 检测用，>= 2.121.0）
+"""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+VERSION = "2.181.0"
+PROTOCOL_VERSION = 1
+HERE = os.path.dirname(os.path.abspath(__file__))
+LOG_FILE = os.environ.get("WB_BRIDGE_LOG", os.path.join(HERE, "bridge.log"))
+
+WBDIR = os.environ.get("WB_DIR", r"D:\Tools\wb")
+if WBDIR not in sys.path:
+    sys.path.insert(0, WBDIR)
+
+CATALOG_CACHE = os.path.join(HERE, "wbmodels.json")
+CATALOG_TTL = 6 * 3600
+ASK_TIMEOUT = int(os.environ.get("WB_ASK_TIMEOUT", "600"))
+CDP_PORT = int(os.environ.get("WB_CDP_PORT", "9223"))
+
+FALLBACK_MODELS = ["快速", "均衡", "极致", "Hy4", "Hy4 flash"]
+
+
+def log(msg: str) -> None:
+    try:
+        sys.stderr.write("[wb-acp] %s\n" % msg)
+        sys.stderr.flush()
+    except Exception:
+        pass
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write("%s pid=%d %s\n"
+                     % (time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid(), msg))
+    except Exception:
+        pass
+
+
+# ============================================================ 本地 CDP 模式
+try:
+    import wbask  # noqa: E402
+    import wbmodel  # noqa: E402
+except Exception as _e:  # pragma: no cover
+    wbask = wbmodel = None
+    log("导入 wbask/wbmodel 失败：%r" % (_e,))
+
+
+def load_catalog(force=False):
+    """{models:[...], current:'Hy4 flash', ts:...}"""
+    if not force and os.path.exists(CATALOG_CACHE):
+        try:
+            with open(CATALOG_CACHE, encoding="utf-8") as fh:
+                data = json.load(fh)
+            if time.time() - float(data.get("ts") or 0) < CATALOG_TTL and data.get("models"):
+                return data
+        except Exception:
+            pass
+    data = {"ts": time.time(), "models": list(FALLBACK_MODELS), "current": None}
+    cdp = CDP()
+    models = wbmodel.list_models(cdp)
+    cur = wbmodel.current(cdp)
+    _close(cdp)
+    if models:
+        data["models"] = models
+    if cur:
+        data["current"] = cur
+    save_catalog(data)
+    log("catalog: %d models, current=%r" % (len(data["models"]), data["current"]))
+    return data
+
+
+def save_catalog(data):
+    try:
+        with open(CATALOG_CACHE, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+_CDP = None
+_CDP_LOCK = threading.RLock()
+
+
+def CDP():
+    """整个进程共用一条 CDP 连接（WorkBuddy 只有一个页面 target）。"""
+    global _CDP
+    with _CDP_LOCK:
+        if _CDP is None:
+            _CDP = wbask.Cdp(port=CDP_PORT)
+        return _CDP
+
+
+def _close(cdp):
+    try:
+        cdp.ws.close()
+    except Exception:
+        pass
+
+
+def reset_cdp():
+    global _CDP
+    with _CDP_LOCK:
+        if _CDP is not None:
+            _close(_CDP)
+        _CDP = None
+
+
+def live_current():
+    return wbmodel.current(CDP())
+
+
+def read_instructions(cwd):
+    """Orca 把 bot 的常驻设定写进工作区的 CODEBUDDY.local.md（codebuddy 规格的
+    instructions 就是这么落盘的）。CLI 会自己读这个文件，我们走 CDP 就得自己带。"""
+    for name in ("CODEBUDDY.local.md", "CODEBUDDY.md", "CLAUDE.md", "AGENTS.md"):
+        try:
+            p = os.path.join(cwd or "", name)
+            if cwd and os.path.exists(p):
+                with open(p, encoding="utf-8", errors="replace") as fh:
+                    txt = fh.read().strip()
+                if txt:
+                    return txt, p
+        except Exception:
+            continue
+    return "", ""
+
+
+class LocalAcp:
+    """ACP 服务：JSON-RPC 走 stdin/stdout，问题交给 WorkBuddy 桌面版回答。"""
+
+    def __init__(self):
+        self.sessions = {}
+        self.lock = threading.Lock()
+        self.write_lock = threading.Lock()
+        self.mode = "default"
+        self.catalog = None
+        self.intended = {}
+        self.reported = {}
+
+    # ---------------- 目录 / 选项 ----------------
+    def get_catalog(self):
+        if self.catalog is None:
+            self.catalog = load_catalog()
+        return self.catalog
+
+    def config_options(self, refresh=True):
+        """configOptions：mode（必须带 category='mode'）、model（category='model'）。
+
+        currentValue 一定现读应用里的真实模型——Orca 有 adoptSatisfiedWrite：
+        上报值等于用户选的值时它会跳过 set_config_option，只有真实值才能让
+        「在 Orca 里换模型 → WorkBuddy 真的换」成立。
+        """
+        cat = self.get_catalog()
+        models = list(cat.get("models") or FALLBACK_MODELS)
+        cur = None
+        if refresh:
+            try:
+                cur = live_current()
+            except Exception as e:
+                log("读当前模型失败：%r" % (e,))
+                reset_cdp()
+        if cur:
+            cat["current"] = cur
+            save_catalog(cat)
+        cur = cur or cat.get("current") or models[-1]
+        if cur not in models:
+            models.append(cur)
+        self.reported = {"model": cur}
+        return [
+            {
+                "id": "mode",
+                "name": "权限模式",
+                "type": "select",
+                "category": "mode",
+                "currentValue": self.mode,
+                "options": [
+                    {"value": "default", "name": "每次询问"},
+                    {"value": "fullAccess", "name": "完全访问"},
+                ],
+            },
+            {
+                "id": "model",
+                "name": "模型",
+                "type": "select",
+                "category": "model",
+                "currentValue": cur,
+                "options": [{"value": m, "name": m} for m in models],
+            },
+        ]
+
+    def apply_model(self, value):
+        """真的去 WorkBuddy 的模型菜单里切。"""
+        value = str(value)
+        self.intended["model"] = value
+        try:
+            ok, info = wbmodel.set_model(CDP(), value)
+        except Exception as e:
+            log("set_model %r 失败：%r" % (value, e))
+            reset_cdp()
+            ok, info = False, repr(e)
+        log("apply model=%r ok=%s info=%r" % (value, ok, info))
+        if not ok:
+            return False
+        cat = self.get_catalog()
+        cat["current"] = value
+        save_catalog(cat)
+        return True
+
+    def sync_model(self, sid):
+        """发问前对齐：用户可能在桌面版手动换过模型。"""
+        try:
+            cur = live_current()
+        except Exception as e:
+            log("sync 读模型失败：%r" % (e,))
+            reset_cdp()
+            return
+        want = self.intended.get("model")
+        if want and cur and cur != want:
+            log("sync: 应用当前 %r，Orca 要 %r → 重新切" % (cur, want))
+            self.apply_model(want)
+            cur = live_current() or want
+        if cur and cur != self.reported.get("model"):
+            log("sync: 应用侧已变成 %r，回推给 Orca" % (cur,))
+            cat = self.get_catalog()
+            cat["current"] = cur
+            save_catalog(cat)
+            self.notify("session/update", {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": self.config_options(refresh=False),
+                },
+            })
+
+    # ---------------- 传输 ----------------
+    def send(self, obj):
+        line = json.dumps(obj, ensure_ascii=False)
+        with self.write_lock:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+
+    def notify(self, method, params):
+        self.send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def reply(self, rid, result=None, error=None):
+        if error is not None:
+            self.send({"jsonrpc": "2.0", "id": rid, "error": error})
+        else:
+            self.send({"jsonrpc": "2.0", "id": rid,
+                       "result": result if result is not None else {}})
+
+    # ---------------- 方法 ----------------
+    def handle(self, msg):
+        method = msg.get("method")
+        rid = msg.get("id")
+        params = msg.get("params") or {}
+
+        if method == "initialize":
+            self.reply(rid, {
+                "protocolVersion": PROTOCOL_VERSION,
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "promptCapabilities": {"image": False, "audio": False,
+                                           "embeddedContext": True},
+                    "sessionCapabilities": {},
+                },
+                "authMethods": [],
+            })
+            return
+        if method == "authenticate":
+            self.reply(rid, {})
+            return
+        if method == "session/new":
+            sid = "wb-%s" % uuid.uuid4().hex[:16]
+            instr, src = read_instructions(params.get("cwd"))
+            with self.lock:
+                self.sessions[sid] = {"first": True, "system_prompt": instr,
+                                      "cancelled": threading.Event()}
+            log("session/new -> %s (instructions %d 字，来自 %s)"
+                % (sid, len(instr), src or "无"))
+            self.reply(rid, {"sessionId": sid, "configOptions": self.config_options()})
+            return
+        if method == "session/load":
+            sid = params.get("sessionId") or ("wb-%s" % uuid.uuid4().hex[:16])
+            instr, src = read_instructions(params.get("cwd"))
+            with self.lock:
+                self.sessions[sid] = {"first": True, "system_prompt": instr,
+                                      "cancelled": threading.Event()}
+            log("session/load -> %s（instructions %d 字）" % (sid, len(instr)))
+            self.reply(rid, {"configOptions": self.config_options()})
+            return
+        if method in ("session/set_mode", "session/set_session_mode"):
+            self.reply(rid, {})
+            return
+        if method == "session/set_model":
+            model = params.get("modelId") or params.get("model") or params.get("value")
+            if model:
+                self.apply_model(model)
+            self.reply(rid, {"configOptions": self.config_options()})
+            return
+        if method in ("session/set_config_option", "session/update_config", "session/config"):
+            log("set_config_option: %r" % (params,))
+            cfg_id = params.get("configId") or "mode"
+            value = params.get("value")
+            if cfg_id == "mode":
+                if value in ("default", "fullAccess"):
+                    self.mode = value
+                self.reply(rid, {"configOptions": self.config_options()})
+                return
+            if cfg_id == "model":
+                self.apply_model(value)
+                self.reply(rid, {"configOptions": self.config_options()})
+                return
+            is_bool = params.get("type") == "boolean" or isinstance(value, bool)
+            if is_bool:
+                option = {"id": cfg_id, "name": str(cfg_id), "type": "boolean",
+                          "currentValue": bool(value)}
+            else:
+                option = {"id": cfg_id, "name": str(cfg_id), "type": "select",
+                          "currentValue": value if value is not None else "",
+                          "options": [{"value": value, "name": str(value)}]
+                          if value is not None else []}
+            self.reply(rid, {"configOptions": [option]})
+            return
+        if method == "session/cancel":
+            sid = params.get("sessionId")
+            with self.lock:
+                sess = self.sessions.get(sid)
+            if sess:
+                sess["cancelled"].set()
+            if rid is not None:
+                self.reply(rid, {})
+            return
+        if method == "session/prompt":
+            self.start_prompt(rid, params)
+            return
+        if rid is not None:
+            log("unknown method (replying {}): %s" % method)
+            self.reply(rid, {})
+
+    # ---------------- 提问 ----------------
+    def start_prompt(self, rid, params):
+        sid = params.get("sessionId")
+        with self.lock:
+            sess = self.sessions.get(sid)
+        if not sess:
+            self.reply(rid, error={"code": -32602, "message": "unknown sessionId"})
+            return
+        sess["cancelled"].clear()
+
+        parts = []
+        for b in params.get("prompt") or []:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "text":
+                parts.append(b.get("text") or "")
+            elif b.get("type") == "resource_link":
+                parts.append("[文件] %s" % (b.get("uri") or ""))
+            elif b.get("type") == "resource":
+                res = b.get("resource") or {}
+                if res.get("text"):
+                    parts.append(res["text"])
+        question = "\n".join(p for p in parts if p).strip()
+        if not question:
+            self.reply(rid, {"stopReason": "end_turn"})
+            return
+
+        first = sess["first"]
+        sess["first"] = False
+        sys_prompt = (sess.get("system_prompt") or "").strip()
+        if first and sys_prompt:
+            # 常驻设定几万字，WorkBuddy 输入框吃不下，截到 3000 字
+            if len(sys_prompt) > 3000:
+                sys_prompt = sys_prompt[:3000] + "\n……（其余设定已省略）"
+            question = ("【以下是你在这个对话里的常驻设定，请严格遵守】\n%s\n\n【用户消息】\n%s"
+                        % (sys_prompt, question))
+            sess["system_prompt"] = ""
+            log("首轮已注入常驻设定 %d 字" % len(sys_prompt))
+
+        def emit(text):
+            if not text:
+                return
+            self.notify("session/update", {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk",
+                           "content": {"type": "text", "text": text}},
+            })
+
+        def worker():
+            try:
+                self.sync_model(sid)
+            except Exception as e:
+                log("sync_model 失败：%r" % (e,))
+            try:
+                self._ask(question, first, emit, sess["cancelled"], rid)
+            except Exception as e:
+                log("ask 异常：%r" % (e,))
+                reset_cdp()
+                emit("（WorkBuddy 没回话：%s）" % (e,))
+                self.reply(rid, {"stopReason": "end_turn"})
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _ask(self, question, first, emit, cancelled, rid):
+        t0 = time.time()
+        log("ask(first=%s): %s" % (first, question[:80].replace("\n", " ")))
+        with _CDP_LOCK:
+            cdp = CDP()
+            if first:
+                cdp.new_task()
+                time.sleep(1.2)
+            before = cdp.assistant_count()
+            if not cdp.send(question):
+                self.reply(rid, {"stopReason": "end_turn"})
+                emit("（WorkBuddy 发送按钮点不动）")
+                return
+            log("sent in %.1fs" % (time.time() - t0))
+
+            sent_text = ""
+            last_change = time.time()
+            deadline = time.time() + ASK_TIMEOUT
+            started = False
+            while time.time() < deadline:
+                if cancelled.is_set():
+                    self.reply(rid, {"stopReason": "cancelled"})
+                    return
+                now_cnt = cdp.assistant_count()
+                if not started and now_cnt <= before:
+                    time.sleep(0.4)
+                    continue
+                started = True
+                cur = cdp.last_answer()
+                # 生成中的「WorkBuddy / 已处理 Ns / 思考中」这类外壳不算正文，
+                # 只累计真正的 markdown 文本；答完再一次性分片发出去。
+                if cur != sent_text:
+                    sent_text = cur
+                    last_change = time.time()
+                if sent_text.strip() and not cdp.busy() and time.time() - last_change >= 1.0:
+                    log("done in %.1fs, %d chars" % (time.time() - t0, len(sent_text)))
+                    step = 400
+                    for i in range(0, len(sent_text), step):
+                        if cancelled.is_set():
+                            self.reply(rid, {"stopReason": "cancelled"})
+                            return
+                        emit(sent_text[i:i + step])
+                        time.sleep(0.02)
+                    self.reply(rid, {"stopReason": "end_turn"})
+                    return
+                time.sleep(0.5)
+        log("timeout after %.0fs" % (time.time() - t0))
+        self.reply(rid, {"stopReason": "end_turn"})
+
+    def serve(self):
+        log("local serve start argv=%r" % (sys.argv,))
+        while True:
+            try:
+                raw = sys.stdin.buffer.readline()
+            except Exception as e:
+                log("stdin 读失败：%r" % (e,))
+                return
+            if not raw:
+                log("stdin EOF -> exit")
+                return
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            log("recv: %s" % line[:160])
+            try:
+                msg = json.loads(line)
+            except Exception:
+                log("bad json: %s" % line[:200])
+                continue
+            try:
+                self.handle(msg)
+            except Exception as e:
+                log("handler 出错：%r" % (e,))
+                if msg.get("id") is not None:
+                    self.reply(msg["id"], error={"code": -32603, "message": repr(e)[:300]})
+
+
+# ============================================================ 旧 HTTP 模式
+NODE = os.environ.get("WB_NODE",
+                      r"C:\Users\fz\.workbuddy\binaries\node\versions\22.23.4-6\node.exe")
+CLI_GLOB = os.environ.get(
+    "WB_CLI_GLOB",
+    r"D:\App\WorkBuddy\versions\*\resources\app.asar.unpacked\cli\dist\codebuddy-lite-wb.mjs")
+BASE_HDR = {"x-codebuddy-request": "1"}
+
+
+def find_cli() -> str:
+    env = os.environ.get("WB_CLI")
+    if env and os.path.exists(env):
+        return env
+    hits = sorted(glob.glob(CLI_GLOB))
+    if hits:
+        return hits[-1]
+    raise RuntimeError("找不到 codebuddy-lite-wb.mjs（设 WB_CLI 指定）")
+
+
+PS_DISCOVER = (
+    "$procs = Get-CimInstance Win32_Process | Where-Object { "
+    "$_.CommandLine -like '*codebuddy-lite*' -or $_.CommandLine -like '*--prewarm*' }; "
+    "$pids = @($procs.ProcessId); "
+    "$ports = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | "
+    "Where-Object { $pids -contains $_.OwningProcess -and $_.LocalAddress -eq '127.0.0.1' }; "
+    "$ports | ForEach-Object { [pscustomobject]@{ pid = $_.OwningProcess; port = $_.LocalPort } } "
+    "| ConvertTo-Json -Compress"
+)
+
+
+def discover_app_endpoints():
+    if os.name != "nt":
+        return []
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", PS_DISCOVER],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            encoding="utf-8", errors="replace", timeout=25).stdout.strip()
+    except Exception:
+        return []
+    if not out:
+        return []
+    try:
+        data = json.loads(out)
+    except Exception:
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    ports = []
+    for row in data or []:
+        try:
+            port = int(row.get("port"))
+        except Exception:
+            continue
+        if port not in ports:
+            ports.append(port)
+    return ["http://127.0.0.1:%d" % p for p in ports]
+
+
+class Bridge:
+    def __init__(self):
+        self.proc = None
+        self.base = None
+        self.cid = None
+        self.token = None
+        self.started = False
+        self.stopping = False
+        self.start_lock = threading.Lock()
+        self.write_lock = threading.Lock()
+        self.dedupe = {}
+        self.dedupe_lock = threading.Lock()
+        self.seq = 0
+        self.ora_by_wb = {}
+        self.wb_by_ora = {}
+        self.last_config = None
+        self.last_config_ts = 0.0
+        self.lines = []
+
+    def emit(self, obj) -> None:
+        line = json.dumps(obj, ensure_ascii=False)
+        with self.write_lock:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+
+    def _pump(self):
+        try:
+            for line in self.proc.stdout:
+                self.lines.append(line.rstrip())
+                if len(self.lines) > 400:
+                    del self.lines[:200]
+        except Exception:
+            pass
+
+    def _wait_endpoint(self, timeout=90):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            for ln in list(self.lines):
+                m = re.search(r"https?://127\.0\.0\.1:(\d+)", ln)
+                if m:
+                    return "http://127.0.0.1:%s" % m.group(1)
+            if self.proc.poll() is not None:
+                return None
+            time.sleep(0.5)
+        return None
+
+    def _headers(self, extra=None, sse=False):
+        h = dict(BASE_HDR)
+        if sse:
+            h["Accept"] = "text/event-stream"
+        else:
+            h["Content-Type"] = "application/json"
+            h["Accept"] = "application/json, text/event-stream"
+        if self.cid:
+            h["acp-connection-id"] = self.cid
+        if self.token:
+            h["acp-session-token"] = self.token
+        h.update(extra or {})
+        return h
+
+    def _try_connect(self, base):
+        import requests
+        try:
+            r = requests.post(base + "/api/v1/acp/connect", json={},
+                              headers=self._headers(), timeout=15)
+            if r.status_code >= 400:
+                return False
+            info = r.json()
+        except Exception:
+            return False
+        cid = info.get("connectionId")
+        if not cid:
+            return False
+        self.base = base
+        self.cid = cid
+        self.token = info.get("sessionToken")
+        return True
+
+    def start(self) -> bool:
+        with self.start_lock:
+            if self.started:
+                return True
+            for base in discover_app_endpoints():
+                if self._try_connect(base):
+                    self.started = True
+                    log("reuse app endpoint %s cid=%s" % (base, self.cid))
+                    threading.Thread(target=self._sse_loop, daemon=True).start()
+                    return True
+            node = NODE if os.path.exists(NODE) else "node"
+            try:
+                cli = find_cli()
+            except Exception as e:
+                log("找不到 CLI：%r" % (e,))
+                return False
+            args = [node, cli, "--serve", "--port", "0", "--auth", "none"]
+            log("spawn serve: %s" % " ".join(args))
+            try:
+                self.proc = subprocess.Popen(
+                    args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding="utf-8", errors="replace", bufsize=1)
+            except Exception as e:
+                log("spawn 失败：%r" % (e,))
+                return False
+            threading.Thread(target=self._pump, daemon=True).start()
+            base = self._wait_endpoint(90)
+            if not base:
+                log("网关没报端口，输出：%s" % " | ".join(self.lines[-6:]))
+                return False
+            if not self._try_connect(base):
+                log("connect 失败：%s" % base)
+                return False
+            self.started = True
+            log("ready base=%s cid=%s" % (base, self.cid))
+            threading.Thread(target=self._sse_loop, daemon=True).start()
+            return True
+
+    def stop(self):
+        self.stopping = True
+        try:
+            if self.proc and self.proc.poll() is None:
+                self.proc.terminate()
+        except Exception:
+            pass
+
+    def _sse_loop(self):
+        import requests
+        while not self.stopping:
+            try:
+                r = requests.get(self.base + "/api/v1/acp", headers=self._headers(sse=True),
+                                 stream=True, timeout=(10, 900))
+                for raw in r.iter_lines(decode_unicode=True):
+                    if self.stopping:
+                        return
+                    if not raw:
+                        continue
+                    line = raw.strip()
+                    if line.startswith("data:"):
+                        line = line[5:].strip()
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except Exception:
+                        continue
+                    self.forward_from_wb(msg)
+            except Exception as e:
+                if self.stopping:
+                    return
+                log("通知流断开，2 秒后重连：%r" % (e,))
+                time.sleep(2)
+
+    def _post_stream(self, msg, expect_id=None, timeout=(10, 3600)):
+        import requests
+        r = requests.post(self.base + "/api/v1/acp",
+                          data=json.dumps(msg, ensure_ascii=False),
+                          headers=self._headers(), stream=True, timeout=timeout)
+        if r.status_code >= 400:
+            raise RuntimeError("HTTP %s %s" % (r.status_code, r.text[:300]))
+        reply = None
+        for raw in r.iter_lines(decode_unicode=True):
+            if not raw:
+                continue
+            line = raw.strip()
+            if line.startswith("data:"):
+                line = line[5:].strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                m = json.loads(line)
+            except Exception:
+                continue
+            if expect_id is not None and m.get("id") == expect_id:
+                reply = m
+                continue
+            self.forward_from_wb(m)
+        return reply
+
+    def forward_from_wb(self, msg):
+        try:
+            key = json.dumps(msg, sort_keys=True, ensure_ascii=False)
+        except Exception:
+            key = repr(msg)
+        now = time.time()
+        with self.dedupe_lock:
+            if key in self.dedupe and now - self.dedupe[key] < 10:
+                return
+            self.dedupe[key] = now
+            for k, v in list(self.dedupe.items()):
+                if now - v > 10:
+                    del self.dedupe[k]
+
+        if "method" in msg and "id" in msg:
+            self.seq += 1
+            oid = "w%d" % self.seq
+            self.wb_by_ora[oid] = msg["id"]
+            out = dict(msg)
+            out["id"] = oid
+            self.emit(out)
+            return
+        if "method" in msg:
+            if msg.get("method") == "session/update":
+                u = (msg.get("params") or {}).get("update") or {}
+                if u.get("sessionUpdate") == "config_option_update":
+                    self.last_config = u.get("configOptions")
+                    self.last_config_ts = time.time()
+            self.emit(msg)
+            return
+        out = dict(msg)
+        oid = self.ora_by_wb.pop(msg.get("id"), None)
+        if oid is not None:
+            out["id"] = oid
+        self.emit(out)
+
+    def post_process(self, method, reply):
+        res = reply.get("result")
+        if not isinstance(res, dict):
+            return
+        if method == "initialize":
+            res["authMethods"] = []
+            return
+        if method in ("session/new", "session/load"):
+            if not res.get("configOptions"):
+                t0 = time.time()
+                while time.time() - t0 < 2.5:
+                    if self.last_config and time.time() - self.last_config_ts < 6:
+                        break
+                    time.sleep(0.2)
+                if self.last_config:
+                    res["configOptions"] = self.last_config
+                    log("注入 configOptions（%d 项）" % len(self.last_config))
+
+    def handle(self, msg):
+        method = msg.get("method")
+        rid = msg.get("id")
+
+        if method is None and ("result" in msg or "error" in msg):
+            wid = self.wb_by_ora.pop(msg.get("id"), None)
+            if wid is None:
+                return
+            out = dict(msg)
+            out["id"] = wid
+            threading.Thread(target=self._post_stream, args=(out,), daemon=True).start()
+            return
+
+        if method == "authenticate":
+            self.emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+            return
+
+        if not self.start():
+            if rid is not None:
+                self.emit({"jsonrpc": "2.0", "id": rid, "error": {
+                    "code": -32000,
+                    "message": "WorkBuddy 本地网关启动失败（见 %s）" % LOG_FILE}})
+            return
+
+        if rid is None:
+            threading.Thread(target=self._post_stream, args=(msg,), daemon=True).start()
+            return
+
+        self.seq += 1
+        wid = "o%d" % self.seq
+        self.ora_by_wb[wid] = rid
+        out = dict(msg)
+        out["id"] = wid
+
+        def worker():
+            try:
+                reply = self._post_stream(out, expect_id=wid)
+            except Exception as e:
+                self.ora_by_wb.pop(wid, None)
+                self.emit({"jsonrpc": "2.0", "id": rid, "error": {
+                    "code": -32000, "message": "WorkBuddy 请求失败：%r" % (e,)}})
+                return
+            self.ora_by_wb.pop(wid, None)
+            if reply is None:
+                self.emit({"jsonrpc": "2.0", "id": rid, "error": {
+                    "code": -32000, "message": "WorkBuddy 没有应答 %s" % method}})
+                return
+            reply = dict(reply)
+            reply["id"] = rid
+            try:
+                self.post_process(method, reply)
+            except Exception as e:
+                log("post_process 出错：%r" % (e,))
+            self.emit(reply)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def serve(self):
+        log("http serve start argv=%r" % (sys.argv,))
+        while True:
+            try:
+                raw = sys.stdin.buffer.readline()
+            except Exception as e:
+                log("stdin 读失败：%r" % (e,))
+                break
+            if not raw:
+                log("stdin EOF -> exit")
+                break
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            log("recv: %s" % line[:200])
+            try:
+                msg = json.loads(line)
+            except Exception:
+                log("bad json: %s" % line[:200])
+                continue
+            try:
+                self.handle(msg)
+            except Exception as e:
+                log("handler 出错：%r" % (e,))
+                if msg.get("id") is not None:
+                    self.emit({"jsonrpc": "2.0", "id": msg["id"],
+                               "error": {"code": -32603, "message": repr(e)[:300]}})
+        self.stop()
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if "--version" in argv or "-v" in argv:
+        print(VERSION)
+        return 0
+    if "--help" in argv or "-h" in argv:
+        print(__doc__)
+        return 0
+    if "--acp" not in argv and "--acp-transport" not in argv:
+        sys.stderr.write("codebuddy.exe（Orca 桥）只支持 --acp / --version；"
+                         "要用 WorkBuddy CLI 本体请跑 codebuddy.cmd\n")
+        return 2
+    if os.environ.get("WB_MODE", "local").lower() == "http":
+        Bridge().serve()
+    else:
+        LocalAcp().serve()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
