@@ -284,3 +284,37 @@ for key, seq, val in c.execute("select key, seq, value from rows"):
     txt = zstandard.ZstdDecompressor().decompress(raw, max_output_size=200000)
     print(agent, seq, txt.decode("utf-8", "replace")[:800])
 ```
+---
+
+## 15. WorkBuddy 发不出去：字进得去、发送按钮不动
+
+现象：`send()` 之后屏幕上能看见字，`button[aria-label="发送"]` 却一直 `disabled`，
+上层只会得到一句「发送按钮点不动」。
+
+根因：5.12.3 的输入框是 Slate.js。`document.execCommand("insertText"/"delete")`
+只改 DOM，Slate 的 model 不产生节点 —— `[data-slate-leaf]` 仍然是 0，按钮按 model
+判空，所以永远不可点。旧版 `_insert()` 恰好「execCommand 优先、insertText 兜底」，
+于是稳定踩中。
+
+正确顺序：
+
+1. `Page.bringToFront` + `Emulation.setFocusEmulationEnabled`。窗口被遮挡/最小化时
+   `document.visibilityState === "hidden"`，输入事件根本到不了页面。
+2. 用 CDP 真鼠标点在编辑器中心（`Input.dispatchMouseEvent` mousePressed/mouseReleased）。
+3. `Input.insertText`（走浏览器输入管线，Slate 通过 beforeinput 能收到）。
+4. **判据看 `[data-slate-leaf]` 有节点、且发送按钮 `disabled === false`**；
+   不要看 innerText / `data-slate-string` —— DOM 里有字、model 里没有，正是这个坑。
+5. 上面都不行，才退回 execCommand。
+
+连带修掉的三处：
+
+- `editor_text()` 要去掉 `\ufeff` / `\u200b`，否则空输入框被判成「还有草稿」，
+  发完一条就永远报「点了发送但输入框没清空」。
+- 草稿守卫要放行「我们自己上一轮的残留」（`[Orca:` / `[Your SOUL.md` / 常驻设定），
+  否则一次失败会永久卡住后面每一轮。
+- `new_task()` 点完必须验证真的离开了原会话（`.cr-markdown` 归零），
+  否则消息会发进上一条旧对话（12-06 发进过 18 小时前的会话）。
+
+另有一个环境级问题：WorkBuddy 渲染进程会自己重启（实测 05:08 整批进程换新），
+WS 直接 `WinError 10053`。`Cdp.call()` 现在断一次就重连再发一次，不让上层看见
+「明明还在跑却连不上」。

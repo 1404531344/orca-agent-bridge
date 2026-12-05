@@ -485,7 +485,14 @@ class LocalAcp:
         with _CDP_LOCK:
             cdp = CDP()
             if first:
-                cdp.new_task()
+                r = cdp.new_task()
+                if r != "clicked":
+                    # 点「新建任务」没真的切走就发出去，消息会落进上一条旧对话
+                    # （12-06 踩过：发进了 18 小时前那个会话）。宁可这轮不发。
+                    log("new_task failed: %s" % r)
+                    emit("（WorkBuddy 切不到新任务：%s，这轮没发。）" % r)
+                    self.reply(rid, {"stopReason": "end_turn"})
+                    return
                 time.sleep(1.2)
             before = cdp.assistant_count()
             before_ans = cdp.last_answer()
@@ -530,6 +537,8 @@ class LocalAcp:
                     return
                 time.sleep(0.5)
         log("timeout after %.0fs" % (time.time() - t0))
+        # 超时也要说话：空 turn 在 Orca 里只是"没内容"，用户完全不知道发生了什么。
+        emit("（WorkBuddy %.0f 秒没给完答案，这轮先停在这里。）" % (time.time() - t0))
         self.reply(rid, {"stopReason": "end_turn"})
 
     def serve(self):

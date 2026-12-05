@@ -34,14 +34,21 @@ SEL_DONE = ".conversation-finished-footer"  # 只有答完才渲染
 
 class Cdp:
     def __init__(self, port=9223):
+        self.port = port
+        self.ws = None
+        self.i = 0
+        self._awake = False
+        self._connect()
+
+    def _connect(self):
         url = None
         try:
-            targets = requests.get("http://127.0.0.1:%d/json/list" % port, timeout=5).json()
+            targets = requests.get("http://127.0.0.1:%d/json/list" % self.port, timeout=5).json()
         except Exception as e:
             raise RuntimeError(
                 "连不上 WorkBuddy 的调试端口 %d（%r）。端口由环境变量 "
                 "WORKBUDDY_REMOTE_DEBUGGING_PORT=9223 开启，改完环境变量后需要"
-                "重启 WorkBuddy 才生效。" % (port, e))
+                "重启 WorkBuddy 才生效。" % (self.port, e))
         for t in targets:
             if t.get("type") == "page":
                 url = t["webSocketDebuggerUrl"]
@@ -53,17 +60,36 @@ class Cdp:
         if seeded:
             url = seeded[0]["webSocketDebuggerUrl"]
         if not url:
-            raise RuntimeError("WorkBuddy 调试端口 %d 上没有页面（应用还没起好？）" % port)
+            raise RuntimeError("WorkBuddy 调试端口 %d 上没有页面（应用还没起好？）" % self.port)
         self.ws = websocket.create_connection(url, timeout=40, suppress_origin=True)
-        self.i = 0
+        self._awake = False
 
     def call(self, method, params=None):
-        self.i += 1
-        self.ws.send(json.dumps({"id": self.i, "method": method, "params": params or {}}))
-        while True:
-            m = json.loads(self.ws.recv())
-            if m.get("id") == self.i:
-                return m
+        """发一条 CDP 命令。
+
+        渲染进程重载/应用重启会把 WS 直接掐掉（实测 05:08 WorkBuddy 自己重启，
+        下一条命令就 WinError 10053），所以断一次就重连再发一次，不让上层看见
+        「明明还在跑却连不上」。
+        """
+        for attempt in (0, 1):
+            self.i += 1
+            try:
+                self.ws.send(json.dumps({"id": self.i, "method": method,
+                                         "params": params or {}}))
+                while True:
+                    m = json.loads(self.ws.recv())
+                    if m.get("id") == self.i:
+                        return m
+            except Exception as e:
+                soft = isinstance(e, (OSError, websocket.WebSocketException))
+                if attempt or not soft:
+                    raise
+                try:
+                    self.ws.close()
+                except Exception:
+                    pass
+                time.sleep(0.4)
+                self._connect()
 
     def js(self, expr):
         m = self.call("Runtime.evaluate", {"expression": expr, "returnByValue": True,
@@ -74,16 +100,80 @@ class Cdp:
         return m.get("result", {}).get("result", {}).get("value")
 
     # ---------------- 动作 ----------------
+    def awake(self):
+        """让页面真正“活着”：窗口被遮挡/最小化时 visibilityState=hidden，
+        Slate 收不到输入事件、发送按钮永远 disabled。bringToFront + 焦点模拟
+        只要各调一次，代价极低。"""
+        if getattr(self, "_awake", False):
+            return
+        for method, params in (("Page.bringToFront", {}),
+                               ("Emulation.setFocusEmulationEnabled", {"enabled": True})):
+            try:
+                self.call(method, params)
+            except Exception:
+                pass
+        self._awake = True
+
+    def _editor_rect(self):
+        """当前可见的编辑器（5.12.3 常有两个，取最后一个可见的）。"""
+        return self.js("""(()=>{const vis=e=>e&&e.offsetParent!==null;
+          const eds=[...document.querySelectorAll('[data-slate-editor]')].filter(vis);
+          const ed=eds[eds.length-1]; if(!ed)return null;
+          const b=ed.getBoundingClientRect();
+          return {x:b.x+b.width/2, y:b.y+Math.min(24,b.height/2)};})()""")
+
+    def _click_editor(self):
+        r = self._editor_rect()
+        if not r:
+            return False
+        for t in ("mousePressed", "mouseReleased"):
+            self.call("Input.dispatchMouseEvent",
+                      {"type": t, "x": r["x"], "y": r["y"], "button": "left", "clickCount": 1})
+        return True
+
     def new_task(self):
-        return self.js("""(()=>{const b=[...document.querySelectorAll('button')]
+        try:
+            before = self.js("document.querySelectorAll('.cr-markdown').length") or 0
+        except Exception:
+            before = 0
+        r = self.js("""(()=>{const b=[...document.querySelectorAll('button')]
           .find(x=>/^新建任务/.test((x.innerText||'').trim()));
           if(!b)return 'no-tab'; b.click(); return 'clicked'})()""")
+        if r != "clicked":
+            return r
+        # 点完要确认真的离开了原来那条对话：旧对话里的 .cr-markdown 还在就说明没切走，
+        # 这时候发出去会串进别人的会话（真踩过：消息落进 18 小时前的旧聊天）。
+        for _ in range(10):
+            time.sleep(0.4)
+            try:
+                n = self.js("document.querySelectorAll('.cr-markdown').length") or 0
+            except Exception:
+                n = 0
+            if n == 0:
+                return "clicked"
+        return "no-switch"
 
     def clear_editor(self):
-        self.js("(()=>{const e=document.querySelector(%r);if(!e)return 0;e.focus();"
-                "const s=window.getSelection(),r=document.createRange();"
-                "r.selectNodeContents(e);s.removeAllRanges();s.addRange(r);"
-                "document.execCommand('delete',false,null);return 1})()" % SEL_EDITOR)
+        self.awake()
+        self._click_editor()
+        self.js("""(()=>{const vis=e=>e&&e.offsetParent!==null;
+          const eds=[...document.querySelectorAll('[data-slate-editor]')].filter(vis);
+          const e=eds[eds.length-1]; if(!e)return 0; e.focus();
+          const s=window.getSelection(),r=document.createRange();
+          r.selectNodeContents(e); s.removeAllRanges(); s.addRange(r);
+          document.execCommand('delete',false,null); return 1})()""")
+        time.sleep(0.15)
+        if self.editor_text():
+            # 兜底：真键盘 Ctrl+A + Backspace（insertText 能进说明输入通道是通的）
+            for t, k, code, vk in (("keyDown", "a", "KeyA", 65), ("keyUp", "a", "KeyA", 65)):
+                self.call("Input.dispatchKeyEvent",
+                          {"type": t, "modifiers": 2, "key": k, "code": code,
+                           "windowsVirtualKeyCode": vk})
+            for t in ("keyDown", "keyUp"):
+                self.call("Input.dispatchKeyEvent",
+                          {"type": t, "key": "Backspace", "code": "Backspace",
+                           "windowsVirtualKeyCode": 8, "nativeVirtualKeyCode": 8})
+            time.sleep(0.2)
 
     def editor_text(self):
         """输入框里现在的文字（草稿）。
@@ -92,55 +182,64 @@ class Cdp:
         「今天帮你做些什么？@ 添加上下文，/调用技能与指令」——那是真 DOM 文本，
         会把草稿检查骗成「用户有草稿」。只认 data-slate-string 里的内容才准。
         """
-        return (self.js("""(()=>{
-          const e=document.querySelector(%r);
+        txt = (self.js("""(()=>{
+          const vis=e=>e&&e.offsetParent!==null;
+          const eds=[...document.querySelectorAll('[data-slate-editor]')].filter(vis);
+          const e=eds[eds.length-1]||document.querySelector('[data-slate-editor]');
           if(!e)return '';
           const ss=e.querySelectorAll('[data-slate-string="true"]');
           if(ss.length) return [...ss].map(x=>x.textContent||'').join('');
           return (e.innerText||'').replace(/今天帮你做些什么？.*$/s,'');
-        })()""" % SEL_EDITOR) or "").strip()
+        })()""") or "")
+        # Slate 的空段落里常常留着 BOM / 零宽空格，strip() 去掉它们会误判成「还有草稿」，
+        # 于是发完一条就永远报「输入框没清空」。
+        return txt.replace("\ufeff", "").replace("\u200b", "").strip()
+
+    def _filled(self):
+        """编辑器里真的被 Slate 收下了吗。
+
+        判据不能看 innerText/DOM 文本：execCommand 只改 DOM、Slate 的 model 没有
+        对应节点，文字在屏幕上看得见、发送按钮却一直 disabled（12-06 就是这样
+        连续误判成「已输入」）。只有 [data-slate-leaf] 有内容、且发送按钮变成可点，
+        才算真的进去了。
+        """
+        return bool(self.js("""(()=>{const vis=e=>e&&e.offsetParent!==null;
+          const eds=[...document.querySelectorAll('[data-slate-editor]')].filter(vis);
+          const ed=eds[eds.length-1]||null;
+          const b=[...document.querySelectorAll('button')].find(x=>(x.getAttribute('aria-label')||'')==='发送');
+          return !!(ed && ed.querySelectorAll('[data-slate-leaf]').length>0 && b && !b.disabled);})()"""))
 
     def _insert(self, text):
         """把 text 写进 Slate 编辑器。
 
-        CDP 的 Input.insertText 依赖真实键盘焦点：WorkBuddy 缩到托盘/后台跑时
-        拿不到焦点，调了也不报错、内容就是不进去（按钮一直 disabled）。
-        所以先走 execCommand('insertText')——它只需要 DOM focus，Slate 通过
-        beforeinput/input 能收到；不生效再回退 CDP insertText。
+        **不要用 execCommand 打头**：它只改 DOM，Slate 的 model 收不到，文字看着
+        进去了、发送按钮却一直 disabled（12-06 就是栽在这）。正确顺序是
+        真鼠标点一下 → CDP Input.insertText（走浏览器输入管线，Slate 通过
+        beforeinput 能收到）→ 校验叶子节点与按钮状态；都不行才退回 execCommand。
         """
-        self.js("""(()=>{
-          const e=document.querySelector(%r);
-          if(!e)return 0;
-          e.focus();
-          const r=document.createRange();
-          r.selectNodeContents(e); r.collapse(false);
-          const s=window.getSelection(); s.removeAllRanges(); s.addRange(r);
-          return 1})()""" % SEL_EDITOR)
-        self.js("""(()=>{try{document.execCommand('insertText',false,%r);}catch(e){}return 1})()""" % text)
-        time.sleep(0.15)
-        if not self.editor_text():
+        self.awake()
+        self._click_editor()
+        time.sleep(0.1)
+        try:
             self.call("Input.insertText", {"text": text})
-            time.sleep(0.15)
+        except Exception:
+            pass
+        time.sleep(0.25)
+        if self._filled():
+            return True
+        # 回退：DOM 层插入（某些页面 insertText 不生效）
+        self.js("""(()=>{const vis=e=>e&&e.offsetParent!==null;
+          const eds=[...document.querySelectorAll('[data-slate-editor]')].filter(vis);
+          const e=eds[eds.length-1]; if(!e)return 0; e.focus();
+          const r=document.createRange(); r.selectNodeContents(e); r.collapse(false);
+          const s=window.getSelection(); s.removeAllRanges(); s.addRange(r);
+          try{document.execCommand('insertText',false,%r);}catch(err){} return 1})()""" % text)
+        time.sleep(0.25)
+        return self._filled()
 
-    def send(self, text):
-        """把 text 发出去。
-
-        三道防线（和豆包那边对齐）：
-        1) 输入框里有用户自己的草稿、又不是这次要发的 → 不删、不发，返回 False；
-        2) 点完发送按钮要看到输入框真的被清空，才算发出去了；
-        3) 失败原因放在 self.last_error 里，别让上层只会说「按钮点不动」。
-        """
-        self.last_error = ""
-        draft = self.editor_text()
-        if draft and text not in draft and draft[:40] not in text and len(draft) > 8:
-            self.last_error = "输入框里有草稿：%s" % draft[:40]
-            return False
-        self.clear_editor()
-        self._insert(text)
-        for _ in range(25):
+    def _click_send(self, tries=25):
+        for _ in range(tries):
             time.sleep(0.2)
-            # 5.12.3 的发送按钮是 icon button：aria-label="发送"、innerText 为空，
-            # 外面包了 cr-send-button__tooltip-wrapper。别按文本找。
             r = self.js("""(()=>{
               const b=[...document.querySelectorAll('button')].filter(x=>x.offsetParent!==null);
               const hit=b.find(x=>x.getAttribute('aria-label')==='发送')
@@ -148,9 +247,47 @@ class Cdp:
               if(!hit)return 'no-btn'; if(hit.disabled)return 'disabled';
               hit.click(); return 'clicked'})()""")
             if r == "clicked":
-                break
-        else:
-            self.last_error = "发送按钮点不动"
+                return "clicked"
+        return r or "no-btn"
+
+    OURS_MARKS = ("[Orca:", "[Your SOUL.md", "以下是你在这个对话里的常驻设定",
+                  "You are wk, a bot that runs in Orca")
+
+    def _draft_is_ours(self, draft):
+        d = (draft or "").strip()
+        if not d:
+            return True
+        head = d[:300]
+        return any(m in head for m in self.OURS_MARKS)
+
+    def send(self, text):
+        """把 text 发出去。
+
+        三道防线（和豆包那边对齐）：
+        1) 输入框里是真人写的草稿、又不是这次要发的 → 不删、不发，返回 False；
+           但**我们自己上一轮没发出去的残留**（[Orca: / [Your SOUL.md / 常驻设定）
+           必须允许覆盖，否则一次失败会永久卡住后面每一轮（12-05 豆包那边踩过）；
+        2) 点完发送按钮要看到输入框真的被清空，才算发出去了；
+        3) 失败原因放在 self.last_error 里，别让上层只会说「按钮点不动」。
+        """
+        self.last_error = ""
+        draft = self.editor_text()
+        if (draft and not self._draft_is_ours(draft)
+                and text not in draft and draft[:40] not in text and len(draft) > 8):
+            self.last_error = "输入框里有草稿：%s" % draft[:40]
+            return False
+        self.clear_editor()
+        if not self._insert(text):
+            self.last_error = "文字没进输入框（Slate 没收到输入）"
+            return False
+        r = self._click_send()
+        if r != "clicked":
+            # 再给一次机会：重新聚焦、重插，再点
+            self.clear_editor()
+            self._insert(text)
+            r = self._click_send(tries=15)
+        if r != "clicked":
+            self.last_error = "发送按钮点不动（%s）" % r
             return False
         for _ in range(12):
             time.sleep(0.3)
