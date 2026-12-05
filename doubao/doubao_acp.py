@@ -1166,6 +1166,61 @@ class AcpServer:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    _IMG_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp",
+                "image/gif": "gif", "image/bmp": "bmp"}
+
+    def _emit_image(self, sid, sess, ev):
+        """豆包回答里的图片：落盘到工作区 images/，再发一段 markdown 图片。
+
+        Orca 的 ACP 客户端只吃 text 内容块（asar 里 `content.type === "text"` 才
+        累加），所以图片只能走 markdown。指向本地绝对路径的 `![](D:/…)` 在
+        Electron 渲染进程里通常加载不出来（file:// 被拦），所以这里内联 data URL，
+        同时把落盘路径写出来备查。
+        """
+        data = ev.get("data") or ""
+        raw, mime = b"", "image/png"
+        if data.startswith("data:") and "," in data:
+            head, _, b64 = data.partition(",")
+            if ";" in head:
+                mime = head[5:head.index(";")] or mime
+            import base64
+            try:
+                raw = base64.b64decode(b64)
+            except Exception:
+                raw = b""
+        if not raw:
+            src = ev.get("src") or ""
+            if src:
+                self.send_chunk(sid, "\n\n![图片](%s)\n" % src)
+                log("图片只有外链：%s" % src[:120])
+            return
+
+        d = os.path.join(sess.get("cwd") or HERE, "images")
+        try:
+            os.makedirs(d, exist_ok=True)
+        except Exception:
+            pass
+        ext = self._IMG_EXT.get(mime, "png")
+        fn = time.strftime("%Y%m%d-%H%M%S") + "-%03d.%s" % (
+            int(time.time() * 1000) % 1000, ext)
+        path = os.path.join(d, fn)
+        try:
+            with open(path, "wb") as f:
+                f.write(raw)
+        except Exception as e:
+            log("图片写盘失败：%r" % (e,))
+            path = ""
+        log("图片落盘：%s（%d 字节，%s）" % (path or "未写", len(raw), mime))
+
+        b64 = data.split(",", 1)[1] if data.startswith("data:") else ""
+        if b64 and len(b64) <= 2_000_000:
+            self.send_chunk(sid, "\n\n![图片](data:%s;base64,%s)\n\n（已存为文件：%s）\n"
+                            % (mime, b64, path or "未落盘"))
+        elif b64:
+            self.send_chunk(sid, "\n\n（图片较大，没有内联，已存为文件：%s）\n" % path)
+        elif path:
+            self.send_chunk(sid, "\n\n（图片已存为文件：%s）\n" % path)
+
     def send_chunk(self, sid, text):
         if not text:
             return False
@@ -1219,6 +1274,8 @@ class AcpServer:
                 elif t == "model":
                     self.on_model_event(sid, ev.get("model"), ev.get("effort"),
                                         ev.get("switched"))
+                elif t == "image":
+                    self._emit_image(sid, sess, ev)
             except Exception as e:
                 log("on_event failed: %r" % (e,))
 

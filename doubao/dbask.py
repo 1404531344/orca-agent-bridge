@@ -321,6 +321,34 @@ class Cdp:
         except Exception:
             return 0
 
+    # 豆包的回答里可能有图片（生成的图、截图、配图）。文字接口拿不到它们，
+    # 这里把 <img> 抓出来：data: 直接取；blob:/http 用 canvas 转 dataURL
+    # （跨域污染时 toDataURL 会抛，那就只留 URL）。只认 >=64px 的，跳过头像图标。
+    # CSS 属性选择器这里不写引号：[data-testid=receive_message] 是合法的，
+    # 免得 Python 字符串里再套一层转义。
+    _IMGS_JS = ("(()=>{const list=%s;if(!list.length)return [];"
+                "const last=list[list.length-1];"
+                "const box=(last.closest&&last.closest('[data-testid=receive_message]'))||last;"
+                "const out=[];"
+                "box.querySelectorAll('img').forEach(im=>{"
+                "const w=im.naturalWidth||0,h=im.naturalHeight||0;"
+                "if(w<64||h<64)return;"
+                "const u=im.currentSrc||im.src||'';if(!u)return;"
+                "let d='';"
+                "if(u.indexOf('data:')===0){d=u;}"
+                "else{try{const cv=document.createElement('canvas');cv.width=w;cv.height=h;"
+                "cv.getContext('2d').drawImage(im,0,0);d=cv.toDataURL('image/png');}catch(e){d='';}}"
+                "out.push({src:u.slice(0,500),data:d,w:w,h:h});});"
+                "return out})()")
+
+    def answer_images(self):
+        """最后一条回复里的图片：[{src, data, w, h}]。"""
+        try:
+            return self.js(self._IMGS_JS % (self._AFTER_LAST_BUBBLE % (SEL_BUBBLE, SEL_ANSWER))) or []
+        except Exception as e:
+            log("取图失败：%r" % (e,))
+            return []
+
     def last_bubble(self) -> str:
         return (self.js(
             "(()=>{const lists=[...document.querySelectorAll('[data-testid=\\\"message-list\\\"]')]"
@@ -1016,6 +1044,13 @@ def ask(args) -> int:
             break
 
     final = answers[-1] if answers else ""
+    try:
+        for _im in cdp.answer_images():
+            emit({"type": "image", "data": _im.get("data") or "",
+                  "src": _im.get("src") or "", "w": _im.get("w") or 0,
+                  "h": _im.get("h") or 0})
+    except Exception as _ie:
+        log("发图事件失败：%r" % (_ie,))
     emit({"type": "final", "ok": bool((final or "").strip()), "question": q,
           "answer": final, "chars": len(final or ""), "continued": rounds,
           "bubble": norm(cdp.last_bubble())[:120]})
