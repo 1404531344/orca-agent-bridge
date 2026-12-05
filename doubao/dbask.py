@@ -440,7 +440,11 @@ def wait_answer(cdp: Cdp, before: str, timeout: int, idle: int, watch_quiet: boo
                     "seconds": round(time.time() - t0, 1),
                     "stopped": True, "cancelled": True}
         cur = cdp.last_answer()
-        if cur and is_welcome(cur):
+        # 只把「刚进来那几秒」的开场白当噪声。超过窗口还出现同一句话，那就是
+        # 豆包对我们的真实回答（12-06 实测：它真的回了 27 字的
+        # "Hi! What should I start on?"，被这里清空后 wait_answer 永不满足，
+        # 桥进程卡死、还占着全局锁）。
+        if cur and is_welcome(cur) and time.time() - t0 < 6.0:
             cur = ""
         if cur and before and cur == before and time.time() < grace_until:
             # 发送后气泡/回答还没换过来，读到的还是上一条回答：先当没答。
@@ -458,13 +462,20 @@ def wait_answer(cdp: Cdp, before: str, timeout: int, idle: int, watch_quiet: boo
                         log("on_progress 失败：%r" % (e,))
         quiet = time.time() - last_change
         busy = cdp.busy()
-        if watch_quiet and (last or "").strip() and not busy:
+        if watch_quiet and (last or "").strip():
             # 收尾信号（preamble 变「共用时」）+ 文本 2 秒没动 → 立刻收工，
             # 不必再白等整个 idle。
-            if (quiet >= 2.0 and cdp.finished_marker()) or quiet >= idle:
-                if cdp.answer_count() >= 1:
-                    return {"text": last, "chars": len(last or ""),
-                            "seconds": round(time.time() - t0, 1), "stopped": True}
+            done = (not busy) and ((quiet >= 2.0 and cdp.finished_marker())
+                                   or quiet >= idle)
+            if not done and quiet >= max(idle, 20):
+                # busy 卡住（preamble 停在「思考中」/任务模式没有「共用时」）时
+                # 不能永远等下去：正文 20 秒没动就按完成收工。
+                log("收尾兜底：busy=%s，正文已 %d 秒没动，按完成处理"
+                    % (busy, int(quiet)))
+                done = True
+            if done and cdp.answer_count() >= 1:
+                return {"text": last, "chars": len(last or ""),
+                        "seconds": round(time.time() - t0, 1), "stopped": True}
         time.sleep(poll)
     return {"text": last or "", "chars": len(last or ""),
             "seconds": round(time.time() - t0, 1), "stopped": False}

@@ -114,6 +114,22 @@ def _norm_prompt(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+# Orca 会分块发 prompt：一块是宿主管控文本（[Orca: …] / [Your SOUL.md …]），
+# 另一块才是用户话。新建 bot 的第一轮只有前者，里面写的是「你刚被创建，
+# 做首次设置」——把它当问题发给豆包，豆包只会回 "Hi! What should I start on?"。
+_SYS_BLOCK_PREFIXES = ("[Orca:", "[Your SOUL.md")
+_ONBOARD_HINTS = ("first-run setup", "you were just created", "start your first-run")
+
+
+def _is_sys_block(text: str) -> bool:
+    return (text or "").lstrip().startswith(_SYS_BLOCK_PREFIXES)
+
+
+def _is_onboarding(text: str) -> bool:
+    low = (text or "").lower()
+    return any(k in low for k in _ONBOARD_HINTS)
+
+
 def _bot_key(sys_prompt: str) -> str:
     return hashlib.sha1(_norm_prompt(sys_prompt).encode("utf-8")).hexdigest()[:16]
 
@@ -971,12 +987,15 @@ class AcpServer:
         sess["cancelled"].clear()
 
         blocks = params.get("prompt") or []
-        parts = []
+        parts, user_parts = [], []
         for b in blocks:
             if not isinstance(b, dict):
                 continue
             if b.get("type") == "text":
-                parts.append(b.get("text") or "")
+                _t = b.get("text") or ""
+                parts.append(_t)
+                if not _is_sys_block(_t):
+                    user_parts.append(_t)
             elif b.get("type") == "resource_link":
                 parts.append("[文件] %s" % (b.get("uri") or ""))
             elif b.get("type") == "resource":
@@ -1020,10 +1039,24 @@ class AcpServer:
             question = question[_cut:].strip()
             log("剥掉一段 Orca 的%s（%d 字 → 剩 %d 字）"
                 % (_tag, len(_before), len(question)))
+        if not question or _is_onboarding(question):
+            # 分块发的那一半：把「不是 [Orca: 开头」的块捞回来当用户话。
+            _uo = "\n".join(user_parts).strip()
+            if _uo and not _is_onboarding(_uo):
+                question = _uo
+                log("从独立块取到用户话（%d 字）" % len(question))
         if not question:
             log("Orca 只发了宿主管控前缀、没有用户话，这一轮不发")
             sess["first"] = False
             self.send_chunk(sid, "（已收到这次的设定更新。）")
+            self.reply(rid, {"stopReason": "end_turn"})
+            return
+
+        if _is_onboarding(question):
+            # 首轮 onboarding：不叫豆包（它只会寒暄），也不消耗 first 标记，
+            # 这样下一轮真问题时设定还在，会照常注入。
+            log("Orca onboarding 轮（%d 字），不叫豆包" % len(question))
+            self.send_chunk(sid, "（我在。直接说要做什么就行。）")
             self.reply(rid, {"stopReason": "end_turn"})
             return
 

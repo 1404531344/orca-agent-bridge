@@ -524,7 +524,8 @@ class LocalAcp:
                 # 第二种情况会一直 started=False，硬等满 ASK_TIMEOUT —— 表现就是
                 # 在 Orca 里暂停/停止一次之后，WorkBuddy 再也不回话。
                 fresh = started or (sent_text.strip() and sent_text != before_ans)
-                if fresh and sent_text.strip() and not cdp.busy() and time.time() - last_change >= 1.0:
+                idle_ok = (time.time() - last_change >= 1.0 and not cdp.busy()) or (time.time() - last_change >= 20)
+                if idle_ok and fresh and sent_text.strip():
                     log("done in %.1fs, %d chars" % (time.time() - t0, len(sent_text)))
                     step = 400
                     for i in range(0, len(sent_text), step):
