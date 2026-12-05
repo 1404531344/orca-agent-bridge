@@ -14,6 +14,7 @@ Orca  ──stdio ndJSON(ACP)──▶  *_acp.py  ──CDP(127.0.0.1)──▶ 
 
 | 目录 | 内容 |
 | --- | --- |
+| `install.cmd` | 一键入口：双击或 CMD 里跑，内部调用系统自带 PowerShell |
 | `install.ps1` | 一键安装 / 修复 / 体检（`-DryRun` `-Doctor` `-SkipOrca`） |
 | `doubao/` | 豆包桥：ACP 服务、CDP 问答器、模型切换器、C# stdio 垫片 |
 | `workbuddy/` | WorkBuddy 桥：ACP 服务（本地 CDP 模式 + 旧 HTTP 网关模式）、CDP 问答器、模型切换器 |
@@ -33,11 +34,15 @@ Orca  ──stdio ndJSON(ACP)──▶  *_acp.py  ──CDP(127.0.0.1)──▶ 
 
 ## 安装（一条命令）
 
-```powershell
+在 **CMD 或 PowerShell** 里都行，也可以直接双击 `install.cmd`：
+
+```bat
 git clone https://github.com/1404531344/orca-agent-bridge.git
 cd orca-agent-bridge
-pwsh -File .\install.ps1
+install.cmd
 ```
+
+> 必须**分三行**执行（不是一行）。`install.cmd` 会自己调用系统自带的 Windows PowerShell 5.1，不需要装 PowerShell 7，也不需要改执行策略。
 
 就这样。脚本会自己做完下面这些事，并且是幂等的——重跑只补没做的部分：
 
@@ -50,14 +55,20 @@ pwsh -File .\install.ps1
 | 补丁 | 解包 Orca 的 `app.asar` → 打补丁 → 重打包 → 修 unpacked 头 → 重启 Orca |
 | 自检 | 探 9222 / 9223、跑两个桥的 `--version` |
 
-常用开关：
+常用开关（跟在 `install.cmd` 后面）：
+
+```bat
+install.cmd -DryRun       rem 只报告要做什么，不落盘、不杀进程
+install.cmd -Doctor       rem 只体检
+install.cmd -SkipOrca     rem 不碰 Orca（只装桥和垫片）
+install.cmd -NoRestart    rem 打完补丁不自动重启 Orca
+install.cmd -DeployRoot E:\Tools   rem 换部署位置
+```
+
+想直接用 PowerShell 调也可以（5.1 及以上）：
 
 ```powershell
-.\install.ps1 -DryRun       # 只报告要做什么，不落盘、不杀进程
-.\install.ps1 -Doctor       # 只体检
-.\install.ps1 -SkipOrca     # 不碰 Orca（只装桥和垫片）
-.\install.ps1 -NoRestart    # 打完补丁不自动重启 Orca
-.\install.ps1 -DeployRoot E:\Tools   # 换部署位置
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 ```
 
 补丁是按**内容特征**定位的，不依赖 Orca 文件名里的哈希，所以 Orca 小版本升级后直接重跑即可；大版本若改写了锚点，脚本会报 `[FAIL]` 且**不动** Orca，不会留下半截状态。

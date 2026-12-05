@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
     orca-agent-bridge 一键安装 / 修复。
@@ -17,15 +17,15 @@
     幂等：已经打过补丁的部分会 skip；Orca 无需改动时不会重启它。
 
 .EXAMPLE
-    .\install.ps1
-    默认装到 D:\Tools，全自动。
+    .\install.cmd
+    双击或用 CMD 跑都行（内部用系统自带的 Windows PowerShell）。
 
 .EXAMPLE
-    .\install.ps1 -DryRun
+    powershell -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
     只探测和报告要做什么，不写任何文件、不杀进程。
 
 .EXAMPLE
-    .\install.ps1 -Doctor
+    .\install.cmd -Doctor
     只体检，不安装。
 #>
 [CmdletBinding()]
@@ -41,6 +41,12 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
+try {
+    # 让 python 的输出按 UTF-8 进来，5.1 默认按 OEM 码页读会乱码
+    $env:PYTHONIOENCODING = 'utf-8'
+    $OutputEncoding = New-Object System.Text.UTF8Encoding $false
+    [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+} catch { }
 $script:Fail = 0
 $script:Warn = 0
 $script:Repo = $PSScriptRoot
@@ -321,7 +327,8 @@ if ($SkipOrca -or -not $OrcaRes) {
     # 先 dry-run 判断到底要不要动 Orca
     $probe = & $Python $patchPy --packed-dir $packedDir --dry-run 2>&1
     $probe | Where-Object { $_ -match '^\s*\[' } | ForEach-Object { Write-Host "  $_" }
-    $needed = @($probe | Where-Object { $_ -match '待改' }).Count
+    $pendingLine = ($probe | Where-Object { $_ -match '^PENDING=(\d+)' } | Select-Object -Last 1)
+    if ($pendingLine -and $pendingLine -match '^PENDING=(\d+)') { $needed = [int]$Matches[1] } else { $needed = 0 }
     $blocked = @($probe | Where-Object { $_ -match '\[FAIL\]' }).Count
 
     if ($blocked -gt 0) {

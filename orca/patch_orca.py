@@ -315,6 +315,8 @@ def main():
 
     print("\n== 汇总 == ok=%d skip=%d warn=%d fail=%d"
           % (len(report["ok"]), len(report["skip"]), len(report["warn"]), len(report["fail"])))
+    # 给安装器用的机器可读标记：dry-run 下 ok 就是「待改」的处数
+    print("PENDING=%d" % (len(report["ok"]) if args.dry_run else 0))
     if args.json:
         print(json.dumps(report, ensure_ascii=False))
     return 1 if report["fail"] else 0
