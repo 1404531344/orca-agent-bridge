@@ -18,6 +18,14 @@ import sys
 import time
 import urllib.request
 
+try:
+    # 被桥以子进程调用时，stdout 是管道，默认会跟 locale 走（中文机器 cp936）。
+    # 显式钉成 UTF-8，避免父进程按 UTF-8 读时出现「锟斤拷」。
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 import websocket
 
 CDP = os.environ.get("DOUBAO_CDP", "http://127.0.0.1:9222")

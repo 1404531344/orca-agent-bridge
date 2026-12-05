@@ -532,6 +532,19 @@ PS_DISCOVER = (
 )
 
 
+def _utf8_env():
+    """子进程必须显式用 UTF-8 输出。
+
+    Windows 下 Python / PowerShell 的 stdout 默认跟 locale 走（中文机器 cp936），
+    Orca 拉起桥时环境里通常没有 PYTHONUTF8，中文会变成 GBK 字节，
+    父进程按 UTF-8 解就成了乱码。这里统一钉死。
+    """
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    return env
+
+
 def discover_app_endpoints():
     if os.name != "nt":
         return []
@@ -539,6 +552,7 @@ def discover_app_endpoints():
         out = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", PS_DISCOVER],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            env=_utf8_env(),
             encoding="utf-8", errors="replace", timeout=25).stdout.strip()
     except Exception:
         return []
@@ -660,6 +674,7 @@ class Bridge:
             try:
                 self.proc = subprocess.Popen(
                     args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    env=_utf8_env(),
                     text=True, encoding="utf-8", errors="replace", bufsize=1)
             except Exception as e:
                 log("spawn 失败：%r" % (e,))

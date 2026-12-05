@@ -11,6 +11,13 @@ import json
 import sys
 import time
 
+try:
+    # 子进程模式下 stdout 是管道，默认会跟 locale 走（中文机器 cp936），钉成 UTF-8
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 sys.path.insert(0, r"D:\Tools\wb")
 from wbask import Cdp  # noqa: E402
 

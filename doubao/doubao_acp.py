@@ -50,11 +50,25 @@ FALLBACK_MODELS = [
 FALLBACK_EFFORTS = ["低", "中", "高", "极高", "最高"]
 
 
+def _utf8_env():
+    """子进程必须显式用 UTF-8 输出。
+
+    Windows 下 Python 的 stdout 默认跟 locale 走（中文机器是 cp936），
+    Orca 拉起桥时环境里通常没有 PYTHONUTF8，于是 dbmodel/dbask 打出来的
+    中文会是 GBK 字节，父进程按 UTF-8 解就全成了「锟斤拷」。这里两边都钉死。
+    """
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    return env
+
+
 def _run_dbmodel(args, timeout=45):
     py = PYTHON if os.path.exists(PYTHON) else "python"
     try:
         proc = subprocess.run([py, DBMODEL] + args, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=_utf8_env(),
                               text=True, encoding="utf-8", errors="replace",
                               timeout=timeout)
     except Exception as e:
@@ -187,6 +201,7 @@ def run_dbask(question: str, new_task: bool, on_chunk=None, cancel_flag=None):
     try:
         proc = subprocess.Popen(
             args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=_utf8_env(),
             text=True, encoding="utf-8", errors="replace", bufsize=1)
     except Exception as e:
         return False, "", "启动 dbask 失败：%r" % (e,)
