@@ -1213,13 +1213,20 @@ class AcpServer:
         log("图片落盘：%s（%d 字节，%s）" % (path or "未写", len(raw), mime))
 
         b64 = data.split(",", 1)[1] if data.startswith("data:") else ""
-        if b64 and len(b64) <= 2_000_000:
+        size_kb = max(1, len(raw) // 1024)
+        dim = "%dx%d" % (int(ev.get("w") or 0), int(ev.get("h") or 0))
+        # 默认只给落盘路径：Orca 的聊天面板目前没有图片渲染（renderer 里没有 <img>），
+        # 直接内联 data URL 只会甩出一大串 base64。想要它试试内联就设
+        # DOUBAO_IMAGE_INLINE=1（小于 ~300KB 的图才内联）。
+        if os.environ.get("DOUBAO_IMAGE_INLINE") == "1" and b64 and len(b64) <= 400_000:
             self.send_chunk(sid, "\n\n![图片](data:%s;base64,%s)\n\n（已存为文件：%s）\n"
                             % (mime, b64, path or "未落盘"))
-        elif b64:
-            self.send_chunk(sid, "\n\n（图片较大，没有内联，已存为文件：%s）\n" % path)
         elif path:
-            self.send_chunk(sid, "\n\n（图片已存为文件：%s）\n" % path)
+            self.send_chunk(sid, "\n\n（豆包回了张图，%s %s，已存到：%s）\n"
+                            % (dim, "%d KB" % size_kb, path))
+        else:
+            self.send_chunk(sid, "\n\n（豆包回了张图，%s %s，但没拿到字节）\n"
+                            % (dim, "%d KB" % size_kb))
 
     def send_chunk(self, sid, text):
         if not text:
