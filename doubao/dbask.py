@@ -344,7 +344,16 @@ class Cdp:
     def answer_images(self):
         """最后一条回复里的图片：[{src, data, w, h}]。"""
         try:
-            return self.js(self._IMGS_JS % (self._AFTER_LAST_BUBBLE % (SEL_BUBBLE, SEL_ANSWER))) or []
+            out, seen = [], set()
+            for im in (self.js(self._IMGS_JS % (self._AFTER_LAST_BUBBLE % (SEL_BUBBLE, SEL_ANSWER))) or []):
+                # 同一张图豆包会挂两份（原图 + 预览，src 不同、字节相同），
+                # 有 bytes 就按字节前缀去重，没有才退回 src。
+                k = (im.get("data") or "")[:80] or (im.get("src") or "")
+                if k in seen:
+                    continue
+                seen.add(k)
+                out.append(im)
+            return out
         except Exception as e:
             log("取图失败：%r" % (e,))
             return []
