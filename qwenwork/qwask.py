@@ -261,6 +261,9 @@ def looks_done(text):
         return False
     if re.search(r"(接下来|下面|下一步|继续|如下|然后)[:：]?$", t[-20:]):
         return False
+    if (re.search(r"[，、；：]", t) and t[-1] not in "。！？.!?」”』）)】]…~"
+            and not t.endswith("```")):
+        return False        # 句中有逗号冒号、结尾却没有收尾符号：多半是写到半句停了
     return True
 
 
@@ -273,12 +276,16 @@ def looks_cut(text):
     if not looks_done(text):
         return True
     t = (text or "").rstrip()
-    if len(t) <= 60:                     # 很短的回答（「好的」这种）不算写到一半
-        return False
     line = t.split("\n")[-1].strip()
     if line in ("```", "---", "***"):    # 代码块、分隔线正常收尾
         return False
-    return 0 < len(line) <= 4 and line[-1] not in "。！？.!?」”』）)】]…~"
+    closed = line[-1] in "。！？.!?」”』）)】]…~"      # 结尾有收尾符号
+    if len(t) <= 60:
+        # 「好的」「正常」这种短回答不算。但 12-06 19:10 豆包桥又实测到：只读到 21 个字
+        # （「…A 方案里，电脑承担」）就收工了——句中有逗号、结尾没有任何收尾符号，
+        # 这是写到半句停下了，而它在窗口里接着写了七八百字。
+        return bool(re.search(r"[，、；：]", t)) and not closed
+    return (not closed) or len(line) <= 4
 
 
 def wait_answer(cdp, question, timeout=300, stable=2.0):
