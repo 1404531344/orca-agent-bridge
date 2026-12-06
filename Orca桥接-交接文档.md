@@ -1107,7 +1107,7 @@ Original human instruction (room message <id>):
 - 全是常驻进程内的改动，当前进程仍是旧行为；重开 Orca 里的机器人后才生效。
 - 本次只改文件，没有重启任何桥。
 
-## 37. 2026-12-07 00:55 追加：每个 agent 回复都顶着一大串（删掉英文群规则、压缩群历史）
+## 37. 2026-12-07 00:55 追加：每个 agent 回复都顶着一大串（第一版，后经三次更正，最终口径见第 40 节）
 
 **用户反馈**：不是群聊界面的问题，是每个 agent 的回复本身都带一大串 —— 开头是
 "You are responding in the shared group ... as 豆包-手 ... --type question|handoff."，后面跟着整段群历史。
@@ -1211,3 +1211,46 @@ Original human instruction (room message <id>):
   无身份时退回 `src:` 路径。
 - 两个文件 `py_compile` 通过。
 - 生效条件：重开 Orca 里的机器人；日志出现「续用当前对话」即成功（首轮是「首轮」）。
+
+## 40. 现状汇总（12-07 07:00）——接手先看这一节
+
+前面第 36～39 节里有多次「先加后撤」，只看标题容易看反。这一节只写**现在实际是什么样**。
+
+**一、群里一轮消息送进应用前，桥会做什么（三个桥一致，`_clean_room_wrap`）**
+- 剥掉 `<quoted_room_history>` / `<original_human_instruction>` 一类标签；
+- 删掉「Original human instruction (room message …)」这行前缀（里面的指令正文保留）；
+- 群历史 → 「名字：发言」逐条列出，标题「【群里最近与你相关的发言】」：
+  - 只留文本里出现**自己名字**的条目（含 @，也含「X asked 自己」这种派活）；
+  - **无条件保留最后一条**，前面标「（最新一条，供参考）」；
+  - 自己的发言**不留**；一条不剩时写「（群里没有与你相关的发言）」；
+  - 不截条数、不截单条（12 条 / 2500 字那版已撤回）；
+- 英文群规则（You are responding in the shared group …）**原样保留**——它写着「@ 某人 = 让对方接手这一轮」，删了会影响派活；
+- 群历史**不压缩**；回复**不截断**、不落盘（1200 字那版已撤回）。
+
+**二、回复长度**
+- 不再要求「只回 3 行」：`DOUBAO_REPLY_RULE` / `WB_REPLY_RULE` / `QW_REPLY_RULE` 默认 0。
+- `REPLY_LIMIT=1200`、`REPLY_RULE_TEXT`、`_dump_long_answer` 只是常量残留，没有调用点，别以为还在生效。
+
+**三、会话不会被每轮重置**
+- 豆包：按 bot 目录 / chat_id 复用（`bot_chats.json` 的 `cwd:` 键 + `.doubao_chat_id`，`BOT_CHAT_MAX_TURNS=200`）。
+- WorkBuddy、千问办公：按 bot 身份复用（第 39 节），`bot_inited.json` + `_bot_key_of`；只有第一次 `new_task()`。
+
+**四、长任务不会被时限砍掉**
+- `ASK_TIMEOUT`（`DOUBAO/WB/QW_ASK_TIMEOUT`）均 3600 秒。
+- 等待兜底按页面状态分档：writing 1200 秒 / thinking 600 秒 / 其他 40 或 20 秒。
+- 读页面上「已处理 N 分 M 秒」，只要在变就刷新 `last_change`，不按固定 180 秒收工。
+- 结尾无标点时多等一拍（`CUT_WAIT=45`）。
+
+**五、两个 bot 共用一个应用窗口**
+- 三个桥都有 `WindowLock`（`window.lock` 第 0 字节 `msvcrt.locking`），跨进程互斥，实测有效。
+
+**六、生效条件**
+- 以上全是常驻进程内的改动；**重开 Orca 里的机器人**（或重启 Orca）后才加载。
+- 重启前起的桥仍是旧行为，别拿旧进程的表现判断新代码。
+
+**七、还没真机验证的（下一位接手要做）**
+- `elapsed_text()` 判活在真实长任务上的复测；
+- `looks_cut` 的「等后续」分支在真实分段回答里是否真等到；
+- `actions_ready()` 在「正在写时按钮不出现」的情况下是否会误判答完；
+- `WindowLock` 在两个真机器人群聊里同时干活时的复测；
+- WorkBuddy / 千问复用对话后，实际连问两轮是否真记得上一轮（看 `bridge.log` 是否出现「续用当前对话」且没有 `new_task`）。
