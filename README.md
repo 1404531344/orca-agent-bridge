@@ -73,6 +73,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 
 补丁是按**内容特征**定位的，不依赖 Orca 文件名里的哈希，所以 Orca 小版本升级后直接重跑即可；大版本若改写了锚点，脚本会报 `[FAIL]` 且**不动** Orca，不会留下半截状态。
 
+> **Orca 重装后智能体列表里没有「豆包」**：`install.ps1` 只调整已经存在的豆包条目，不负责从无到有注入。这种情况运行 `orca\restore_doubao.py`（先备份原版，再用 `inject_doubao.py` 注入，任何一步失败自动还原）。`install.ps1` 目前还没有接入这一步。
+
 ### 装完之后
 
 打开 Orca → 新建 bot → 智能体下拉选「豆包」或「WorkBuddy」。模型下拉会跟着应用里真实显示的模型走。
@@ -146,7 +148,21 @@ python orca\fix_unpacked_header.py                       # 同步 unpacked 条�
 pwsh -File orca\restart-orca.ps1                         # 重启 Orca
 ```
 
-> `patch_doubao_*.py` / `patch_wb_models.py` / `patch_renderer_doubao.py` / `patch_locale_workbuddy.py` 是这一轮开发时的原始补丁，已被 `patch_orca.py` 合并并改成内容定位，保留作历史参考。
+> `orca\legacy\` 里是开发过程中的原始补丁，已被 `patch_orca.py` 和 `inject_doubao.py` 取代，只作历史参考，不要直接运行。
+
+> 没打过补丁的 Orca 上要先有豆包条目，`patch_orca.py` 才有东西可调整：这一步由 `orca\inject_doubao.py` 完成（幂等，文件名按通配符查找，Orca 升级后不用改脚本）；`orca\restore_doubao.py` 把「备份 → 注入 → 调整 → 校验 → 重打包 → 重启」串成一条命令。
+
+## 改完代码怎么验证
+
+```powershell
+python tests\test_prompt_parse.py          # 两个桥对 Orca 请求的解析，离线、几秒钟
+python tools\smoke_bridge.py               # 快速冒烟：真的问豆包一句（约 15 秒）
+python tools\smoke_bridge.py --full        # 完整回归：长任务 → 暂停 → 下一轮首发（约 1 分钟）
+python tools\smoke_bridge.py --bridge workbuddy
+python tools\verify_inject_doubao.py       # 注入脚本重跑后与线上文件逐字节比对（需要原版备份）
+```
+
+`smoke_bridge.py` 走的是 ACP 协议，和 Orca 发消息是同一条路；它会占用豆包窗口并在豆包里新建任务。桥会把每条请求的原文存到各自目录的 `prompts\` 下（默认保留最近 300 条），排查「答非所问」时先看那里。
 
 `orca/` 里的脚本默认按 `%LOCALAPPDATA%\Programs\orca` 和 `D:\Tools\orca\asar_packed` 布局写，换机器改顶部常量或直接用 `install.ps1`。
 

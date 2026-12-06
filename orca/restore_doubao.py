@@ -1,13 +1,10 @@
 # -*- coding: utf-8 -*-
 """restore_doubao.py — 在「全新安装、没打过补丁」的 Orca 上恢复豆包智能体。
 
-顺序就是 2026-12-05 实际跑通的那条链（含两处只留在本机、没进仓库的修正）：
-    patch_orca_doubao.py  注入豆包条目 + 各处名单
-    fix_spec_name.py      条目改名 Nbr -> DoubaoAgentSpecOrca
-    fix_spec_syntax.py    补回语句分隔符（漏了它 Orca 启动即崩，见 bootstrap-fatal.log）
-    patch_orca.py         调整豆包条目 + 渲染层补丁，并注入「可接收常驻设定」声明
-                          （缺了它，带 SOUL/人设的 bot 会报「无法完成设置」而不启动）
-    fix_doubao_anchors.py 这版 Orca 上没命中的三处显示名
+顺序就是 2026-12-05 实际跑通、12-06 合并后的那条链：
+    inject_doubao.py       注入豆包条目 + 各处名单（原名 patch_orca_doubao + 三个修正脚本）
+    patch_orca.py          调整豆包条目 + 渲染层补丁，并注入「可接收常驻设定」声明
+                           （缺了它，带 SOUL/人设的 bot 会报「无法完成设置」而不启动）
     repack_asar.py -> fix_unpacked_header.py -> 重启 Orca
 
 任何一步校验不过：还原备份、重启 Orca、退出 1。不留下半截状态。
@@ -34,9 +31,21 @@ PACKED = os.path.join(ORCA, "asar_packed")
 STAMP = time.strftime("%Y%m%d_%H:%M:%S")
 BACK = os.path.join(ORCA, "restore-backup-" + time.strftime("%Y%m%d-%H%M%S"))
 
-MAIN = os.path.join(PACKED, "out", "main", "chunks", "main-startup-Cwh-GDRu.js")
-EXPECTED_PACKED = {"out/preload/index.js", "out/main/chunks/main-startup-Cwh-GDRu.js",
-                   "out/main/chunks/main-lazy-misc-BwMIO32E.js"}
+import glob
+import json
+
+
+def _one(pattern):
+    """按通配符找带版本哈希的文件（如 main-startup-Cwh-GDRu.js），Orca 升级后名字会变。"""
+    hits = [p for p in glob.glob(pattern) if ".bak-" not in os.path.basename(p)]
+    if len(hits) != 1:
+        say("0", "应当只有一个文件匹配 %s，实际 %d 个；解包副本可能与当前 Orca 版本不符" % (pattern, len(hits)))
+        sys.exit(2)
+    return hits[0]
+
+
+MAIN = None  # 在前置检查里按通配符确定
+EXPECTED_PACKED = {"out/preload/index.js"}       # 重打包后必须被替换的文件；另加下面按通配符找到的两个
 # patch_orca.py 必须注入的这段：结构同 Orca 自带条目（QM 包装，sessionMeta 与 takesSessionMeta 并列）
 GOOD_INSTR = ("instructions:QM(async({text:e})=>({sessionMeta:{doubao:{systemPrompt:e}},"
               "takesSessionMeta:()=>!0})),")
@@ -106,6 +115,13 @@ def rollback(reason):
 
 # ---------------------------------------------------------------- 0 前置
 say("0", "时间 %s" % STAMP)
+MAIN = _one(os.path.join(PACKED, "out", "main", "chunks", "main-startup-*.js"))
+EXPECTED_PACKED |= {os.path.relpath(MAIN, PACKED).replace("\\", "/"),
+                    os.path.relpath(_one(os.path.join(PACKED, "out", "main", "chunks", "main-lazy-misc-*.js")),
+                                    PACKED).replace("\\", "/")}
+if os.path.getmtime(ASAR) > os.path.getmtime(MAIN) + 60:
+    say("0", "已安装的 Orca 比解包副本新（Orca 可能重装或升级过）。请删掉 %s 后重新解包再跑" % PACKED)
+    sys.exit(2)
 if "DoubaoAgentSpecOrca" in read(MAIN):
     say("0", "asar_packed 里已经有豆包条目，不是干净状态，停止（避免重复注入）")
     sys.exit(2)
@@ -133,24 +149,21 @@ say("2", "Orca 已关闭；bootstrap-fatal 现有 %d 条" % fatal0)
 
 # ---------------------------------------------------------------- 3 打补丁
 t0 = time.time()
-run("patch_orca_doubao", [PY, os.path.join(ORCA, "patch_orca_doubao.py")])
-if "DoubaoAgentSpecOrca" not in read(MAIN) and "Nbr={agent:`doubao`" not in read(MAIN):
+rc, _ = run("inject_doubao", [PY, os.path.join(ORCA, "inject_doubao.py"), "--packed", PACKED, "--unpacked", UNP_OUT])
+if rc != 0:
+    rollback("注入豆包条目时有锚点没命中（Orca 可能已改版）")
+if "DoubaoAgentSpecOrca={agent:`doubao`" not in read(MAIN):
     rollback("主进程里没有注入豆包条目")
 
-run("fix_spec_name", [PY, os.path.join(ORCA, "fix_spec_name.py")])
-if read(MAIN).count("DoubaoAgentSpecOrca") != 2:
-    rollback("条目改名后出现次数不是 2")
-
-run("fix_spec_syntax", [PY, os.path.join(ORCA, "fix_spec_syntax.py")])
 ok, err = syntax_ok(MAIN)
-say("校验", "主进程 chunk（注入+改名+补分隔符）语法 %s %s" % ("通过" if ok else "失败", err))
+say("校验", "主进程 chunk（注入后）语法 %s %s" % ("通过" if ok else "失败", err))
 if not ok:
     rollback("主进程 chunk 语法错误")
 
 run("patch_orca", [PY, os.path.join(ORCA, "patch_orca.py"), "--packed-dir", PACKED])
 text = read(MAIN)
 text = read(MAIN)
-need = ["DoubaoAgentSpecOrca={agent:`doubao`", "sbr,Tbr,Bbr,DoubaoAgentSpecOrca]",
+need = ["DoubaoAgentSpecOrca={agent:`doubao`", "sbr,Tbr,Bbr,DoubaoAgentSpecOrca]", ";var Ubr=[",
         "keepsEverySession:!1", "modelDiscovery:{kind:`session`,listingNamesConfiguredModel:!1}",
         GOOD_INSTR]
 missing = [n for n in need if n not in text]
@@ -161,8 +174,6 @@ if BAD_INSTR in text:
 if missing or not ok:
     rollback("主进程 chunk 最终内容不达标")
 
-run("fix_doubao_anchors", [PY, os.path.join(ORCA, "fix_doubao_anchors.py")])
-
 # ---------------------------------------------------------------- 4 全面校验
 bad = []
 for rel in sorted(EXPECTED_PACKED):
@@ -172,8 +183,6 @@ for rel in sorted(EXPECTED_PACKED):
     say("校验", "packed %-48s 含 doubao=%s 语法=%s" % (rel, has, "通过" if ok else "失败"))
     if not ok:
         bad.append(rel)
-for extra in ("out/main/chunks/main-startup-Cwh-GDRu.js",):
-    pass
 
 # unpacked：本轮改过的 js 全部做语法校验，json 做解析校验
 n_js = n_json = 0

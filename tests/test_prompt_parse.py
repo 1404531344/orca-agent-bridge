@@ -1,0 +1,112 @@
+# -*- coding: utf-8 -*-
+"""请求解析回归：Orca 发来的 prompt 里，用户真正说的话能不能被正确取出来。
+
+离线运行，不连豆包 / WorkBuddy：
+    python tests/test_prompt_parse.py
+
+每条用例 = (说明, 各个文本块, 期望取出的用户话, 期望类型)。遇到新的请求格式时，
+先在这里加一条用例让它失败，再改 doubao_acp._extract_user_text。
+
+用例来源都是 bridge.log 里实际出现过的形状（日期见各条说明）。
+"""
+import os
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.dont_write_bytecode = True
+_tmp = tempfile.mkdtemp(prefix="bridge-test-")
+os.environ["DOUBAO_BRIDGE_LOG"] = os.path.join(_tmp, "doubao.log")
+os.environ["WB_BRIDGE_LOG"] = os.path.join(_tmp, "wb.log")
+
+sys.path.insert(0, os.path.join(ROOT, "doubao"))
+import doubao_acp as db  # noqa: E402
+
+wb = None
+try:
+    sys.path.insert(0, os.path.join(ROOT, "workbuddy"))
+    import wb_acp as wb  # noqa: E402
+except Exception as e:  # noqa: BLE001
+    print("（WorkBuddy 桥无法加载，只测豆包桥：%r）" % (e,))
+
+RULES = ("\n## First run\n\n- You are new. When Orca tells you that you were just created, run no commands.\n"
+         "- When your owner answers, work from what they said.\n"
+         "- Don't ask how to check in, and don't give a tour. Explain a feature when it comes up.")
+KICK = "Orca: you were just created. Start your first-run setup."
+
+CASES = [
+    ("没有宿主前缀的普通提问（12-05）", ["你是谁？"], "你是谁？", "user"),
+    ("方括号前缀后直接跟用户话（12-05）", ["[Orca: some rules] 你是谁？"], "你是谁？", "user"),
+    ("SOUL 变更提醒 + 宿主指令 + 用户话串在一起（12-05）",
+     ["[Your SOUL.md was updated; see below] <<<SOUL.md\nbe helpful\n>>>\n"
+      "[Orca: if you asked your owner a question in this chat, wait]\n测试四：你是谁"],
+     "测试四：你是谁", "user"),
+    ("规则没有 ] 收尾、铺到最后一句，用户话紧跟其后（12-06 05:26）",
+     ["[Orca: rules" + RULES + " 你是谁？"], "你是谁？", "user"),
+    ("规则后面只粘了一个问号（12-06 05:26）",
+     ["[Orca: rules" + RULES + "\n\n？"], "？", "ping"),
+    ("首轮设置指令与结尾提示之间夹着用户话（12-06 08:37，两个块）",
+     ["[Orca: you are in your first run until your owner's first message is handled.]" + RULES
+      + "\n\n你是谁？", KICK],
+     "你是谁？", "user"),
+    ("同上，但合成一个块", ["[Orca: first-run rules.]" + RULES + "\n\n你是谁？\n" + KICK], "你是谁？", "user"),
+    ("用户话在结尾提示之后", ["[Orca: rules]" + RULES + "\n" + KICK + "\n你的模型是啥？"], "你的模型是啥？", "user"),
+    ("纯首轮设置轮，没有用户话：不叫豆包", ["[Orca: first-run rules.]" + RULES, KICK],
+     RULES.strip() + "\n" + KICK, "onboarding"),
+    ("只有宿主管控前缀", ["[Orca: context reminder]"], "", "sys_only"),
+    ("宿主前缀和用户话分成两个块", ["[Orca: context reminder]", "你是谁？"], "你是谁？", "user"),
+    ("只有一个标点", ["？"], "？", "ping"),
+]
+
+
+def run(module, extract):
+    bad = 0
+    for name, blocks, want_text, want_kind in CASES:
+        user_parts = [b for b in blocks if not module._is_sys_block(b)] if hasattr(module, "_is_sys_block") \
+            else [b for b in blocks if not (b or "").lstrip().startswith(("[Orca:", "[Your SOUL.md"))]
+        try:
+            got_text, got_kind = extract(list(blocks), user_parts)
+        except Exception as e:  # noqa: BLE001
+            got_text, got_kind = "<异常 %r>" % (e,), "error"
+        ok = got_text == want_text and got_kind == want_kind
+        bad += (not ok)
+        print("  [%s] %s" % ("ok" if ok else "FAIL", name))
+        if not ok:
+            print("        期望 %r / %s" % (want_text[:40], want_kind))
+            print("        实际 %r / %s" % (got_text[:120].replace("\n", "\\n"), got_kind))
+    return bad
+
+
+def check_same_code():
+    """两个桥里的 orca-prompt 代码段必须逐字相同，否则同样的请求会得到不同的处理。"""
+    a, b = "# >>> orca-prompt", "# <<< orca-prompt"
+    segs = []
+    for f in (os.path.join(ROOT, "doubao", "doubao_acp.py"), os.path.join(ROOT, "workbuddy", "wb_acp.py")):
+        with open(f, encoding="utf-8") as fh:
+            t = fh.read().replace("\r\n", "\n")
+        if a not in t or b not in t:
+            print("  [FAIL] %s 里没有 orca-prompt 代码段标记" % os.path.basename(f))
+            return 1
+        segs.append(t[t.index(a):t.index(b)])
+    ok = segs[0] == segs[1]
+    print("  [%s] 两个桥的 orca-prompt 代码段逐字相同" % ("ok" if ok else "FAIL"))
+    return 0 if ok else 1
+
+
+def main():
+    bad = 0
+    print("代码一致性：")
+    bad += check_same_code()
+    print("豆包桥 doubao_acp._extract_user_text：")
+    bad += run(db, db._extract_user_text)
+    if wb is not None and hasattr(wb, "_extract_user_text"):
+        print("WorkBuddy 桥 wb_acp._extract_user_text：")
+        bad += run(wb, wb._extract_user_text)
+    elif wb is not None:
+        print("WorkBuddy 桥还没有共用的解析函数，跳过")
+    print("结果：%s" % ("全部通过" if not bad else "%d 条失败" % bad))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,8 +1,8 @@
 # Orca 桥接（豆包 / WorkBuddy）交接文档
 
-> 日期：2026-12-05
+> 日期：2026-12-05 首版，2026-12-06 多次更新（最近一次 09:20）
 > 范围：Orca 客户端把「豆包桌面版」和「WorkBuddy」当作原生聊天 agent 使用的本地桥
-> 状态：性能与控制链路主体已完成并验证；**暂停传导的最后两处修复（停止标记残留、首轮设定重注）已改码、未做端到端复测**
+> 状态：暂停传导、首轮设定、请求解析均已通过完整回归（第 14 节）；**一键安装还没接入豆包注入，全新 Orca 需手动跑 5.5**
 
 ---
 
@@ -145,14 +145,15 @@ WorkBuddy 侧一直可用，实测日志 `已请求 WorkBuddy 停止生成：'cl
 
 ## 4. 已知问题与限制（务必看）
 
-### 4.1 已改码、未复测
+### 4.1 暂停后的三项保护（已回归）
 
-| 项 | 改了什么 | 为什么还没验 |
-| --- | --- | --- |
-| 停止标记残留 | `STOP_FLAG_TTL = 15.0` 过期即弃；每个 dbask 启动时主动 `os.remove(STOP_FLAG)` | 改完只过了编译检查 |
-| 首轮设定重注 | 首轮没拿到答案时把 `_sys_prompt_full` 放回 `sess["system_prompt"]` 并 `sess["first"]=True`，下一轮重新注入 | 同上 |
+| 项 | 机制 |
+| --- | --- |
+| 停止标记残留 | `STOP_FLAG_TTL = 15.0` 过期即弃；每个 dbask 启动时主动 `os.remove(STOP_FLAG)` |
+| 首轮设定重注 | 首轮没拿到答案时把 `_sys_prompt_full` 放回 `sess["system_prompt"]` 并 `sess["first"]=True`，下一轮重新注入 |
+| 完整回归 | 12-06 用 `tools\smoke_bridge.py --full` 跑通：长任务 → `session/cancel` → 1 秒内确认、之后 6 秒正文 0 字增长 → 下一轮身份与算术回答正确 |
 
-**这两条的背景**：11:29 的日志里出现过「首轮设定刚发出去就被自己按停」（上一轮遗留的 `dbask.stop` 被新一轮消费），连锁导致豆包不知道自己是谁 → 后面那句「写篇600字文章评估」答非所问，用户看到的就是「串消息」。修法就是上面两条，**需要一次完整回归**。
+**这三条的背景**：11:29 的日志里出现过「首轮设定刚发出去就被自己按停」（上一轮遗留的 `dbask.stop` 被新一轮消费），连锁导致豆包不知道自己是谁 → 后面那句「写篇600字文章评估」答非所问，用户看到的就是「串消息」。修法就是上面三条，12-06 已用回归脚本验证通过。
 
 ### 4.2 刷新兜底会报错
 
@@ -249,6 +250,30 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
 Remove-Item 'D:\Tools\db\v2\dbask.lock','D:\Tools\db\v2\dbask.stop' -Force -ErrorAction SilentlyContinue
 ```
 
+### 5.5 Orca 重装或升级后，智能体列表里没有豆包
+
+**判断**：Orca 能正常启动，但新建 bot 时智能体下拉里没有「豆包」。看 `%LOCALAPPDATA%\Programs\orca\resources\app.asar`，修改时间和 `Orca.exe` 一样、文件里搜不到 `doubao`，就是补丁被原版覆盖了（2026-12-06 发生过一次）。
+
+**恢复**：跑 `D:\Tools\orca\restore_doubao.py`。它会先备份原版，再用 `inject_doubao.py` 注入豆包条目、跑 `patch_orca.py` 调整已有条目、逐个文件做语法校验、重打包、重启 Orca；任何一步不过就自动还原并重启。
+
+```powershell
+$env:NODE_EXE = (Get-ChildItem "$env:USERPROFILE\.workbuddy\binaries\node\versions\*\node.exe" | Select-Object -First 1).FullName
+$env:PWSH = (Get-Process -Id $PID).Path
+python D:\Tools\orca\restore_doubao.py
+```
+
+恢复的完整顺序是：`inject_doubao.py` → `patch_orca.py` → `repack_asar.py` → `fix_unpacked_header.py` → 重启。
+
+**必须知道的几点**：
+
+1. **`instructions` 段不能删，写法必须正确。** 旧版 `patch_orca.py` 的写法括号位置不对，Orca 启动即崩；12-06 上午改成和 Orca 自带条目一致的结构（`instructions:QM(async({text:e})=>({sessionMeta:{doubao:{systemPrompt:e}},takesSessionMeta:()=>!0}))`）后已入库。如果干脆不写这段，带人设（SOUL）的 bot 会被 Orca 判为「无法接收常驻设定」，显示「启动豆包 … 无法完成设置」而不启动（12-06 08:28 实际发生）。`main.trace.ndjson` 里对应 `AgentSessionPreSpawnError: 豆包 cannot take this chat's standing instructions`。
+2. **注入脚本写的是最终结果，可以重复跑。** `inject_doubao.py` 直接写出带语句分隔符的完整条目（条目名 `DoubaoAgentSpecOrca`），文件名按通配符查找，Orca 升级后不用改脚本；已注入时再跑改动 0 个文件。它取代了 12-06 上午的四个脚本（`patch_orca_doubao.py` → `fix_spec_name.py` → `fix_spec_syntax.py` → `fix_doubao_anchors.py`，已移到仓库 `orca\legacy\`）。当时踩过的坑：漏语句分隔符会让 Orca 启动即退出（`bootstrap-fatal.log` 里 `main-startup-….js:2190`）；1.4.290 原版里 main-startup 没有 WorkBuddy 锚点，属正常，脚本把它标成可选。
+3. **`inject_doubao.py` 和 `restore_doubao.py` 已在仓库 `orca\` 下，但一键安装 `install.ps1` 还没接入它们**，所以全新的 Orca 仍要手动跑 5.5 的恢复命令，不能只跑 `install.cmd`。
+4. `patch_orca.py` 对渲染层文件报的「写入后语法校验失败」是误报：它按 CommonJS 检查 ESM 文件。以 `inject_doubao.py` 自带的校验为准（用备份的原版 asar 重跑一遍，和线上文件逐字节比对，12-06 结果 packed 47/47、unpacked 3785/3785 一致）。
+5. `restore_doubao.py` 有两道保护会主动停下（退出码 2）：`asar_packed` 里已经有豆包条目；或者已安装的 Orca 比解包副本新（防止拿旧副本覆盖新版 Orca）。遇到后一种先重跑 `extract_asar.py`。
+
+**备份位置**：`D:\Tools\orca\restore-backup-<时间>\`（原版 `app.asar` 和整个 `app.asar.unpacked\out`，约 181 MB），以及 `resources\app.asar.bak-doubao-<时间>`（原版 `app.asar`，各 24 MB）。12-06 留下了两份，是否清理由用户决定（见第 7 节）。
+
 ---
 
 ## 6. 关键选择器（改版必查）
@@ -285,12 +310,14 @@ Remove-Item 'D:\Tools\db\v2\dbask.lock','D:\Tools\db\v2\dbask.stop' -Force -Erro
 
 | 优先级 | 事项 | 验收标准 |
 | --- | --- | --- |
-| P0 | 停止标记 TTL + 启动清标记 + 首轮设定重注，跑一次完整回归 | Orca 发长任务 → 暂停 → 豆包停笔；下一轮首发正常，不出现「答非所问」 |
+| P2 | 把豆包注入接进 `install.ps1`（`inject_doubao.py` 已入库，安装器还没调用它，见 5.5） | 在全新的 Orca 上只跑仓库的 `install.cmd` 就能让豆包出现，且 Orca 能正常启动 |
 | P1 | 修刷新兜底后的 CDP 报错噪声 | 兜底触发时 `bridge.log` 不再出现 `Inspected target navigated or closed` |
-| P2 | 清理豆包里本轮测试留下的任务（「写长文」「二十四节气」等多个） | 手动删除即可 |
+| P2 | 清理豆包里测试留下的任务（「写长文」「二十四节气」等多个） | 手动删除即可 |
 | P2 | 确认是否清 Orca `main-lazy-agents` 的 `dbg-perm` 日志 | 需重启 Orca |
+| P2 | 确认是否删除 12-06 的两份 Orca 备份（约 229 MB，见 5.5） | 用户点头后再删 |
 | P3 | 让 WorkBuddy 从任意入口启动都带 9223 | 覆盖 ArmorWatch 等快捷方式 |
 | P3 | 给 `wb_acp.py` / `wbask.py` 补备份 | 建立 `.bak` 约定 |
+| P3 | 两个桥的公共解析逻辑抽成共用模块 | 现在是两份逐字相同的代码加测试比对（第 14 节）；要等安装器能改部署清单时再做 |
 
 ---
 
@@ -335,9 +362,10 @@ Remove-Item 'D:\Tools\db\v2\dbask.lock','D:\Tools\db\v2\dbask.stop' -Force -Erro
   2) `doubao_acp.py`：`apply_config` 改成后台线程。原来在主线程同步等 dbmodel（最长 60 秒），期间 stdin 不被读，`session/cancel` 只能排队——表现就是「点了暂停要等好几秒」。单测结果：调用 1 毫秒返回，0.8 秒后补推 `config_option_update`。
 - 仍未做：真机跑一轮「长任务 → 暂停 → 下一轮首发」的完整回归；首轮实际省几秒要等下一轮对话看 `bridge.log` 的时间戳。
 - 交接要点第 5 条更新：`wb_acp.py` 现有 `wb_acp.py.bak-20261205-guard`；`wbask.py` 仍无备份，改前请手动复制。
+
 ---
 
-## 10. 2026-12-06 追加（本地已实现、GitHub 已同步）
+## 11. 2026-12-06 追加（本地已实现、GitHub 已同步）
 
 - 4.1 的三项都已经在代码里：`STOP_FLAG_TTL = 15.0`、每个 dbask 启动先 `os.remove(dbask.stop)`、首轮没拿到答案时把常驻设定放回并重置 `first`。**仍然缺的是一次完整回归**（长任务→暂停→下一轮首发），不是缺实现。
 - 首轮慢：`dbask --new` 之后只探 1.5 秒会话 id，拿不到就先发、发完再补取，省掉最多 8 秒。实测那一轮 25 秒里有 9 秒耗在死等 URL 上。
@@ -347,7 +375,7 @@ Remove-Item 'D:\Tools\db\v2\dbask.lock','D:\Tools\db\v2\dbask.stop' -Force -Erro
 - 细节写进仓库 `docs/PITFALLS.md` 第 15 节。
 - 仓库里新增但 install.ps1 部署清单还没包含的：`tests/selftest_acp.py`、`tools/prune_bot_chats.py`。
 
-## 11. 2026-12-06 05:25 追加：Orca 里两个 bot 卡在「正在回复」
+## 12. 2026-12-06 05:25 追加：Orca 里两个 bot 卡在「正在回复」
 
 现象：Orca 里 `豆包` 与 `WorkBuddy` 两个 bot 都挂「正在回复」；豆包桌面上那条常驻设定被当成用户消息，回了
 `Hi! What should I start on?`；用户原话「怎么越改越差，之前都能连接的」。
@@ -383,7 +411,7 @@ markdown 竖线表（`| a | b |` + `| --- |` 分隔行），并保证表格前�
 `dbask.last_answer()` 与 `wbask.last_answer()` 都做了同样处理，实测输出 `表格\n\n| 格式 | 优点 / 缺点 |\n| --- | --- |`。
 
 
-## 15. 2026-12-06 07:05 追加：群聊监工模式（WorkBuddy 指挥豆包）
+## 13. 2026-12-06 07:05 追加：群聊监工模式（WorkBuddy 指挥豆包）
 
 Orca 的群聊可以让两个 bot 真正配合：一个当监工、一个当执行手，不需要外挂脚本。
 
@@ -401,3 +429,31 @@ Orca 的群聊可以让两个 bot 真正配合：一个当监工、一个当执�
 1. 入口：写成能 `--acp` 跑 stdio ndJSON 的程序（实现 initialize / session/new / session/prompt 即可）。已有 CLI 且 Orca 认识的 id（claude / codex / copilot / cursor / antigravity / dsh / opencode）直接装好放 PATH，不用改 Orca。
 2. 垫片：Windows 的 CreateProcess 不能直接起 .cmd，用 C# 编一个转发 stdin/stdout 的 exe，再把 `<name>.cmd` 放到 `%APPDATA%\npm`（参考 `doubao/doubao_shim.cs`、`workbuddy/wb_shim.cs`）。
 3. 注册：Orca 的 agent 名单在 `app.asar` 的 `...AgentSpecOrca=` 段里，需要补 spec（id/label/command/args）、启动选择器白名单与渲染层判定，脚本见 `orca/patch_orca.py`；改完重启 Orca，新建 bot 时就能选到。
+
+---
+
+## 14. 2026-12-06 09:20 追加：项目整理（请求解析、回归脚本、注入链、目录）
+
+**背景**：07:52 Orca 被重装，豆包从智能体列表里消失，已按 5.5 恢复并推送 GitHub。之后用户反馈「问你是谁时多了一个回答」，原因是 Orca 把首轮设置指令和用户的话拼在同一条请求里，桥把两段都当成了问题。已修。
+
+**1. 请求解析加固（两个桥）**
+- 解析逻辑收成纯函数 `_extract_user_text(parts, user_parts)`，返回 `(用户的话, 类型)`，类型有 user / sys_only / ping / onboarding 四种。代码在两个桥里用 `# >>> orca-prompt` … `# <<< orca-prompt` 标出，**两份必须逐字相同**，`tests\test_prompt_parse.py` 会比对。
+- 修掉一个会吞掉问题的缺陷：Orca 的 first-run 规则前缀没有 `]` 收尾时，旧代码把整条请求当成宿主管控丢掉，用户的话一起没了。
+- 桥现在把每条请求的原文存到各自目录的 `prompts\` 下（默认保留最近 300 条，可用 `BRIDGE_PROMPT_DIR` / `BRIDGE_PROMPT_KEEP` 改）。再出现「答非所问」，先看这里的原文，判断是 Orca 没发对还是桥没解析对。
+
+**2. 暂停时输出串进了协议通道**
+- `dbask.emit()` 在流式模式下把 `{"type":"stopped","result":"clicked:1"}` 打到了 ACP 的 stdout，Orca 会把它当成一条协议消息。现在桥的 `send()` 固定写启动时保存的 `_REAL_STDOUT`，按停时的输出改道 stderr。
+
+**3. 回归脚本**
+- `tools\smoke_bridge.py`：走 ACP 协议直接和桥对话，与 Orca 发消息是同一条路。`--full` 依次跑「首轮问答 → 长任务 → 暂停 → 下一轮身份与算术」，`--bridge workbuddy` 换成 WorkBuddy，`--debug` 打印收发时间戳。
+- 12-06 结果：豆包桥 `--full` 全部通过（首轮 14 秒；暂停 1 秒内确认，之后 6 秒正文没有增长；下一轮身份、算术都正确）；WorkBuddy 桥快速冒烟通过（10 秒）。
+
+**4. 注入链合并**
+- `D:\Tools\orca\inject_doubao.py` 取代原来的四个脚本，见 5.5。`tools\verify_inject_doubao.py` 用原版备份在临时目录重跑一遍，和线上逐字节比对。
+
+**5. 目录整理**
+- 本机 `D:\Tools` 下 103 个一次性探针脚本移到了 `D:\Tools\_attic\`（按 orca / doubao-agent / db-v2 / wb 分组，里面有 `说明.txt`），需要时移回原目录即可。正式流程用到的脚本都没动。
+- 仓库里被取代的旧补丁移到了 `orca\legacy\`，README 已标注不要直接运行。
+- 没有归档、仍留在原目录的：`patch_dbg_perm.py`、`patch_native_chat.py`、`patch_rows.py`（`D:\Tools\orca`），`jail2*`（`D:\Tools\db\v2`，正在运行），以及各目录下的 `test_*.py`、`fake_dbask.py`、`make_icon.py`。
+
+**没有做的**：`install.ps1` 按用户要求本轮不动；备份是否删除等用户确认（第 7 节）。

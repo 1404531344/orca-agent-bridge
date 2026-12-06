@@ -21,9 +21,14 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import redirect_stdout
 
 VERSION = "0.2.0"
 PROTOCOL_VERSION = 1
+
+# ACP 的协议输出固定走启动时的 stdout。桥会在个别调用里临时把 stdout 改道到 stderr
+# （见 stop_generation），不能让协议消息跟着被改走。
+_REAL_STDOUT = sys.stdout
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DBASK = os.environ.get("DOUBAO_DBASK", r"D:\Tools\db\v2\dbask.py")
@@ -114,6 +119,10 @@ def _norm_prompt(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+# >>> orca-prompt
+# 下面这一段（直到 <<< orca-prompt）与 wb_acp.py 里的同名段落逐字相同：
+# 两个桥对同一条 Orca 请求必须得出同样的判断，tests/test_prompt_parse.py 会比对两段代码。
+
 # Orca 会分块发 prompt：一块是宿主管控文本（[Orca: …] / [Your SOUL.md …]），
 # 另一块才是用户话。新建 bot 的第一轮只有前者，里面写的是「你刚被创建，
 # 做首次设置」——把它当问题发给豆包，豆包只会回 "Hi! What should I start on?"。
@@ -192,6 +201,98 @@ def _is_sys_block(text: str) -> bool:
 def _is_onboarding(text: str) -> bool:
     low = (text or "").lower()
     return any(k in low for k in _ONBOARD_HINTS)
+
+
+# 请求原文落盘目录：bridge.log 每行只留前 300 字，出问题时看不到请求全貌
+# （2026-12-06 首轮「多回一句」就只能靠 Orca 源码反推）。每轮一个文件，只留最近 N 个。
+PROMPT_DIR = os.environ.get("BRIDGE_PROMPT_DIR") or os.path.join(HERE, "prompts")
+PROMPT_KEEP = int(os.environ.get("BRIDGE_PROMPT_KEEP", "300"))
+
+
+def _dump_prompt(params: dict) -> None:
+    try:
+        os.makedirs(PROMPT_DIR, exist_ok=True)
+        name = "%s-%s.txt" % (time.strftime("%Y%m%d-%H%M%S"), (params.get("sessionId") or "nosid")[-8:])
+        with open(os.path.join(PROMPT_DIR, name), "w", encoding="utf-8") as fh:
+            fh.write("time=%s pid=%d sessionId=%s\n"
+                     % (time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid(), params.get("sessionId")))
+            for i, b in enumerate(params.get("prompt") or []):
+                if not isinstance(b, dict):
+                    continue
+                body = b.get("text")
+                if body is None:
+                    res = b.get("resource") or {}
+                    body = res.get("text") or ("[uri] %s" % (b.get("uri") or ""))
+                fh.write("\n===== block %d type=%s chars=%d =====\n%s\n"
+                         % (i + 1, b.get("type"), len(body or ""), body or ""))
+        old = sorted(f for f in os.listdir(PROMPT_DIR) if f.endswith(".txt"))[:-PROMPT_KEEP]
+        for f in old:
+            try:
+                os.remove(os.path.join(PROMPT_DIR, f))
+            except OSError:
+                pass
+    except Exception as e:
+        log("请求原文落盘失败：%r" % (e,))
+
+
+def _extract_user_text(parts, user_parts):
+    """从 Orca 发来的 prompt 块里取出用户真正说的话，返回 (用户话, 类型)。
+
+    类型四种：user（正常提问）、sys_only（只有宿主管控文本）、ping（只有一个标点）、
+    onboarding（新建 bot 的首轮设置指令）。只做判断、没有副作用，
+    tests/test_prompt_parse.py 直接测它；遇到新格式时先往那里加一条用例。
+
+    Orca 会在 prompt 前面塞宿主管控前缀：`[Orca: ...]`（first-run 规则、上下文提醒）
+    或 `[Your SOUL.md was updated; ...]`，而**用户这句话常常就拼在前缀后面**。
+    原样发给豆包会答非所问（回「Hi! What should I start on?」）；整条丢掉又会把
+    用户的话一起吞掉。实测过的几种形状（都收录在测试里）：
+      "[Orca: ...] 你是谁？"
+      "[Your SOUL.md was updated; ...] <<<SOUL.md ... >>>\\n[Orca: ...]\\n测试四：你是谁"
+      "[Orca: 规则一路铺到最后一句，没有 ]Explain a feature when it comes up. 你是谁？"
+      "[Orca: ...] ## First run\\n- 规则条目…\\n你是谁？\\nOrca: you were just created. ..."
+    """
+    question = "\n".join(p for p in parts if p).strip()
+    # 多条前缀会串在一起发，循环剥，直到剩下的不再以 [Orca: / [Your SOUL.md 开头。
+    for _ in range(4):
+        if question.startswith("[Your SOUL.md"):
+            _tag = "SOUL 变更提醒"
+        elif question.startswith("[Orca:"):
+            _tag = "宿主管控指令"
+        else:
+            break
+        if _tag == "SOUL 变更提醒" and ">>>" in question:
+            _cut = question.rfind(">>>") + 3          # SOUL 正文以 >>> 收尾
+        elif question.rfind("]") >= 0:
+            _cut = question.rfind("]") + 1            # 指令以 ] 收尾
+        elif "## First run" in question:
+            _cut = 0          # 没有 ] 的首轮规则：不能整条丢掉，交给 _orca_tail 按规则结束句切
+        else:
+            _cut = len(question)
+        if _cut >= len(question):
+            _cut = len(question)
+        _before = question
+        question = question[_cut:].strip()
+        log("剥掉一段 Orca 的%s（%d 字 → 剩 %d 字）" % (_tag, len(_before), len(question)))
+    if not question or _is_onboarding(question):
+        # 分块发的那一半：把「不是 [Orca: 开头」的块捞回来当用户话。
+        _uo = "\n".join(user_parts).strip()
+        if _uo and not _is_onboarding(_uo):
+            log("从独立块取到用户话（%d 字）" % len(_uo))
+            question = _uo
+    if _is_onboarding(question):
+        # 用户的话可能夹在规则正文和结尾那句 Orca 提示之间，先从中间抠出来再判断。
+        _tail = _orca_tail(question)
+        if _tail and not _is_onboarding(_tail):
+            log("从 onboarding 文本里取到用户话（%d 字）" % len(_tail))
+            question = _tail
+    if not question:
+        return "", "sys_only"
+    if _is_ping(question):
+        return question, "ping"
+    if _is_onboarding(question):
+        return question, "onboarding"
+    return question, "user"
+# <<< orca-prompt
 
 
 def _bot_key(sys_prompt: str) -> str:
@@ -795,7 +896,10 @@ class AcpServer:
         if pair:
             db, c = pair
             try:
-                v = db.click_stop(c, chat_id=chat_id)
+                # dbask 的 emit() 会往 stdout 写内部事件（{"type":"stopped",...}），
+                # 那不是 ACP 消息，混进协议流会让宿主读到无法识别的行。改道到 stderr。
+                with redirect_stdout(sys.stderr):
+                    v = db.click_stop(c, chat_id=chat_id)
                 log("已请求豆包停止生成（热连接）：%r" % (v,))
                 return True
             except Exception as e:
@@ -880,8 +984,8 @@ class AcpServer:
     def send(self, obj):
         line = json.dumps(obj, ensure_ascii=False)
         with self.write_lock:
-            sys.stdout.write(line + "\n")
-            sys.stdout.flush()
+            _REAL_STDOUT.write(line + "\n")
+            _REAL_STDOUT.flush()
 
     def notify(self, method, params):
         self.send({"jsonrpc": "2.0", "method": method, "params": params})
@@ -1073,62 +1177,23 @@ class AcpServer:
         if not question:
             self.reply(rid, {"stopReason": "end_turn"})
             return
-        # Orca 会在 prompt 前面塞一条宿主管控前缀：`[Orca: ...]`（first-run 规则、
-        # 上下文提醒）或 `[Your SOUL.md was updated; ...]`。**用户这句话常常就拼在
-        # 前缀方括号后面**（实测 prompt 长这样："[Orca: ...] 你是谁？"）。
-        # 原样发给豆包会答非所问（回「Hi! What should I start on?」）；整条丢掉又会
-        # 把用户的话一起吞掉（表现为 0 秒回一句「（已收到这次的设定更新。）」）。
-        # 正确做法：剥掉方括号，剩下的是用户话就照常发；只有剩下的是规则全文或空串
-        # 才当纯指令丢掉。
-        # Orca 会把多条前缀串在一起发（2026-12-05 实测 blocks=1 lens=[1001]）：
-        #   [Your SOUL.md was updated; ...] <<<SOUL.md ... >>>
-        #   [Orca: if you asked your owner a question in this chat ... ]
-        #   测试四：你是谁
-        # 所以循环剥，直到剩下的不再以 [Orca: / [Your SOUL.md 开头。
-        for _ in range(4):
-            _tag = ""
-            if question.startswith("[Your SOUL.md"):
-                _tag = "SOUL 变更提醒"
-            elif question.startswith("[Orca:"):
-                _tag = "宿主管控指令"
-            if not _tag:
-                break
-            if _tag == "SOUL 变更提醒" and ">>>" in question:
-                _cut = question.rfind(">>>") + 3          # SOUL 正文以 >>> 收尾
-            else:
-                _cut = question.rfind("]") + 1            # 指令以 ] 收尾
-            if _cut <= 0 or _cut >= len(question):
-                _cut = len(question)
-            _before = question
-            question = question[_cut:].strip()
-            log("剥掉一段 Orca 的%s（%d 字 → 剩 %d 字）"
-                % (_tag, len(_before), len(question)))
-        if not question or _is_onboarding(question):
-            # 分块发的那一半：把「不是 [Orca: 开头」的块捞回来当用户话。
-            _uo = "\n".join(user_parts).strip()
-            if _uo and not _is_onboarding(_uo):
-                question = _uo
-                log("从独立块取到用户话（%d 字）" % len(question))
-        if _is_onboarding(question):
-            # 用户的「？」常常粘在规则最后一句后面，先从尾部抠出来再判断。
-            _tail = _orca_tail(question)
-            if _tail and not _is_onboarding(_tail):
-                log("从 onboarding 文本尾部取到用户话（%d 字）" % len(_tail))
-                question = _tail
-        if not question:
+        _dump_prompt(params)
+        # 宿主管控前缀的剥离与分类都在 _extract_user_text 里（纯函数，有测试覆盖）。
+        question, _kind = _extract_user_text(parts, user_parts)
+        if _kind == "sys_only":
             log("Orca 只发了宿主管控前缀、没有用户话，这一轮不发")
             sess["first"] = False
             self.send_chunk(sid, "（已收到这次的设定更新。）")
             self.reply(rid, {"stopReason": "end_turn"})
             return
 
-        if _is_ping(question):
+        if _kind == "ping":
             log("用户只发了一个标点（%r），不叫豆包" % question)
             self.send_chunk(sid, "（我在，有具体的事直接说就行。）")
             self.reply(rid, {"stopReason": "end_turn"})
             return
 
-        if _is_onboarding(question):
+        if _kind == "onboarding":
             # 首轮 onboarding：不叫豆包（它只会寒暄），也不消耗 first 标记，
             # 这样下一轮真问题时设定还在，会照常注入。
             log("Orca onboarding 轮（%d 字），不叫豆包" % len(question))
