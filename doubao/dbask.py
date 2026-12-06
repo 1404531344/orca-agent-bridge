@@ -404,6 +404,23 @@ class Cdp:
         """当前这条回复的外层容器（找不到就 None）。"""
         return self._LAST_BOX % (self._AFTER_LAST_BUBBLE % (SEL_BUBBLE, SEL_ANSWER))
 
+    def elapsed_text(self) -> str:
+        """当前这条回复上面那行计时文字（「已处理 5 分 38 秒」/「共用时 …」）。
+
+        任务模式下豆包读文件、跑命令，正文会很久不动，但那行计时器一直在走。
+        计时器在动就说明它确实还在干活 —— 12-06 22:26 正文静默 180 秒就被
+        「收尾兜底」砍掉，群里只看到「我先读三份必读材料」。
+        """
+        try:
+            v = self.js(
+                "(()=>{const box=%s;if(!box)return '';"
+                "const p=box.querySelector(%r);if(!p)return '';"
+                "return (p.innerText||'').trim()})()"
+                % (self._box(), SEL_BUSY))
+        except Exception:
+            return ""
+        return v or ""
+
     def busy(self) -> str:
         """返回 '' / 'thinking' / 'writing'，用于判断豆包有没有在动。
 
@@ -655,6 +672,7 @@ def wait_answer(cdp: Cdp, before: str, timeout: int, idle: int, watch_quiet: boo
     poll = 0.45 if STREAM else 0.7
     left_tries = 0
     _media_next = 0.0
+    elapsed_seen = ""
     held = said_fb = gave_up = False     # 等过后续内容 / 说过兜底 / 说过放弃，各只记一次日志
     while time.time() - t0 < timeout:
         if expect_chat and chat_now(cdp) != expect_chat:
@@ -702,6 +720,15 @@ def wait_answer(cdp: Cdp, before: str, timeout: int, idle: int, watch_quiet: boo
                         on_progress(rnd, cur or "")
                     except Exception as e:
                         log("on_progress 失败：%r" % (e,))
+        # 任务模式下正文会长时间不动，但页面上那行「已处理 X 分 Y 秒」在走。
+        # 计时器还在动 = 豆包确实在干活，不能按「静默」收工。
+        try:
+            _et = cdp.elapsed_text()
+        except Exception:
+            _et = ""
+        if _et and _et != elapsed_seen:
+            elapsed_seen = _et
+            last_change = time.time()
         quiet = time.time() - last_change
         busy = cdp.busy()
         if not (last or "").strip() and quiet >= 3.0 and time.time() >= _media_next:
@@ -735,7 +762,9 @@ def wait_answer(cdp: Cdp, before: str, timeout: int, idle: int, watch_quiet: boo
                 if busy == "writing":
                     limit = 1200
                 elif busy == "thinking":
-                    limit = 180
+                    # 有计时器在走时根本走不到这里（last_change 一直被刷新）；
+                    # 走到这里说明计时器也没动，再给 10 分钟余量。
+                    limit = 600
                 else:
                     limit = 40 if cand else max(idle, 20)
                 if quiet >= limit:
