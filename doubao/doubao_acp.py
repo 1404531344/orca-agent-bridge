@@ -132,23 +132,51 @@ def _orca_tail(text: str) -> str:
     实测有两种写法：规则以 `]` 收尾（直接切），或者根本没写 `]`、规则一路铺到
     最后一句（"…Explain a feature when it comes up." / "…Start your first-run setup."），
     用户的话紧跟在后面。后一种按「结束句」切，不能整段当规则丢掉。
+
+    还有一种：`## First run` 规则正文和结尾那句 Orca 提示之间夹着用户的话，
+    交给 _user_after_first_run_rules 处理。
     """
     t = (text or "").strip()
-    if not t.startswith("[Orca:"):
-        return t
-    i = t.find("]")
-    if 0 < i < len(t) - 1:
-        rest = t[i + 1:].strip()
-        if rest and not rest.startswith("[Orca:"):
-            return rest
-    cut = -1
-    for m in _ORCA_TAIL_MARKERS:
-        j = t.rfind(m)
-        if j >= 0:
-            cut = max(cut, j + len(m))
-    if cut > 0:
-        return t[cut:].strip()
-    return ""
+    cand = t
+    if t.startswith("[Orca:"):
+        cand = ""
+        i = t.find("]")
+        if 0 < i < len(t) - 1:
+            rest = t[i + 1:].strip()
+            if rest and not rest.startswith("[Orca:"):
+                cand = rest
+        if not cand:
+            cut = -1
+            for m in _ORCA_TAIL_MARKERS:
+                j = t.rfind(m)
+                if j >= 0:
+                    cut = max(cut, j + len(m))
+            if cut > 0:
+                cand = t[cut:].strip()
+    if "## First run" in cand:
+        return _user_after_first_run_rules(cand)
+    return cand
+
+
+def _user_after_first_run_rules(text: str) -> str:
+    """首轮规则与结尾提示之间夹着用户的话时，把中间那段取出来。
+
+    2026-12-06 实测（blocks=2 lens=[1908, 56]）：
+        [Orca: …] ## First run\\n\\n- 规则条目…\\n…Explain a feature when it comes up.
+        你是谁？
+        Orca: you were just created. Start your first-run setup.
+    用户的话在规则之后、结尾那句 Orca 提示之前；按「最后一句提示之后」切会把它一起丢掉，
+    整轮被当成设置轮，Orca 里就多出一句「（我在。直接说要做什么就行。）」。
+    """
+    t = (text or "").strip()
+    if "## First run" not in t:
+        return ""
+    lines = t.split("## First run", 1)[1].split("\n")
+    i = 0
+    while i < len(lines) and (not lines[i].strip() or lines[i].lstrip().startswith("-")):
+        i += 1
+    rest = [ln for ln in lines[i:] if not ln.lstrip().startswith("Orca:")]
+    return "\n".join(rest).strip()
 
 
 def _is_ping(text: str) -> bool:
