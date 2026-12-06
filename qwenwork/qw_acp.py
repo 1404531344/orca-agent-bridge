@@ -34,6 +34,32 @@ PROTOCOL_VERSION = 1
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_FILE = os.environ.get("QW_BRIDGE_LOG", os.path.join(HERE, "bridge.log"))
 
+# 群聊回复要短：Orca 群里每个 bot 都能看到彼此的发言，把验证细节、命令、
+# 大表格全倒进聊天框，别的 bot 读起来是噪声，长文本过桥也容易卡/被截。
+REPLY_RULE = os.environ.get("QW_REPLY_RULE", "1") not in ("0", "off", "false", "no")
+REPLY_LIMIT = int(os.environ.get("QW_REPLY_LIMIT", "1200"))
+REPLY_RULE_TEXT = (
+    "\n\n【群聊回复要求】你在群里，别把过程倒进聊天框。"
+    "只回 3 行以内：① 做了什么 ② 证据在哪（文件全路径 + md5 或日志关键行）"
+    "③ 下一步。详细过程、命令、大表格写进工作区文件，群里只给结论和文件路径。"
+    "不要复述历史，不要贴大段日志。")
+
+
+def _dump_long_answer(sess, text):
+    """超长回答落盘，返回文件路径。"""
+    base = (sess or dict()).get("cwd") or HERE
+    d = os.path.join(base, "answers")
+    try:
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, time.strftime("%Y%m%d-%H%M%S") + ".md")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+        return p
+    except Exception as e:
+        log("落盘超长回答失败：%r" % (e,))
+        return ""
+
+
 # 千问办公 桌面也只有一个窗口，Orca 里同一个应用加两个机器人就是两个进程，
 # 会互相切会话、互相打断（豆包那边 21:28 实测过）。用文件独占锁整轮串行。
 WINDOW_LOCK = os.environ.get(
@@ -1027,6 +1053,9 @@ class LocalAcp:
                            "content": {"type": "text", "text": text}},
             })
 
+        if REPLY_RULE and REPLY_RULE_TEXT not in question:
+            question = question + REPLY_RULE_TEXT
+
         def worker():
             # 同一个应用加两个机器人时，窗口只能一轮一轮来（跨进程锁）
             wl = WindowLock()
@@ -1186,13 +1215,20 @@ class LocalAcp:
                     if held:
                         log("等到了后续内容：%d chars" % len(sent_text))
                     log("done in %.1fs, %d chars" % (time.time() - t0, len(sent_text)))
-                    step = 400
-                    for i in range(0, len(sent_text), step):
-                        if cancelled.is_set():
-                            self.reply(rid, {"stopReason": "cancelled"})
-                            return
-                        emit(sent_text[i:i + step])
-                        time.sleep(0.02)
+                    if REPLY_LIMIT and len(sent_text) > REPLY_LIMIT:
+                        # 太长就不全倒进群：前 REPLY_LIMIT 字发出去，全文落盘
+                        p = _dump_long_answer(sess, sent_text)
+                        emit(sent_text[:REPLY_LIMIT])
+                        emit("\n\n（回答共 %d 字，群里只放了前 %d 字；全文已存到 %s）"
+                             % (len(sent_text), REPLY_LIMIT, p or "（落盘失败）"))
+                    else:
+                        step = 400
+                        for i in range(0, len(sent_text), step):
+                            if cancelled.is_set():
+                                self.reply(rid, {"stopReason": "cancelled"})
+                                return
+                            emit(sent_text[i:i + step])
+                            time.sleep(0.02)
                     try:
                         self._emit_media(cdp, emit, sess)
                     except Exception as e:

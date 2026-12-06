@@ -69,6 +69,32 @@ ASK_TIMEOUT = int(os.environ.get("DOUBAO_ASK_TIMEOUT", "3600"))
 ASK_IDLE = int(os.environ.get("DOUBAO_ASK_IDLE", "8"))
 ASK_MAX_CONTINUE = int(os.environ.get("DOUBAO_ASK_MAX_CONTINUE", "3"))
 
+# 群聊回复要短：Orca 群里每个 bot 都能看到彼此的发言，把验证细节、命令、
+# 大表格全倒进聊天框，别的 bot 读起来是噪声，长文本过桥也容易卡/被截。
+# 规则写进每一轮消息末尾；超长时桥自己落盘，只在群里留结论和文件路径。
+REPLY_RULE = os.environ.get("DOUBAO_REPLY_RULE", "1") not in ("0", "off", "false", "no")
+REPLY_LIMIT = int(os.environ.get("DOUBAO_REPLY_LIMIT", "1200"))
+REPLY_RULE_TEXT = (
+    "\n\n【群聊回复要求】你在群里，别把过程倒进聊天框。"
+    "只回 3 行以内：① 做了什么 ② 证据在哪（文件全路径 + md5 或日志关键行）"
+    "③ 下一步。详细过程、命令、大表格写进工作区文件，群里只给结论和文件路径。"
+    "不要复述历史，不要贴大段日志。")
+
+
+def _dump_long_answer(sess, text):
+    """超长回答落盘，返回文件路径。"""
+    base = sess.get("cwd") or HERE
+    d = os.path.join(base, "answers")
+    try:
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, time.strftime("%Y%m%d-%H%M%S") + ".md")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+        return p
+    except Exception as e:
+        log("落盘超长回答失败：%r" % (e,))
+        return ""
+
 
 LOG_FILE = os.environ.get("DOUBAO_BRIDGE_LOG", r"D:\Tools\doubao-agent\bridge.log")
 
@@ -1430,6 +1456,9 @@ class AcpServer:
             log("首轮注入设定：内联 %d 字 / 全文 %d 字，文件 %s"
                 % (len(head), len(sys_prompt), sess.get("settings_file") or "无"))
 
+        if REPLY_RULE and REPLY_RULE_TEXT not in question:
+            question = question + REPLY_RULE_TEXT
+
         def worker():
             # 豆包只有一个对话窗口：两个 session 同时发问会把面板刷乱。
             # 排队（先给个提示），而不是让两边互相踩。
@@ -1548,6 +1577,8 @@ class AcpServer:
         """一轮问答：流式转发 + 结束后补档位清单。"""
         sent = {}          # round -> 已经原样发给 Orca 的那段前缀
         first_round = {"v": True}
+        budget = [REPLY_LIMIT]          # 这一轮还能往群里发多少字
+        overflow = {"hit": False}       # 超长被截住，收尾要落盘
 
         def push(rnd, text):
             """把「当前轮的全文」按前缀增量发出去。
@@ -1568,7 +1599,17 @@ class AcpServer:
                 return
             delta = text[len(prev):]
             if delta and not sess["cancelled"].is_set():
-                self.send_chunk(sid, delta)
+                # 超过 REPLY_LIMIT 就不再往群里发，收尾时整段落盘（见下方 overflow）
+                if REPLY_LIMIT and budget[0] <= 0:
+                    overflow["hit"] = True
+                    sent[rnd] = text
+                    return
+                out = delta
+                if REPLY_LIMIT and len(out) > budget[0]:
+                    out = out[:budget[0]]
+                    overflow["hit"] = True
+                self.send_chunk(sid, out)
+                budget[0] -= len(out)
                 sent[rnd] = text
 
         def on_event(ev):
@@ -1630,16 +1671,22 @@ class AcpServer:
             self.reply(rid, {"stopReason": "end_turn"})
             return
         # 流式没覆盖到的尾巴（最后一轮被重写过 / 事件丢了）在这里补齐
-        last = max(sent) if sent else 0
-        prev = sent.get(last, "")
-        if answer.startswith(prev) and len(answer) > len(prev):
-            self.send_chunk(sid, answer[len(prev):])
-        elif not any(sent.values()):
-            for i in range(0, len(answer), 400):
-                if sess["cancelled"].is_set():
-                    break
-                self.send_chunk(sid, answer[i:i + 400])
-                time.sleep(0.02)
+        if overflow["hit"]:
+            # 这一轮太长，群里只放了前 REPLY_LIMIT 字；全文落盘，给路径
+            p = _dump_long_answer(sess, answer)
+            self.send_chunk(sid, "\n\n（回答共 %d 字，群里只放了前 %d 字；全文已存到 %s）"
+                            % (len(answer), REPLY_LIMIT, p or "（落盘失败）"))
+        else:
+            last = max(sent) if sent else 0
+            prev = sent.get(last, "")
+            if answer.startswith(prev) and len(answer) > len(prev):
+                self.send_chunk(sid, answer[len(prev):])
+            elif not any(sent.values()):
+                for i in range(0, len(answer), 400):
+                    if sess["cancelled"].is_set():
+                        break
+                    self.send_chunk(sid, answer[i:i + 400])
+                    time.sleep(0.02)
         try:
             _bump_bot_chat(sess.get("_bot_key"), sess.get("chat_id"), sess.get("cwd") or "")
         except Exception as e:
