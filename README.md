@@ -54,12 +54,13 @@ install.cmd
 
 | 阶段 | 做什么 |
 | --- | --- |
-| 探测 | Python / Node / csc / Orca / 豆包 / WorkBuddy 的实际路径 |
-| 部署 | 把桥脚本按实际路径改写后放到 `D:\Tools\{doubao-agent,db\v2,wb-agent,wb,orca}` |
-| 垫片 | 编译 `doubao.exe`、`codebuddy.exe` 到 `%APPDATA%\npm`，并生成 `codebuddy.cmd` |
+| 探测 | Python / Node / csc / Orca / 豆包 / WorkBuddy / 千问办公 的实际路径 |
+| 部署 | 把三个应用和桌面工具要用的脚本按实际路径改写后放到 `D:\Tools\{doubao-agent,db\v2,wb-agent,wb,qw-office,orca}` |
+| 垫片 | 编译 `doubao.exe`、`codebuddy.exe`、`qwenwork.exe` 到 `%APPDATA%\npm`，并生成 `codebuddy.cmd`、`qwenwork.cmd` |
 | 参数 | 设 `WORKBUDDY_REMOTE_DEBUGGING_PORT=9223` 并广播环境块变更 |
 | 补丁 | 解包 Orca 的 `app.asar` → 打补丁 → 重打包 → 修 unpacked 头 → 重启 Orca |
-| 自检 | 探 9222 / 9223、跑两个桥的 `--version` |
+| 快捷方式 | 在桌面创建「orca智能体增加」（已经有了就不动） |
+| 自检 | 探 9222 / 9223、跑三个桥的 `--version` |
 
 常用开关（跟在 `install.cmd` 后面）：
 
@@ -79,13 +80,13 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 
 补丁是按**内容特征**定位的，不依赖 Orca 文件名里的哈希，所以 Orca 小版本升级后直接重跑即可；大版本若改写了锚点，脚本会报 `[FAIL]` 且**不动** Orca，不会留下半截状态。
 
-> **Orca 重装或升级后智能体列表里没有「豆包」**：打开桌面工具「orca智能体增加」，选中豆包点「加入 / 卸载」即可（见第 2 步）。`install.ps1` 只调整已经存在的豆包条目，不负责从无到有注入。
+> **Orca 重装或升级以后**：下拉框里的豆包、千问办公会消失，机器人和聊天记录不受影响。找回它们分两步：先重新运行一次 `install.cmd`，再打开桌面工具「orca智能体增加」，显示「不在 Orca 里」的各点一次「加入 / 卸载」。这条流程是按升级的情况写的，还没有遇到过真实的 Orca 升级，没有实测过。
 
 ### 第 2 步：把智能体加进 Orca —— 桌面工具「orca智能体增加」
 
 桥接装好以后，智能体出现在 Orca 下拉框里、Orca 重装或升级后把它们找回来、出了问题复原，都只用这一个工具，不需要再敲命令。
 
-**打开方式**：双击桌面上的「orca智能体增加」。桌面上没有这个图标时，在仓库目录里执行一次下面的命令就会创建（需要 Python 3，安装时勾选 tcl/tk）：
+**打开方式**：双击桌面上的「orca智能体增加」，这个图标由 `install.cmd` 自动创建。桌面上没有时，在仓库目录里执行一次下面的命令就会创建（需要 Python 3，安装时勾选 tcl/tk）：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\orca\make_desktop_shortcut.ps1
@@ -125,12 +126,9 @@ powershell -ExecutionPolicy Bypass -File .\orca\make_desktop_shortcut.ps1
 
 ### 千问办公
 
-Orca 自带的名单里没有千问办公，要分四步（本机都已做完，换电脑或 Orca 重装后按这个顺序重来）：
+千问办公和豆包一样：`install.cmd` 装好桥接程序以后，打开桌面工具「orca智能体增加」，选中千问办公点「加入 / 卸载」，就加进了下拉框。不需要单独的步骤。
 
-1. 把 `qwenwork\` 里的文件放到 `D:\Tools\qw-office\`，按 `qwenwork_shim.cs` 编译出 `%APPDATA%\npm\qwenwork.exe`，并放一个把 `--acp` 转给桥的 `qwenwork.cmd`（写法同 WorkBuddy 的 `codebuddy.cmd`）。
-2. 运行 `qwenwork\set_shortcut_port.ps1`：给千问办公的快捷方式加调试端口参数。公共桌面和开始菜单的快捷方式需要管理员权限（会弹一次确认）。
-3. 运行**部署目录**里的 `D:\Tools\orca\add_agent.py --id qwenwork --label 千问办公 --command qwenwork --home https://qwenwork.cn --icon qwenwork\qwenwork_icon_datauri.txt`（需要环境变量 `NODE_EXE`、`PWSH`，以及打包用的工作副本 `D:\Tools\orca\asar_packed`；没有的话先运行一次 `install.cmd` 或 `extract_asar.py`）：备份 → 关 Orca → `inject_agent.py` 登记 → 语法检查 → 重打包 → 重启 Orca；任何一步不过就自动还原。它不要求 Orca 里先有豆包，每个后加的智能体都是单独加入的。也可以直接用桌面工具「orca智能体增加」，选中千问办公那一项点按钮，没有豆包时它会自动先加上，效果相同。
-4. 验证：`python tools\smoke_bridge.py --bridge qwenwork`。
+千问办公平时从快捷方式打开时不带调试端口，这种情况下 Orca 第一次找它，桥会把它关掉再带端口重新打开。想免去这一步，可以运行一次 `qwenwork\set_shortcut_port.ps1`，给千问办公的快捷方式加上端口参数（公共桌面和开始菜单的快捷方式需要管理员权限，会弹一次确认）。
 
 千问办公按积分计费，「标准」免费，指定模型按积分消耗高低分档；每次冒烟测试会真实发一句话。
 
@@ -200,6 +198,7 @@ D:\Tools\doubao-agent\      ← doubao/
 D:\Tools\db\v2\             ← doubao/dbask.py, dbmodel.py, dom.json
 D:\Tools\wb-agent\          ← workbuddy/
 D:\Tools\wb\                ← workbuddy/wbask.py, wbmodel.py（wb_acp.py 会 sys.path 引用）
+D:\Tools\qw-office\         ← qwenwork/（千问办公桥；启动壳编译成 %APPDATA%\npm\qwenwork.exe）
 D:\Tools\orca\              ← orca/
 ```
 

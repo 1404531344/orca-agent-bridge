@@ -4,15 +4,18 @@
     orca-agent-bridge 一键安装 / 修复。
 
 .DESCRIPTION
-    把「豆包」「WorkBuddy」接成 Orca 原生聊天智能体的全部手工步骤收成一条命令：
+    把「豆包」「WorkBuddy」「千问办公」接成 Orca 原生聊天智能体的全部手工步骤收成一条命令：
 
-      1. 探测环境（Python / Node / csc / Orca / 豆包 / WorkBuddy）
-      2. 部署桥脚本并按实际路径改写
+      1. 探测环境（Python / Node / csc / Orca / 豆包 / WorkBuddy / 千问办公）
+      2. 部署桥脚本并按实际路径改写（含桌面工具「orca智能体增加」用到的脚本）
       3. 编译 stdio 垫片到 %APPDATA%\npm
       4. 设置 WorkBuddy 调试端口环境变量
       5. 给 Orca 打补丁（解包 → 补丁 → 重打包 → 修 unpacked 头）
       6. 重启 Orca
-      7. 自检
+      7. 在桌面创建「orca智能体增加」的快捷方式（已有则不动）
+      8. 自检
+
+    把豆包、千问办公加进 Orca 的智能体下拉框，装完后在桌面工具「orca智能体增加」里点「加入 / 卸载」即可。
 
     幂等：已经打过补丁的部分会 skip；Orca 无需改动时不会重启它。
 
@@ -33,6 +36,7 @@ param(
     [string]$DeployRoot = 'D:\Tools',
     [switch]$SkipDoubao,
     [switch]$SkipWorkBuddy,
+    [switch]$SkipQwenwork,
     [switch]$SkipOrca,
     [switch]$NoRestart,
     [switch]$DryRun,
@@ -129,9 +133,12 @@ $WbExe = Find-First @('D:\App\WorkBuddy\WorkBuddy.exe', "$env:LOCALAPPDATA\Progr
 if ($WbMjs) { Ok "行家 CLI $WbMjs" } else { Warn 'WorkBuddy CLI 未找到（只有 codebuddy.cmd 的兜底分支需要它）' }
 if ($WbExe) { Ok "WorkBuddy $WbExe" } else { Warn 'WorkBuddy 主程序未找到' }
 
+$QwLauncher = Find-First @("$env:ProgramFiles\QwenWorkCN\Launcher.exe")
+if ($QwLauncher) { Ok "千问办公 $QwLauncher" } else { Warn '千问办公未找到（不影响其他部分；装好千问办公后重跑一次即可）' }
+
 if ($Doctor) {
     Step '运行时状态'
-    foreach ($p in 9222, 9223) {
+    foreach ($p in 9222, 9223, 9224) {
         try {
             $r = Invoke-RestMethod "http://127.0.0.1:$p/json/version" -TimeoutSec 4
             Ok "CDP $p 在线  $($r.Browser -replace '\s+', ' ')"
@@ -139,10 +146,13 @@ if ($Doctor) {
     }
     foreach ($pair in @(
         @{ n = '豆包桥'; p = "$DeployRoot\doubao-agent\doubao_acp.py" },
-        @{ n = 'WorkBuddy 桥'; p = "$DeployRoot\wb-agent\wb_acp.py" })) {
+        @{ n = 'WorkBuddy 桥'; p = "$DeployRoot\wb-agent\wb_acp.py" },
+        @{ n = '千问办公桥'; p = "$DeployRoot\qw-office\qw_acp.py" })) {
         if ((Test-Path -LiteralPath $pair.p) -and $Python) {
-            $v = & $Python $pair.p --version 2>&1 | Select-Object -First 1
-            if ($LASTEXITCODE -eq 0) { Ok "$($pair.n) 可执行  $v" } else { Bad "$($pair.n) 启动失败: $v" }
+            # 先把输出收完再取第一行：直接接「Select-Object -First 1」会在 PowerShell 5.1 下提前结束进程，退出码变成 -1
+            $all = @(& $Python $pair.p --version 2>&1); $rc = $LASTEXITCODE
+            $v = $all | Select-Object -First 1
+            if ($rc -eq 0) { Ok "$($pair.n) 可执行  $v" } else { Bad "$($pair.n) 启动失败: $v" }
         } else { Warn "$($pair.n) 未部署" }
     }
     $ps = Get-Process Orca -ErrorAction SilentlyContinue
@@ -171,6 +181,11 @@ $layout = @(
     @{ src = 'doubao\dbmodel.py';           dst = 'db\v2\dbmodel.py' }
     @{ src = 'doubao\dom.json';             dst = 'db\v2\dom.json' }
     @{ src = 'doubao\setmode.ps1';          dst = 'db\v2\setmode.ps1' }
+    @{ src = 'doubao\doubao_icon_datauri.txt'; dst = 'doubao-agent\doubao_icon_datauri.txt' }
+    @{ src = 'qwenwork\qw_acp.py';          dst = 'qw-office\qw_acp.py' }
+    @{ src = 'qwenwork\qwask.py';           dst = 'qw-office\qwask.py' }
+    @{ src = 'qwenwork\qwenwork_shim.cs';   dst = 'qw-office\qwenwork_shim.cs' }
+    @{ src = 'qwenwork\qwenwork_icon_datauri.txt'; dst = 'qw-office\qwenwork_icon_datauri.txt' }
     @{ src = 'workbuddy\wb_acp.py';         dst = 'wb-agent\wb_acp.py' }
     @{ src = 'workbuddy\wb_shim.cs';        dst = 'wb-agent\wb_shim.cs' }
     @{ src = 'workbuddy\test_wb_acp.py';    dst = 'wb-agent\test_wb_acp.py' }
@@ -183,12 +198,23 @@ $layout = @(
     @{ src = 'orca\extract_asar.py';        dst = 'orca\extract_asar.py' }
     @{ src = 'orca\patch_orca.py';          dst = 'orca\patch_orca.py' }
     @{ src = 'orca\restart-orca.ps1';       dst = 'orca\restart-orca.ps1' }
+    # 桌面工具「orca智能体增加」用到的脚本：扫描、加入、卸载、备份与复原
+    @{ src = 'orca\agent_adder.py';         dst = 'orca\agent_adder.py' }
+    @{ src = 'orca\add_agent.py';           dst = 'orca\add_agent.py' }
+    @{ src = 'orca\inject_agent.py';        dst = 'orca\inject_agent.py' }
+    @{ src = 'orca\backups.py';             dst = 'orca\backups.py' }
+    @{ src = 'orca\uninstall_agent.py';     dst = 'orca\uninstall_agent.py' }
+    @{ src = 'orca\restore_chain.py';       dst = 'orca\restore_chain.py' }
+    @{ src = 'orca\restore_doubao.py';      dst = 'orca\restore_doubao.py' }
+    @{ src = 'orca\inject_doubao.py';       dst = 'orca\inject_doubao.py' }
+    @{ src = 'orca\make_desktop_shortcut.ps1'; dst = 'orca\make_desktop_shortcut.ps1' }
 )
 
 # 旧路径 -> 新路径（长串优先，避免 wb 抢在 wb-agent 前面）
 $pathMap = [ordered]@{
     'D:\Tools\doubao-agent' = (Join-Path $DeployRoot 'doubao-agent')
     'D:\Tools\wb-agent'     = (Join-Path $DeployRoot 'wb-agent')
+    'D:\Tools\qw-office'    = (Join-Path $DeployRoot 'qw-office')
     'D:\Tools\db\v2'        = (Join-Path $DeployRoot 'db\v2')
     'D:\Tools\db'           = (Join-Path $DeployRoot 'db')
     'D:\Tools\orca'         = (Join-Path $DeployRoot 'orca')
@@ -197,6 +223,10 @@ $pathMap = [ordered]@{
 
 function Rewrite-TextPaths {
     param([string]$File)
+    # 只改写程序和配置文件；图标这类文本文件原样复制
+    if ($File -notmatch '\.(py|cs|ps1|json)$') { return $false }
+    $bytes = [IO.File]::ReadAllBytes($File)
+    $hadBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
     $orig = [IO.File]::ReadAllText($File, [Text.UTF8Encoding]::new($false))
     $t = $orig
     foreach ($k in $pathMap.Keys) { $t = $t.Replace($k, $pathMap[$k]) }
@@ -211,7 +241,8 @@ function Rewrite-TextPaths {
         $t = $t.Replace('D:\App\WorkBuddy\versions\5.12.3\resources\app.asar.unpacked\cli\dist\codebuddy-lite-wb.mjs', $WbMjs)
     }
     if ($t -ne $orig) {
-        if (-not $DryRun) { [IO.File]::WriteAllText($File, $t, [Text.UTF8Encoding]::new($false)) }
+        # 原文件带 BOM 的照样带上：Windows PowerShell 5.1 读不带 BOM 的中文脚本会乱码
+        if (-not $DryRun) { [IO.File]::WriteAllText($File, $t, [Text.UTF8Encoding]::new($hadBom)) }
         return $true
     }
     return $false
@@ -220,6 +251,7 @@ function Rewrite-TextPaths {
 $deployed = 0; $rewritten = 0
 foreach ($item in $layout) {
     $src = Join-Path $script:Repo $item.src
+    if ($SkipQwenwork -and $item.src -like 'qwenwork\*') { continue }
     if (-not (Test-Path -LiteralPath $src)) { Bad "仓库缺文件：$($item.src)"; continue }
     $dst = Join-Path $DeployRoot $item.dst
     if ($DryRun) { $deployed++; continue }
@@ -265,7 +297,9 @@ if (-not $DryRun -and -not (Test-Path -LiteralPath $npmBin)) { New-Item -ItemTyp
 
 foreach ($s in @(
     @{ name = 'doubao.exe';   src = "$DeployRoot\doubao-agent\doubao_shim.cs" }
-    @{ name = 'codebuddy.exe'; src = "$DeployRoot\wb-agent\wb_shim.cs" })) {
+    @{ name = 'codebuddy.exe'; src = "$DeployRoot\wb-agent\wb_shim.cs" }
+    @{ name = 'qwenwork.exe';  src = "$DeployRoot\qw-office\qwenwork_shim.cs" })) {
+    if ($SkipQwenwork -and $s.name -eq 'qwenwork.exe') { continue }
     $out = Join-Path $npmBin $s.name
     if ($DryRun) { Ok "将编译 $out"; continue }
     if (-not (Test-Path -LiteralPath $s.src)) { Bad "缺垫片源码 $($s.src)"; continue }
@@ -281,6 +315,39 @@ if (-not $SkipWorkBuddy) {
         Copy-Item -LiteralPath $cmdSrc -Destination $cmdDst -Force
         Ok "codebuddy.cmd -> $cmdDst"
     }
+}
+
+# 千问办公的入口：只认 --acp，其余参数都转给 qw_acp.py。内容只用英文，避免 cmd 读中文出错
+if (-not $SkipQwenwork) {
+    $qwCmd = Join-Path $npmBin 'qwenwork.cmd'
+    $qwLines = @(
+        '@echo off',
+        'rem Orca ACP entry for QwenWork: --acp is served by qw_acp.py.',
+        'if "%~1"=="--acp" goto bridge',
+        'if "%~1"=="--acp-transport" goto bridge',
+        'if "%~2"=="--acp" goto bridge',
+        'echo qwenwork: only --acp is supported (Orca bridge)',
+        'exit /b 2',
+        ':bridge',
+        "`"$Python`" `"$(Join-Path $DeployRoot 'qw-office\qw_acp.py')`" %*",
+        'exit /b %errorlevel%'
+    )
+    if ($DryRun) { Ok "将生成 $qwCmd" }
+    else { [IO.File]::WriteAllText($qwCmd, ($qwLines -join "`r`n") + "`r`n", [Text.Encoding]::GetEncoding(936)); Ok "qwenwork.cmd -> $qwCmd" }
+}
+
+# 桌面工具的快捷方式：已经有同名的不动
+Step '桌面工具快捷方式'
+$lnkPath = Join-Path ([Environment]::GetFolderPath('Desktop')) 'orca智能体增加.lnk'
+if (Test-Path -LiteralPath $lnkPath) {
+    Skip "已存在，不改动：$lnkPath"
+} elseif ($DryRun) {
+    Ok "将创建 $lnkPath"
+} else {
+    $mkPS = Join-Path $DeployRoot 'orca\make_desktop_shortcut.ps1'
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $mkPS 2>&1 | ForEach-Object { Write-Host "  $_" }
+    if (Test-Path -LiteralPath $lnkPath) { Ok '已创建桌面快捷方式「orca智能体增加」' }
+    else { Warn '桌面快捷方式没有创建成功：可以手动运行 orca\make_desktop_shortcut.ps1（见安装说明）' }
 }
 
 # ------------------------------------------------------------------ 环境变量
@@ -392,11 +459,14 @@ if (-not $DryRun) {
     }
     foreach ($pair in @(
         @{ n = '豆包桥'; p = "$DeployRoot\doubao-agent\doubao_acp.py"; s = $SkipDoubao },
-        @{ n = 'WorkBuddy 桥'; p = "$DeployRoot\wb-agent\wb_acp.py"; s = $SkipWorkBuddy })) {
+        @{ n = 'WorkBuddy 桥'; p = "$DeployRoot\wb-agent\wb_acp.py"; s = $SkipWorkBuddy },
+        @{ n = '千问办公桥'; p = "$DeployRoot\qw-office\qw_acp.py"; s = $SkipQwenwork })) {
         if ($pair.s) { continue }
         if (Test-Path -LiteralPath $pair.p) {
-            $v = & $Python $pair.p --version 2>&1 | Select-Object -First 1
-            if ($LASTEXITCODE -eq 0) { Ok "$($pair.n) 可用（$v）" } else { Bad "$($pair.n) 启动失败" }
+            # 写法同上：先收完输出，再看退出码
+            $all = @(& $Python $pair.p --version 2>&1); $rc = $LASTEXITCODE
+            $v = $all | Select-Object -First 1
+            if ($rc -eq 0) { Ok "$($pair.n) 可用（$v）" } else { Bad "$($pair.n) 启动失败: $v" }
         }
     }
 }
@@ -409,5 +479,5 @@ if ($script:Fail -gt 0) {
 }
 Write-Host "完成：fail=0 warn=$script:Warn" -ForegroundColor Green
 Write-Host ''
-Write-Host '下一步：打开 Orca → 新建 bot → 智能体选「豆包」或「WorkBuddy」，模型下拉会跟着应用里的真实模型走。'
+Write-Host '下一步：打开桌面上的「orca智能体增加」，选中豆包或千问办公，点「加入 / 卸载」，把它们加进 Orca 的智能体下拉框。'
 exit 0
