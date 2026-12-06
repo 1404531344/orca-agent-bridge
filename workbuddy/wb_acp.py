@@ -90,25 +90,45 @@ except Exception as _e:  # pragma: no cover
 
 
 def load_catalog(force=False):
-    """{models:[...], current:'Hy4 flash', ts:...}"""
+    """{models:[...], current:'Hy4 flash', ts:...}
+
+    读不到菜单时返回内置短名单并标上 fallback：这种结果不写缓存，下次会重读。
+    （12-06 18:05 读菜单失败了一次，短名单被当成有效结果缓存了 6 小时，
+    Orca 的模型下拉里就只剩下几个模型。）
+    """
+    fallback = list(FALLBACK_MODELS)
     if not force and os.path.exists(CATALOG_CACHE):
         try:
             with open(CATALOG_CACHE, encoding="utf-8") as fh:
                 data = json.load(fh)
-            if time.time() - float(data.get("ts") or 0) < CATALOG_TTL and data.get("models"):
+            if (time.time() - float(data.get("ts") or 0) < CATALOG_TTL and data.get("models")
+                    and not data.get("fallback")
+                    and set(data.get("models") or []) != set(fallback)):
                 return data
         except Exception:
             pass
-    data = {"ts": time.time(), "models": list(FALLBACK_MODELS), "current": None}
-    cdp = CDP()
-    models = wbmodel.list_models(cdp)
-    cur = wbmodel.current(cdp)
-    _close(cdp)
+    data = {"ts": time.time(), "models": fallback, "current": None}
+    models, cur = [], None
+    try:
+        cdp = CDP()
+        for _ in range(3):      # 菜单偶尔一次打不开（窗口没显示、应用正忙），多试两次
+            models = wbmodel.list_models(cdp)
+            if models:
+                break
+        cur = wbmodel.current(cdp)
+        _close(cdp)
+    except Exception as e:
+        log("读模型菜单失败：%r" % (e,))
+        reset_cdp()
     if models:
         data["models"] = models
+    else:
+        data["fallback"] = True
+        log("模型菜单没读到，先用内置名单（不写缓存，下次重读）")
     if cur:
         data["current"] = cur
-    save_catalog(data)
+    if not data.get("fallback"):
+        save_catalog(data)
     log("catalog: %d models, current=%r" % (len(data["models"]), data["current"]))
     return data
 
@@ -378,6 +398,9 @@ class LocalAcp:
         「在 Orca 里换模型 → WorkBuddy 真的换」成立。
         """
         cat = self.get_catalog()
+        if refresh and cat.get("fallback"):
+            # 上次没读到菜单：现在重读一次，别让内置短名单一直占着模型下拉
+            self.catalog = cat = load_catalog(force=True)
         models = list(cat.get("models") or FALLBACK_MODELS)
         cur = None
         if refresh:
@@ -388,7 +411,8 @@ class LocalAcp:
                 reset_cdp()
         if cur:
             cat["current"] = cur
-            save_catalog(cat)
+            if not cat.get("fallback"):
+                save_catalog(cat)
         cur = cur or cat.get("current") or models[-1]
         if cur not in models:
             models.append(cur)

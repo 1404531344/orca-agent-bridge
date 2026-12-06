@@ -420,7 +420,9 @@ def load_catalog(force=False):
         try:
             with open(CATALOG_CACHE, encoding="utf-8") as fh:
                 data = json.load(fh)
-            if time.time() - float(data.get("ts") or 0) < CATALOG_TTL and data.get("models"):
+            if (time.time() - float(data.get("ts") or 0) < CATALOG_TTL and data.get("models")
+                    and not data.get("fallback")
+                    and set(data.get("models") or []) != set(FALLBACK_MODELS)):
                 return data
         except Exception:
             pass
@@ -449,12 +451,15 @@ def load_catalog(force=False):
             % (len(data["models"]), len(data["efforts"]),
                data["current_model"], data["current_effort"]))
     else:
-        log("catalog: 读不到豆包浮层，用兜底清单")
-    try:
-        with open(CATALOG_CACHE, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=1)
-    except Exception:
-        pass
+        # 读不到时用兜底清单，但不写缓存：写了会被当成有效结果用 6 小时
+        data["fallback"] = True
+        log("catalog: 读不到豆包浮层，用兜底清单（不写缓存，下次重读）")
+    if not data.get("fallback"):
+        try:
+            with open(CATALOG_CACHE, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, indent=1)
+        except Exception:
+            pass
     return data
 
 

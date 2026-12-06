@@ -159,18 +159,28 @@ def read_model_menu():
 
 
 def load_catalog(force=False):
-    """{models:[...], names:{模型名:显示名}, current:'标准', ts:...}"""
+    """{models:[...], names:{模型名:显示名}, current:'标准', ts:...}
+
+    读不到菜单时返回内置短名单并标上 fallback：这种结果不写缓存，下次会重读
+    （读菜单偶尔会失败一次，短名单不能被当成有效结果缓存 6 小时）。
+    """
     if not force and os.path.exists(CATALOG_CACHE):
         try:
             with open(CATALOG_CACHE, encoding="utf-8") as fh:
                 data = json.load(fh)
-            if time.time() - float(data.get("ts") or 0) < CATALOG_TTL and data.get("models"):
+            if (time.time() - float(data.get("ts") or 0) < CATALOG_TTL and data.get("models")
+                    and not data.get("fallback")
+                    and set(data.get("models") or []) != set(FALLBACK_MODELS)):
                 return data
         except Exception:
             pass
     data = {"ts": time.time(), "models": list(FALLBACK_MODELS), "names": {}, "current": None}
+    items = []
     try:
-        items = read_model_menu()
+        for _ in range(3):      # 菜单偶尔一次打不开（窗口没显示、应用正忙），多试两次
+            items = read_model_menu()
+            if items:
+                break
     except Exception as e:  # noqa: BLE001
         log("读模型菜单失败：%r" % (e,))
         reset_cdp()
@@ -179,8 +189,10 @@ def load_catalog(force=False):
         data["models"] = [n for n, _ in items]
         data["names"] = dict(items)
     else:
-        log("模型菜单没读到，先用内置名单")
-    save_catalog(data)
+        data["fallback"] = True
+        log("模型菜单没读到，先用内置名单（不写缓存，下次重读）")
+    if not data.get("fallback"):
+        save_catalog(data)
     log("catalog: %d models, current=%r" % (len(data["models"]), data["current"]))
     return data
 
@@ -594,6 +606,9 @@ class LocalAcp:
         「在 Orca 里换模型 → 千问办公 真的换」成立。
         """
         cat = self.get_catalog()
+        if refresh and cat.get("fallback"):
+            # 上次没读到菜单：现在重读一次，别让内置短名单一直占着模型下拉
+            self.catalog = cat = load_catalog(force=True)
         models = list(cat.get("models") or FALLBACK_MODELS)
         names = cat.get("names") or {}
         cur = None
@@ -605,7 +620,8 @@ class LocalAcp:
                 reset_cdp()
         if cur:
             cat["current"] = cur
-            save_catalog(cat)
+            if not cat.get("fallback"):
+                save_catalog(cat)
         cur = cur or cat.get("current") or "标准"
         if cur not in models:
             models.append(cur)
