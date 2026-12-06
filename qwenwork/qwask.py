@@ -81,13 +81,22 @@ class Cdp:
         return m.get("result", {}).get("result", {}).get("value")
 
     def awake(self):
-        """窗口被遮挡或最小化时页面可能不渲染，先把窗口叫到前台。"""
+        """打开焦点模拟，让页面能收输入；只有页面报告自己不可见时才把窗口调到前面。
+
+        以前每次都调 Page.bringToFront，用户在 Orca 里问一句，千问办公的窗口就跳到最前面。"""
         if self._awake:
             return
-        for method, params in (("Page.bringToFront", {}),
-                               ("Emulation.setFocusEmulationEnabled", {"enabled": True})):
+        try:
+            self.call("Emulation.setFocusEmulationEnabled", {"enabled": True})
+        except Exception:
+            pass
+        try:
+            visible = self.js("document.visibilityState") == "visible"
+        except Exception:
+            visible = False
+        if not visible:
             try:
-                self.call(method, params)
+                self.call("Page.bringToFront", {})
             except Exception:
                 pass
         self._awake = True

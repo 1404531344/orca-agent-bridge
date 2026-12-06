@@ -78,7 +78,11 @@ def restore_app_window():
         restored = []
         for hwnd in hits:
             if u32.IsIconic(hwnd):
-                u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                # SW_SHOWNOACTIVATE：从最小化还原，但不激活；再放到最底层。
+                # 以前用 SW_RESTORE（9），它会把 WorkBuddy 拉到最前面，抢走用户正在看的窗口。
+                u32.ShowWindow(hwnd, 4)
+                # HWND_BOTTOM；SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+                u32.SetWindowPos(hwnd, 1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
                 restored.append(hwnd)
         return restored
     except Exception:
@@ -154,19 +158,27 @@ class Cdp:
 
     # ---------------- 动作 ----------------
     def awake(self):
-        """让页面真正“活着”：窗口被遮挡/最小化时 visibilityState=hidden，
-        Slate 收不到输入事件、发送按钮永远 disabled。bringToFront + 焦点模拟
-        只要各调一次，代价极低。"""
+        """让页面能收输入：打开焦点模拟；页面报告自己不可见时才把窗口调到前面。
+
+        以前每次都调 Page.bringToFront，结果用户在 Orca 里问一句，WorkBuddy 的窗口就跳到
+        最前面。实测窗口在后台时页面仍是「可见」，不需要调到前面。"""
         if getattr(self, "_awake", False):
             return
         try:
             restore_app_window()
         except Exception:
             pass
-        for method, params in (("Page.bringToFront", {}),
-                               ("Emulation.setFocusEmulationEnabled", {"enabled": True})):
+        try:
+            self.call("Emulation.setFocusEmulationEnabled", {"enabled": True})
+        except Exception:
+            pass
+        try:
+            visible = self.js("document.visibilityState") == "visible"
+        except Exception:
+            visible = False
+        if not visible:
             try:
-                self.call(method, params)
+                self.call("Page.bringToFront", {})
             except Exception:
                 pass
         self._awake = True
