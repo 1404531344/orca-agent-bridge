@@ -457,3 +457,28 @@ Orca 的群聊可以让两个 bot 真正配合：一个当监工、一个当执�
 - 没有归档、仍留在原目录的：`patch_dbg_perm.py`、`patch_native_chat.py`、`patch_rows.py`（`D:\Tools\orca`），`jail2*`（`D:\Tools\db\v2`，正在运行），以及各目录下的 `test_*.py`、`fake_dbask.py`、`make_icon.py`。
 
 **没有做的**：`install.ps1` 按用户要求本轮不动；备份是否删除等用户确认（第 7 节）。
+
+---
+
+## 15. 2026-12-06 10:30 追加：桌面工具「orca智能体增加」
+
+**用户的设想**：桌面放一个「orca智能体增加」，双击后填路径、扫描；遇到 Claude、DeepSeek 这类 Orca 自带的智能体就处理，遇到豆包、WorkBuddy 这类就按桥接的方式建机器人。原设想还要在「新建 bot」的智能体下拉框里加一个「手动添加」按钮。
+
+**这次做了第一步（桌面工具），按钮留到以后**。原因：Orca 的智能体名单写死在安装文件里（主进程 `var Ubr=[…]`，没有配置文件入口），下拉框里的按钮本身也要靠改 Orca 安装文件才能加上，Orca 每次升级都会被覆盖；而且第一次必须先在桌面运行工具，按钮才会出现。
+
+**文件**
+- `D:\Tools\orca\agent_adder.py`（仓库 `orca\agent_adder.py`）：tkinter 窗口。`python agent_adder.py --scan [路径]` 可以不开窗口直接扫描。
+- 桌面快捷方式「orca智能体增加」（`D:\App\OneDive\OneDrive\桌面\orca智能体增加.lnk`）：目标 `pythonw.exe` + 上述脚本，图标用 Orca 的。它不在仓库里，换电脑要手动再建一个。
+
+**扫描与动作**
+- Orca 自带智能体 19 个，按启动命令在 PATH 上查找。没装且 Orca 给了 npm 包名的 12 个可以一键安装（确认后开命令行窗口执行 `npm install -g <包名>@latest`）；其余 8 个（Claude、Cursor、Antigravity、Goose、Hermes、Factory Droid、Cline、Devin）Orca 没给安装命令，只报告状态。
+- 豆包：读 `app.asar` 判断有没有 `DoubaoAgentSpecOrca=`，没有则可一键运行 `restore_doubao.py`；有条目但缺 `%APPDATA%\npm\doubao.exe` 则提示跑 `install.cmd`。WorkBuddy 同理，检查 `codebuddy.exe` / `codebuddy.cmd`。
+- 填了路径：文件名能对上自带智能体或豆包、WorkBuddy 的，只报那一项；别的程序用 `<路径> --acp` 发一条 `initialize`，15 秒内按 ACP 回话就显示「支持 ACP」。
+
+**验证情况**
+- `--scan` 的五种输入（全部、WorkBuddy.exe、桥的 exe、记事本、claude）结果都正确；12-06 本机扫出 21 项、已就绪 5 项（Claude、Codex、DeepSeek Harness、豆包、WorkBuddy）。
+- 窗口显示已截图确认。修过一个缺陷：后台线程扫描完直接通知窗口会卡在「正在扫描」，已改成窗口定时取结果。
+- **「安装」按钮没有完整跑通过一次**：测试时它确实打开了命令行窗口并开始执行 `npm install -g @github/copilot@latest`，随即被我中止，Copilot 没有装上。第一次真实使用时请留意命令行窗口里的输出。
+- 「修复」入口在豆包正常的情况下会停在「已经注入过」的提示上，不会动 Orca。
+
+**踩坑**：测试安装入口时要手动改成不会真装的命令，`do_action` 走的是真实安装。Tk 界面只能由主线程操作，后台线程的结果要经队列传回。窗口宽度不够时右侧按钮会被挤出可见范围。

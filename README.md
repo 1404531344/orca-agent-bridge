@@ -75,6 +75,21 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 
 > **Orca 重装后智能体列表里没有「豆包」**：`install.ps1` 只调整已经存在的豆包条目，不负责从无到有注入。这种情况运行 `orca\restore_doubao.py`（先备份原版，再用 `inject_doubao.py` 注入，任何一步失败自动还原）。`install.ps1` 目前还没有接入这一步。
 
+### 桌面工具「orca智能体增加」
+
+`orca\agent_adder.py` 是一个不依赖 Orca 界面的小窗口。桌面上的「orca智能体增加」快捷方式指向它（用 `pythonw.exe` 启动，需要 Python 3 自带的 tkinter）。
+
+| 操作 | 结果 |
+| --- | --- |
+| 路径留空，点「扫描」 | 列出 Orca 自带的 19 个智能体和豆包、WorkBuddy 的状态 |
+| 选中「未安装」且说明里写着「可自动安装」的一项，点「安装 / 修复选中项」 | 确认后在命令行窗口里执行 `npm install -g <包名>@latest`，需要电脑上有 Node.js |
+| 豆包显示「下拉框里没有」，点「安装 / 修复选中项」 | 运行 `restore_doubao.py`，Orca 会自动重启 |
+| 填一个程序的路径再扫描 | 认得出 Orca 自带的智能体和豆包、WorkBuddy；别的程序会试一次 ACP 握手，告诉你它是否支持这个协议 |
+
+安装用的包名取自 Orca 程序文件里的更新表。Claude、Cursor、Antigravity、Goose、Hermes、Factory Droid、Cline、Devin 这 8 个 Orca 没有给出安装命令，工具只报告状态。
+
+**还没有做的**：把一个不在 Orca 名单里的新智能体加进下拉框；在 Orca 的「新建 bot」窗口里加「手动添加」按钮。
+
 ### 装完之后
 
 打开 Orca → 新建 bot → 智能体下拉选「豆包」或「WorkBuddy」。模型下拉会跟着应用里真实显示的模型走。
