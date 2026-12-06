@@ -99,7 +99,10 @@ def _save_chat_map(sid: str, chat_id: str) -> None:
 # 3000 字重发一遍：直接回到上次那条豆包会话继续聊（实测首轮能省 5-9 秒）。
 # 设定变了（hash 不同）或复用到 BOT_CHAT_MAX_TURNS 轮，就重新开一条。
 BOT_CHATS = os.path.join(HERE, "bot_chats.json")
-BOT_CHAT_MAX_TURNS = 12
+# 同一 bot 复用同一条豆包会话的轮数上限。原来写死 12：聊满就换新会话，
+# 之前的上下文全丢（12-06 用户报「会创建新的会话、不记得之前的内容」）。
+# 现在默认 200 轮，实际只在设定变化时才换；要压低可用环境变量。
+BOT_CHAT_MAX_TURNS = int(os.environ.get("DOUBAO_BOT_MAX_TURNS", "200"))
 
 
 _WINPATH_RE = re.compile(r"[A-Za-z]:\\[^\s\"'*?<>|;,)]+")
@@ -299,6 +302,19 @@ def _bot_key(sys_prompt: str) -> str:
     return hashlib.sha1(_norm_prompt(sys_prompt).encode("utf-8")).hexdigest()[:16]
 
 
+def _cwd_key(cwd: str) -> str:
+    """按 bot 目录记一条「上次用的豆包会话」。
+
+    Orca 用 session/load 重开旧会话时不一定带来 systemPrompt（12-06 实测
+    `systemPrompt=0 chars, 落盘=无`），算不出 bot_key 就会当成首轮、去豆包
+    新建任务，之前聊的内容全丢。用 cwd（bot 目录）兜一层。
+    """
+    try:
+        return "cwd:" + os.path.normcase(os.path.abspath(cwd or ""))
+    except Exception:
+        return "cwd:" + str(cwd or "")
+
+
 def _why_no_answer(err: str) -> str:
     """把 dbask 的退出码/内部原因翻成用户在 Orca 里能照着做的一句话。
 
@@ -337,17 +353,48 @@ def _save_bot_chats(m: dict) -> None:
         log("保存 bot 会话表失败：%r" % (e,))
 
 
-def _bump_bot_chat(key, chat_id) -> None:
-    if not key or not chat_id:
+def _read_bot_chat_id(cwd: str):
+    """读 bot 目录里的会话标记（bot_chats.json 被清/换机器时还能找回）。"""
+    try:
+        with open(os.path.join(cwd, ".doubao_chat_id"), encoding="utf-8") as f:
+            return (f.read() or "").strip() or None
+    except Exception:
+        return None
+
+
+def _write_bot_chat_id(cwd: str, chat_id: str) -> None:
+    if not cwd or not chat_id:
+        return
+    try:
+        with open(os.path.join(cwd, ".doubao_chat_id"), "w", encoding="utf-8") as f:
+            f.write(chat_id)
+    except Exception as e:
+        log("写 bot 目录会话标记失败：%r" % (e,))
+
+
+def _bump_bot_chat(key, chat_id, cwd="") -> None:
+    if not chat_id:
         return
     m = _load_bot_chats()
-    rec = m.get(key) or {}
-    if rec.get("chat_id") != chat_id:
-        m[key] = {"chat_id": chat_id, "turns": 1, "ts": time.strftime("%Y-%m-%d %H:%M:%S")}
-    else:
-        rec["turns"] = int(rec.get("turns") or 0) + 1
-        rec["ts"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        m[key] = rec
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    if key:
+        rec = m.get(key) or {}
+        if rec.get("chat_id") != chat_id:
+            m[key] = {"chat_id": chat_id, "turns": 1, "ts": ts}
+        else:
+            rec["turns"] = int(rec.get("turns") or 0) + 1
+            rec["ts"] = ts
+            m[key] = rec
+    if cwd:
+        ck = _cwd_key(cwd)
+        crec = m.get(ck) or {}
+        if crec.get("chat_id") != chat_id:
+            m[ck] = {"chat_id": chat_id, "turns": 1, "ts": ts}
+        else:
+            crec["turns"] = int(crec.get("turns") or 0) + 1
+            crec["ts"] = ts
+            m[ck] = crec
+        _write_bot_chat_id(cwd, chat_id)
     _save_bot_chats(m)
 
 
@@ -1051,7 +1098,8 @@ class AcpServer:
             return
         if method == "session/load":
             # Orca 会用已保存的 sessionId 重新打开会话；豆包侧无法真正恢复上下文，
-            # 这里按同一 sessionId 接管，并在下一次 prompt 时新开豆包任务。
+            # 这里按同一 sessionId 接管。能认出是哪个 bot 时直接回到它上次那条
+            # 豆包会话，不要新开任务（新开就等于把之前的对话全忘了）。
             sid = params.get("sessionId") or ("doubao-%s" % uuid.uuid4().hex[:16])
             meta = params.get("_meta") or {}
             try:
@@ -1060,17 +1108,24 @@ class AcpServer:
                 sys_prompt = ""
             cwd = params.get("cwd") or os.getcwd()
             settings_file = write_settings_file(cwd, sys_prompt) if sys_prompt else None
+            _old_chat = _load_chat_map().get(sid)
+            if not _old_chat and not sys_prompt:
+                # 没带设定（Orca 重开旧会话时常见）：按 bot 目录找回上次的会话
+                _old_chat = ((_load_bot_chats().get(_cwd_key(cwd)) or {}).get("chat_id")
+                             or _read_bot_chat_id(cwd))
+                if _old_chat:
+                    log("session/load 没带设定，按目录找回豆包会话 %s" % _old_chat)
             with self.lock:
                 self.sessions[sid] = {
                     "cwd": cwd,
-                    "first": True,
+                    "first": not bool(_old_chat),
                     "system_prompt": sys_prompt,
                     "settings_file": settings_file,
-                    "chat_id": _load_chat_map().get(sid),
+                    "chat_id": _old_chat,
                     "cancelled": threading.Event(),
                 }
-            log("session/load -> %s (systemPrompt=%d chars, 落盘=%s)"
-                % (sid, len(sys_prompt), settings_file or "无"))
+            log("session/load -> %s (systemPrompt=%d chars, 落盘=%s, 复用=%s)"
+                % (sid, len(sys_prompt), settings_file or "无", _old_chat or "无"))
             self.reply(rid, {"configOptions": self.config_options()})
             self.refresh_async(sid)
             return
@@ -1209,6 +1264,10 @@ class AcpServer:
         first = sess["first"]
         sess["first"] = False
         sys_prompt = (sess.get("system_prompt") or "").strip()
+        if first and not sys_prompt and sess.get("chat_id"):
+            # 没有设定可注入，但已经记住了这个 bot 的豆包会话：接着用，别新建。
+            first = False
+            log("这轮没有设定可注入，沿用已记住的豆包会话 %s" % sess["chat_id"])
         if first and sys_prompt:
             _key = _bot_key(sys_prompt)
             sess["_bot_key"] = _key
@@ -1444,7 +1503,7 @@ class AcpServer:
                 self.send_chunk(sid, answer[i:i + 400])
                 time.sleep(0.02)
         try:
-            _bump_bot_chat(sess.get("_bot_key"), sess.get("chat_id"))
+            _bump_bot_chat(sess.get("_bot_key"), sess.get("chat_id"), sess.get("cwd") or "")
         except Exception as e:
             log("记 bot 会话轮数失败：%r" % (e,))
         self.reply(rid, {"stopReason": "end_turn"})
