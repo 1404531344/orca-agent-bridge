@@ -33,6 +33,12 @@ BTN = '[data-testid="chat_input_action_model"]'
 
 
 def pick_page():
+    # 跟 dbask 连同一个页面（正常是桥专用窗口），不要各挑各的。
+    try:
+        import dbask
+        return dbask.pick_page()
+    except ImportError:
+        pass
     tabs = json.load(urllib.request.urlopen(CDP + "/json"))
     pages = [t for t in tabs if t.get("type") == "page" and "doubao-chat" in t.get("url", "")]
     if not pages:

@@ -105,6 +105,115 @@ def ensure_doubao_with_port(wait=90) -> bool:
     return False
 
 
+# ---- 桥专用窗口 ----------------------------------------------------------
+# 豆包桌面本来只有一个窗口，桥和你共用它：桥每次发问、等答案时都要把窗口钉回
+# 自己那条会话，你点到别的会话就会被拽回来（2026-12-06 用户反馈「一直锁定那个
+# 会话，点不了其他会话」）。现在桥自己另开一个豆包窗口干活，你的窗口随你怎么点。
+# 环境变量 DOUBAO_OWN_WINDOW=0 可退回原来的共用窗口方式。
+OWN_WINDOW = os.environ.get("DOUBAO_OWN_WINDOW", "1").strip().lower() not in (
+    "0", "false", "no", "off")
+WIN_FILE = os.path.join(DIR, "bridge_window.json")
+WIN_NAME = "db-bridge-window"
+
+
+def _chat_pages():
+    return [t for t in requests.get(CDP + "/json/list", timeout=3).json()
+            if t.get("type") == "page" and "doubao-chat" in (t.get("url") or "")]
+
+
+def _eval_on(t, expr, timeout=8):
+    ws = websocket.create_connection(t["webSocketDebuggerUrl"], suppress_origin=True,
+                                     max_size=None, timeout=timeout)
+    try:
+        ws.send(json.dumps({"id": 1, "method": "Runtime.evaluate",
+                            "params": {"expression": expr, "returnByValue": True}}))
+        while True:
+            m = json.loads(ws.recv())
+            if m.get("id") == 1:
+                return (m.get("result") or {}).get("result", {}).get("value")
+    finally:
+        ws.close()
+
+
+def _browser_call(method, params):
+    v = requests.get(CDP + "/json/version", timeout=3).json()
+    ws = websocket.create_connection(v["webSocketDebuggerUrl"], suppress_origin=True, timeout=15)
+    try:
+        ws.send(json.dumps({"id": 1, "method": method, "params": params}))
+        while True:
+            m = json.loads(ws.recv())
+            if m.get("id") == 1:
+                if "error" in m:
+                    raise RuntimeError(str(m["error"])[:200])
+                return m.get("result") or {}
+    finally:
+        ws.close()
+
+
+def _save_win(tid: str) -> None:
+    try:
+        with open(WIN_FILE, "w", encoding="utf-8") as f:
+            json.dump({"targetId": tid}, f)
+    except Exception:
+        pass
+
+
+def own_window(pages):
+    """返回桥专用窗口对应的页面；还没有就新开一个（后台打开，不抢焦点）。"""
+    try:
+        saved = json.load(open(WIN_FILE, encoding="utf-8")).get("targetId") or ""
+    except Exception:
+        saved = ""
+    if saved:
+        for t in pages:
+            if t.get("id") == saved:
+                return t
+    for t in pages:
+        try:
+            if _eval_on(t, "window.name") == WIN_NAME:
+                _save_win(t["id"])
+                return t
+        except Exception:
+            pass
+    tid = _browser_call("Target.createTarget",
+                        {"url": "doubao://doubao-chat/", "newWindow": True, "background": True,
+                         "width": 760, "height": 560, "left": 60, "top": 60}).get("targetId")
+    if not tid:
+        raise RuntimeError("新开窗口没有返回 targetId")
+    log("已为桥新开一个豆包窗口")
+    t0 = time.time()
+    while time.time() - t0 < 15:
+        time.sleep(0.5)
+        for t in _chat_pages():
+            if t.get("id") != tid:
+                continue
+            try:
+                if _eval_on(t, "!!document.querySelector(%r)" % SEL_EDITOR):
+                    break
+            except Exception:
+                pass
+        else:
+            continue
+        try:
+            _eval_on(t, "window.name=%r" % WIN_NAME)
+        except Exception:
+            pass
+        _save_win(tid)
+        return t
+    raise RuntimeError("新开的豆包窗口 15 秒内没有加载出来")
+
+
+def pick_page(pages=None):
+    """桥该连哪个豆包页面：优先桥专用窗口，退而求其次用原来的那个页面。"""
+    pages = _chat_pages() if pages is None else pages
+    if OWN_WINDOW and pages:
+        try:
+            return own_window(pages)
+        except Exception as e:
+            log("桥专用窗口不可用，退回共用窗口（发问时仍会切回桥的会话）：%r" % (e,))
+    return pages[0]
+
+
 def restore_doubao_window():
     """豆包窗口最小化时 Chromium 会停止渲染：send 按钮消失、DOM 不刷新，
     等待循环会把「页面没人动」误判成「一直在 thinking」。动手前先把窗口还原。
@@ -156,7 +265,10 @@ def restore_doubao_window():
         restored = []
         for hwnd, title in hits:
             if u32.IsIconic(hwnd):
-                u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                # SW_SHOWNOACTIVATE：从最小化还原但不激活，再放到最底层。
+                # SW_RESTORE（9）会顺手把豆包调到最前面，抢走用户正在看的窗口。
+                u32.ShowWindow(hwnd, 4)
+                u32.SetWindowPos(hwnd, 1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
                 restored.append(title)
         return restored
     except Exception:
@@ -223,7 +335,7 @@ class Cdp:
         try:
             t = find()
             if t:
-                return t
+                return pick_page(_chat_pages())
         except Exception as e:
             last = repr(e)[:140]
 
@@ -243,7 +355,7 @@ class Cdp:
             try:
                 t = find()
                 if t:
-                    return t
+                    return pick_page(_chat_pages())
             except Exception as e:
                 last = repr(e)[:140]
             time.sleep(0.6)

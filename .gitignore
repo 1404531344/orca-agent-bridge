@@ -37,3 +37,4 @@ asar_packed/
 # 临时调试脚本
 _*.py
 _*/
+doubao/bridge_window.json
