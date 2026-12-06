@@ -8,16 +8,18 @@
   .\bridge-doctor.ps1 -Minutes 30
 #>
 param(
-    [int]$Minutes = 10
+    [int]$Minutes = 10,
+    # 桥的部署根目录；默认与 install.cmd 一致，换过 -DeployRoot 的机器也传同一个值。
+    [string]$DeployRoot = 'D:\Tools'
 )
 
 $ErrorActionPreference = 'Continue'
 $since = (Get-Date).AddMinutes(-$Minutes)
 
 $bridges = @(
-    @{ Name = '豆包';   Script = 'doubao_acp.py'; Port = 9222; Dir = 'D:\Tools\doubao-agent' },
-    @{ Name = 'WorkBuddy'; Script = 'wb_acp.py'; Port = 9223; Dir = 'D:\Tools\wb-agent' },
-    @{ Name = '千问办公'; Script = 'qw_acp.py'; Port = 9224; Dir = 'D:\Tools\qw-office' }
+    @{ Name = '豆包';     Script = 'doubao_acp.py'; Port = 9222; Dir = (Join-Path $DeployRoot 'doubao-agent') },
+    @{ Name = 'WorkBuddy'; Script = 'wb_acp.py';    Port = 9223; Dir = (Join-Path $DeployRoot 'wb-agent') },
+    @{ Name = '千问办公'; Script = 'qw_acp.py';    Port = 9224; Dir = (Join-Path $DeployRoot 'qw-office') }
 )
 
 # 桥可能由 Orca 按需拉起、空闲就退出（命令行里带 *_acp.py 就算），所以不限进程名。

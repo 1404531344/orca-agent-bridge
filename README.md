@@ -58,7 +58,7 @@ install.cmd
 | 阶段 | 做什么 |
 | --- | --- |
 | 探测 | Python / Node / csc / Orca / 豆包 / WorkBuddy / 千问办公 的实际路径 |
-| 部署 | 把三个应用和桌面工具要用的脚本按实际路径改写后放到 `D:\Tools\{doubao-agent,db\v2,wb-agent,wb,qw-office,orca}` |
+| 部署 | 把三个应用和桌面工具要用的脚本按实际路径改写后放到部署目录（默认 `D:\Tools`，可用 `-DeployRoot` 换），下面是 `doubao-agent`、`db\v2`、`wb-agent`、`wb`、`qw-office`、`orca` |
 | 垫片 | 编译 `doubao.exe`、`codebuddy.exe`、`qwenwork.exe` 到 `%APPDATA%\npm`，并生成 `codebuddy.cmd`、`qwenwork.cmd` |
 | 参数 | 设 `WORKBUDDY_REMOTE_DEBUGGING_PORT=9223` 并广播环境块变更 |
 | 补丁 | 解包 Orca 的 `app.asar` → 打补丁 → 重打包 → 修 unpacked 头 → 重启 Orca |
@@ -115,15 +115,15 @@ powershell -ExecutionPolicy Bypass -File .\orca\make_desktop_shortcut.ps1
 
 #### 备份和复原
 
-每次「加入」「卸载」之前，工具都会先把 Orca 当时的状态存成一个备份，放在 `D:\Tools\orca\` 下（`agent-backup-<时间>`、`restore-backup-<时间>`）。任何一步出错，脚本会自动还原，不会留下改了一半的 Orca。
+每次「加入」「卸载」之前，工具都会先把 Orca 当时的状态存成一个备份，放在部署目录的 `orca\` 下（默认 `D:\Tools\orca`；`agent-backup-<时间>`、`restore-backup-<时间>`）。任何一步出错，脚本会自动还原，不会留下改了一半的 Orca。
 
 - **复原**：在工具里点「复原…」，列表里是每一次操作之前的状态（新的在前，并注明是「加入某个智能体之前」还是「恢复豆包之前」）。选中一份确认即可。复原会关掉并重启 Orca，之后加入的智能体会从下拉框里消失，机器人和聊天记录不受影响。
 - **备份不会越攒越多**：每类备份只保留最近 2 份，更早的在操作结束后后台自动删除，不用手动清理。Orca 目录下每次操作留下的主程序包备份、程序文件旁边的 `.bak-*` 副本同理（保留最早的一份和最近 2 份）。**最早的那一份是没有打过补丁的原版，永远保留**，所以随时能回到原版。
-- **一键回到原版**：点「复原…」里的「回到原版 Orca（全部去掉）」。原版 Orca 的完整状态保存在 `D:\Tools\orca\original-backup`，永久保留。Orca 升级后它的文件会变，所以每次给「还没有豆包的 Orca」恢复豆包时，会自动把当时的 Orca 记为新的原版。
+- **一键回到原版**：点「复原…」里的「回到原版 Orca（全部去掉）」。原版 Orca 的完整状态保存在部署目录的 `orca\original-backup`（默认 `D:\Tools\orca\original-backup`），永久保留。Orca 升级后它的文件会变，所以每次给「还没有豆包的 Orca」恢复豆包时，会自动把当时的 Orca 记为新的原版。
 - **卸载一个智能体**：在列表里选中它，点「加入 / 卸载」。Orca 的名单直接写在程序文件里，单独改掉一条不稳妥，所以做法是「回到原版，再把其余的自动加回来」，每加一个 Orca 重启一次（约 2 分钟）。每个后加的智能体都是独立的一项：去掉豆包，千问办公照常保留；去掉千问办公，豆包照常保留。
 - WorkBuddy 不在其中：它用的是 Orca 自带的 CodeBuddy 条目，不在 Orca 里「加入」或「卸载」，只取决于桥接程序装没装（`install.cmd`）。Orca 自带的智能体（Codex 等）用 `npm uninstall -g <包名>` 卸载。
 
-- 等价的命令行：`python D:\Tools\orca\backups.py --list` 列出备份，`--restore <备份目录>` 复原到某次操作之前，`--restore-original` 回到原版；`python D:\Tools\orca\uninstall_agent.py --id <智能体id>` 卸载某个智能体。
+- 等价的命令行（把 `<部署目录>` 换成你 `-DeployRoot` 用的值，默认 `D:\Tools`）：`python <部署目录>\orca\backups.py --list` 列出备份，`--restore <备份目录>` 复原到某次操作之前，`--restore-original` 回到原版；`python <部署目录>\orca\uninstall_agent.py --id <智能体id>` 卸载某个智能体。
 
 **还没有做的**：在 Orca 的「新建 bot」窗口里加「手动添加」按钮（已决定不做）。
 
@@ -166,17 +166,18 @@ powershell -ExecutionPolicy Bypass -File .\orca\make_desktop_shortcut.ps1
 
 1. **一个应用只开一个 bot。** 同一个桌面应用只有一个窗口，桥用 `window.lock` 跨进程互斥，同应用两个 bot 是严格排队，不是并行。多开只是把队列拉长；要并行只能跨应用（豆包 9222 / WorkBuddy 9223 / 千问办公 9224 三个窗口）。
 2. **群只传「路径 + md5 + 下一步」，正文 ≤200 字；长活走文件信箱。** 已经排队的桥会往群里发「（…窗口正被另一个机器人占用，这条排队等它跑完…）」——看到这句是排队，不是故障。
-3. **结论只认磁盘。** `cave2`、`reports` 的 mtime / md5 与 `stdout.*` 才算数；聊天框和 Orca 的 `state=working/done` 只代表消息送达。
+3. **结论只认磁盘。** 任务输出目录与报告目录的 mtime / md5、`stdout.*` 才算数；聊天框和 Orca 的 `state=working/done` 只代表消息送达。
 
-运行期有两个工具，在仓库 `tools/` 下（也放了副本在 `D:\doubaoWork\bin`，不进部署目录）：
+运行期有两个工具，在仓库 `tools/` 下；复制到任意目录都能跑，脚本里不写死项目路径：
 
 ```powershell
 .\bridge-doctor.ps1        # 三个桥：进程、CDP 端口、窗口锁、首轮/续用标记、最近 10 分钟日志异常
-.\inbox-post.ps1 -To 手 -Subject 走位复测 -BodyFile D:\tmp\单.md
+.\inbox-post.ps1 -To 手 -Subject 走位复测 -BodyFile <你的单子.md> -Inbox <项目>\reports\inbox
 ```
 
 - `bridge-doctor.ps1` 只读。桥进程由 Orca 按需拉起、空闲就退出，所以「未拉起（空闲）」不是故障；**端口不通才是**。
-- `inbox-post.ps1` 按 `reports\inbox\<收件人>\NNNN-<主题>.md` 编号落盘，收件人处理完写 `NNNN.ack`，原件不删；同主题未 ack 会拒绝重投（`-Force` 可强制）。
+- `inbox-post.ps1` 按 `<Inbox>\<收件人>\NNNN-<主题>.md` 编号落盘（不给 `-Inbox` 时自动找当前目录下的 `reports\inbox`，再没有就报错，不猜），收件人处理完写 `NNNN.ack`，原件不删；同主题未 ack 会拒绝重投（`-Force` 可强制）。
+- `bridge-doctor.ps1` 换过部署位置的机器加 `-DeployRoot <部署目录>`；默认与 `install.cmd` 的 `D:\Tools` 一致。
 
 > 改桥接代码或文档后，记得同步更新本 README（工具、口径、路径变了这里要跟着变）。
 
@@ -199,10 +200,10 @@ powershell -ExecutionPolicy Bypass -File .\orca\make_desktop_shortcut.ps1
 **豆包**：只认命令行参数，桌面版没有环境变量开关。
 
 ```bat
-start "" "D:\doubao\app\Doubao.exe" --remote-debugging-port=9222
+start "" "<豆包安装目录>\app\Doubao.exe" --remote-debugging-port=9222
 ```
 
-> `D:\doubao\Doubao.exe` 是 launcher。用 `app\Doubao.exe` 直接起更稳。
+> `<豆包安装目录>\Doubao.exe` 是 launcher。用 `app\Doubao.exe` 直接起更稳；路径按你自己的安装位置改。
 
 **WorkBuddy**：主进程读环境变量，设一次就永久生效（推荐）。
 
@@ -214,7 +215,7 @@ start "" "D:\doubao\app\Doubao.exe" --remote-debugging-port=9222
 
 ### 2. 放置脚本
 
-默认路径（脚本里是硬编码的，改了要同步改路径常量）：
+默认路径（`install.cmd -DeployRoot` 可换；手工放置时脚本里的路径常量要同步改，否则桥找不到驱动模块）：
 
 ```
 D:\Tools\doubao-agent\      ← doubao/

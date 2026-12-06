@@ -15,12 +15,21 @@ param(
     [string]$Body,
     [string]$BodyFile,
     [string]$From = '主人',
-    [string]$Inbox = 'D:\WorkBuddy\2026-12-04-03-20-16\reports\inbox',
+    [string]$Inbox = '',
     [switch]$Force
 )
 
 $ErrorActionPreference = 'Continue'
 
+# 没给 -Inbox 就先找当前目录下的 reports\inbox；再没有就报错，不猜。
+if (-not $Inbox) {
+    $cand = Join-Path (Get-Location).Path 'reports\inbox'
+    if (Test-Path -LiteralPath $cand) { $Inbox = $cand }
+}
+if (-not $Inbox) {
+    Write-Output "FAILED 没指定信箱目录：用 -Inbox <目录>，或先 cd 到含 reports\inbox 的项目目录"
+    exit 1
+}
 if (-not (Test-Path -LiteralPath $Inbox)) {
     Write-Output "FAILED inbox 不存在：$Inbox"
     exit 1
