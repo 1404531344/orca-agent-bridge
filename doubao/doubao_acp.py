@@ -344,8 +344,7 @@ def _clean_room_wrap(text: str) -> str:
     和 `Original human instruction (room message ...):`。原来的剥离只认
     `[Orca: ...]` 前缀，这段会原样送进应用，它接不住话，群里就「都停下来了」。
 
-    12-07：群历史只保留与自己相关的 —— 自己的发言、以及提到自己名字（含 @）
-    的发言，其余丢掉。否则每轮都要背着别人几十条对话进应用，又长又容易被复述。
+    12-07：群历史只保留提到自己名字（含 @）的发言，自己发的不再带，其余丢掉。否则每轮都要背着别人几十条对话进应用，又长又容易被复述。
     """
     t = text or ""
     _m = re.search(r'as "([^"]+)"', t)
@@ -364,7 +363,6 @@ def _clean_room_wrap(text: str) -> str:
             if not isinstance(it, dict):
                 continue
             au = it.get("author") or {}
-            is_me = bool(me) and au.get("name") == me
             if au.get("kind") == "owner":
                 name = "主人"
             else:
@@ -372,7 +370,7 @@ def _clean_room_wrap(text: str) -> str:
             body = (it.get("text") or "").strip()
             if not body:
                 continue
-            if me and not is_me and me not in body:
+            if me and me not in body:
                 continue
             lines.append("%s：%s" % (name, body))
         if not lines:
