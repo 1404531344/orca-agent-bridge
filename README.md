@@ -19,7 +19,7 @@ Orca  ──stdio ndJSON(ACP)──▶  *_acp.py  ──CDP(127.0.0.1)──▶ 
 | `doubao/` | 豆包桥：ACP 服务、CDP 问答器、模型切换器、C# stdio 垫片 |
 | `workbuddy/` | WorkBuddy 桥：ACP 服务（本地 CDP 模式 + 旧 HTTP 网关模式）、CDP 问答器、模型切换器 |
 | `qwenwork/` | 千问办公桥：ACP 服务、CDP 问答器、C# stdio 垫片、给快捷方式加调试端口的脚本 |
-| `orca/` | 给 Orca 打补丁用的一组脚本（重打包 asar、修 unpacked 头、各功能补丁；`add_qwenwork.py` 负责把千问办公登记进下拉框） |
+| `orca/` | 给 Orca 打补丁用的一组脚本（重打包 asar、修 unpacked 头、各功能补丁；`add_agent.py` 负责把 Orca 名单里没有的智能体加进下拉框） |
 | `docs/` | 架构说明与踩坑记录 |
 
 ## 三个桥的能力对照
@@ -83,14 +83,20 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 
 | 操作 | 结果 |
 | --- | --- |
-| 路径留空，点「扫描」 | 列出 Orca 自带的 19 个智能体和豆包、WorkBuddy 的状态 |
-| 选中「未安装」且说明里写着「可自动安装」的一项，点「安装 / 修复选中项」 | 确认后在命令行窗口里执行 `npm install -g <包名>@latest`，需要电脑上有 Node.js |
-| 豆包显示「下拉框里没有」，点「安装 / 修复选中项」 | 运行 `restore_doubao.py`，Orca 会自动重启 |
-| 填一个程序的路径再扫描 | 认得出 Orca 自带的智能体和豆包、WorkBuddy；别的程序会试一次 ACP 握手，告诉你它是否支持这个协议 |
+| 路径留空，点「扫描」 | 列出 Orca 自带的 19 个智能体和豆包、WorkBuddy、千问办公的状态 |
+| 选中「未安装」且说明里写着「可自动安装」的一项，点「安装 / 修复 / 加入 Orca」 | 确认后在命令行窗口里执行 `npm install -g <包名>@latest`，需要电脑上有 Node.js |
+| 豆包显示「下拉框里没有」，点「安装 / 修复 / 加入 Orca」 | 运行 `restore_doubao.py`，Orca 会自动重启 |
+| 千问办公显示「下拉框里没有」，点「安装 / 修复 / 加入 Orca」 | 运行 `add_agent.py` 把千问办公登记进下拉框，Orca 会自动重启 |
+| 填一个程序的路径再扫描 | 认得出 Orca 自带的智能体和豆包、WorkBuddy、千问办公；别的程序会试一次 ACP 握手 |
+| 扫描结果显示「支持 ACP，未加入 Orca」，点「安装 / 修复 / 加入 Orca」 | 确认后把它加进下拉框，Orca 会自动重启。「启动参数」默认 `--acp`，「显示名」不填就用文件名 |
+
+**能把 Orca 名单里没有的智能体加进去，但有一个条件**：这个程序本身必须支持 ACP 协议，工具靠握手来判断。握手成功的可以加；握手失败的会显示「无法识别」。像千问办公这种需要靠调试端口操作界面的桌面应用没法通用添加，每一个都要单独写桥。
 
 安装用的包名取自 Orca 程序文件里的更新表。Claude、Cursor、Antigravity、Goose、Hermes、Factory Droid、Cline、Devin 这 8 个 Orca 没有给出安装命令，工具只报告状态。
 
-**还没有做的**：把任意一个不在 Orca 名单里的新智能体加进下拉框（目前只针对千问办公写死了 `orca\add_qwenwork.py`）；在 Orca 的「新建 bot」窗口里加「手动添加」按钮（已决定不做）。
+撤销一次添加：`python D:\Tools\orca\add_agent.py --undo <备份目录> --undo-id <id>`（备份目录在添加时会打印出来）。
+
+**还没有做的**：在 Orca 的「新建 bot」窗口里加「手动添加」按钮（已决定不做）。
 
 ### 千问办公
 
@@ -98,7 +104,7 @@ Orca 自带的名单里没有千问办公，要分四步（本机都已做完，
 
 1. 把 `qwenwork\` 里的文件放到 `D:\Tools\qw-office\`，按 `qwenwork_shim.cs` 编译出 `%APPDATA%\npm\qwenwork.exe`，并放一个把 `--acp` 转给桥的 `qwenwork.cmd`（写法同 WorkBuddy 的 `codebuddy.cmd`）。
 2. 运行 `qwenwork\set_shortcut_port.ps1`：给千问办公的快捷方式加调试端口参数。公共桌面和开始菜单的快捷方式需要管理员权限（会弹一次确认）。
-3. 运行 `orca\add_qwenwork.py`（需要环境变量 `NODE_EXE`、`PWSH`）：备份 → 关 Orca → `inject_qwenwork.py` 登记 → 语法校验 → 重打包 → 重启 Orca；任何一步不过就自动还原。它要求 Orca 里已经有豆包条目，没有的话先跑 `restore_doubao.py`。
+3. 运行**部署目录**里的 `D:\Tools\orca\add_agent.py --id qwenwork --label 千问办公 --command qwenwork --home https://qwenwork.cn --icon qwenwork\qwenwork_icon_datauri.txt`（需要环境变量 `NODE_EXE`、`PWSH`，以及打包用的工作副本 `D:\Tools\orca\asar_packed`；没有的话先运行一次 `install.cmd` 或 `extract_asar.py`）：备份 → 关 Orca → `inject_agent.py` 登记 → 语法检查 → 重打包 → 重启 Orca；任何一步不过就自动还原。它要求 Orca 里已经有豆包条目，没有的话先跑 `restore_doubao.py`。也可以直接用桌面工具「orca智能体增加」，选中千问办公那一项点按钮，效果相同。
 4. 验证：`python tools\smoke_bridge.py --bridge qwenwork`。
 
 千问办公按积分计费，「标准」免费，指定模型按积分消耗高低分档；每次冒烟测试会真实发一句话。

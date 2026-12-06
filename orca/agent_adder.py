@@ -5,8 +5,9 @@
 
   * Orca 自带的智能体（Claude、Codex、DeepSeek 等）：报告装没装。
     没装、而且 Orca 自己给出了 npm 包名的，可以一键安装。
-  * 豆包 / WorkBuddy：检查桥接是否就绪；豆包不在 Orca 下拉框里时可以一键修复。
+  * 豆包 / WorkBuddy / 千问办公：检查桥接是否就绪；不在 Orca 下拉框里时可以一键修复（重新加入）。
   * 别的程序：试一下它是否支持 ACP 协议（Orca 和智能体对话用的协议）。
+    支持的话可以一键加入 Orca 的智能体下拉框（会先备份，Orca 自动重启；出问题自动还原）。
 
 命令行（不开窗口）：
     python agent_adder.py --scan              扫描全部
@@ -18,6 +19,7 @@ import glob
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -29,6 +31,15 @@ APPDATA = os.environ.get("APPDATA", os.path.expanduser("~/AppData/Roaming"))
 LOCALAPPDATA = os.environ.get("LOCALAPPDATA", os.path.expanduser("~/AppData/Local"))
 NPM_DIR = os.path.join(APPDATA, "npm")
 ORCA_ASAR = os.path.join(LOCALAPPDATA, "Programs", "orca", "resources", "app.asar")
+
+# 桥接接入的智能体：id、显示名、启动命令、主页、图标文件（没有就用通用图标）
+_QW_ICON = os.path.join(os.path.dirname(HERE), "qw-office", "qwenwork_icon_datauri.txt")
+BRIDGED = {
+    "doubao": ("豆包", "doubao", "https://www.doubao.com", None),
+    "qwenwork": ("千问办公", "qwenwork", "https://qwenwork.cn",
+                 _QW_ICON if os.path.exists(_QW_ICON) else os.path.join(HERE, "..", "qwenwork",
+                                                                       "qwenwork_icon_datauri.txt")),
+}
 
 # Orca 自带的智能体：id、显示名、启动命令、Orca 给出的 npm 包名（None = Orca 没给安装命令）。
 # 包名取自 Orca 程序文件里的智能体更新表，和 Orca「检查更新」用的是同一份。
@@ -70,8 +81,10 @@ def _read_asar():
         return b""
 
 
-def _row(aid, name, state, note, action=None, pkg=None):
-    return {"id": aid, "name": name, "state": state, "note": note, "action": action, "pkg": pkg}
+def _row(aid, name, state, note, action=None, pkg=None, **extra):
+    row = {"id": aid, "name": name, "state": state, "note": note, "action": action, "pkg": pkg}
+    row.update(extra)
+    return row
 
 
 def scan_builtin(aid, name, cmd, pkg):
@@ -83,10 +96,15 @@ def scan_builtin(aid, name, cmd, pkg):
     return _row(aid, name, "未安装", "Orca 没有给出安装命令，需要按官方方式安装")
 
 
+def in_orca(agent_id):
+    """Orca 的名单里有没有这个智能体（名单写在 Orca 主程序 app.asar 里）。"""
+    spec = agent_id[:1].upper() + agent_id[1:] + "AgentSpecOrca="
+    return spec.encode() in _read_asar()
+
+
 def scan_doubao():
-    in_orca = b"DoubaoAgentSpecOrca=" in _read_asar()
     shim = os.path.join(NPM_DIR, "doubao.exe")
-    if not in_orca:
+    if not in_orca("doubao"):
         return _row("doubao", "豆包", "下拉框里没有",
                     "需要重新注入到 Orca（会自动备份并重启 Orca）", action="repair")
     if not os.path.exists(shim):
@@ -101,15 +119,39 @@ def scan_workbuddy():
     return _row("workbuddy", "WorkBuddy", "缺少桥接", "运行仓库里的 install.cmd 重新安装桥接")
 
 
-def probe_acp(path, timeout=15):
-    """启动 <path> --acp，发一条 initialize，看它是否按 ACP 协议回话。返回 (是否支持, 说明)。"""
-    argv = [path, "--acp"]
+def scan_qwenwork():
+    shims = [os.path.join(NPM_DIR, n) for n in ("qwenwork.exe", "qwenwork.cmd")]
+    if not in_orca("qwenwork"):
+        return _row("qwenwork", "千问办公", "下拉框里没有",
+                    "需要重新加入 Orca（会自动备份并重启 Orca）", action="add", agent="qwenwork")
+    if not all(os.path.exists(p) for p in shims):
+        return _row("qwenwork", "千问办公", "缺少桥接",
+                    "缺少 %s；按仓库 qwenwork 目录里的 qwenwork_shim.cs 重新编译垫片" % shims[0])
+    return _row("qwenwork", "千问办公", "已就绪", shims[0])
+
+
+def agent_id_from(path):
+    """用文件名推一个 id：Orca 的名单里它被直接当作代码里的名字用，只能有小写字母、数字、下划线。"""
+    stem = re.sub(r"[^a-z0-9_]", "", os.path.splitext(os.path.basename(path))[0].lower())
+    return ("agent" + stem) if stem[:1].isdigit() else stem
+
+
+def launch_spec(path, args):
+    """Orca 启动这个程序时要用的 (命令, 参数)。.cmd / .bat 不能直接启动，要经过 cmd /c。"""
     if path.lower().endswith((".cmd", ".bat")):
-        argv = ["cmd", "/c", path, "--acp"]
+        return "cmd", ["/c", os.path.abspath(path)] + list(args or [])
+    return os.path.abspath(path), list(args or [])
+
+
+def probe_acp(path, args=("--acp",), timeout=15):
+    """启动 <路径> <参数>，发一条 initialize，看它是否按 ACP 协议回话。
+    返回 (是否支持, 说明, 对方自称的名字)。"""
+    command, argv = launch_spec(path, args)
     try:
-        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        p = subprocess.Popen([command] + argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL)
     except OSError as e:
-        return False, "启动失败：%s" % e.strerror
+        return False, "启动失败：%s" % e.strerror, ""
     out = queue.Queue()
 
     def reader():
@@ -144,27 +186,43 @@ def probe_acp(path, timeout=15):
         if isinstance(obj, dict) and obj.get("id") == 1:
             p.kill()
             agent = (obj.get("result") or {}).get("agentCapabilities") or {}
-            name = agent.get("name") or os.path.splitext(os.path.basename(path))[0]
-            return True, "握手成功，对方自称「%s」" % name
+            name = (agent.get("name") or "").strip()
+            return True, "握手成功，对方自称「%s」" % (name or os.path.basename(path)), name
     p.kill()
     if reply.strip():
-        return False, "有回话，但不是 ACP 协议：%s" % reply[:80].decode("utf-8", "replace").strip()
-    return False, "15 秒内没有按 ACP 协议回话，不是可用的智能体程序"
+        return False, "有回话，但不是 ACP 协议：%s" % reply[:80].decode("utf-8", "replace").strip(), ""
+    return False, "15 秒内没有按 ACP 协议回话，不是可用的智能体程序", ""
 
 
-def scan_all(path=None):
+def scan_custom(path, args, label=""):
+    ok, note, agent_name = probe_acp(path, args)
+    aid = agent_id_from(path)
+    if not ok:
+        return _row("custom", os.path.basename(path), "无法识别", note)
+    shown = label or agent_name or os.path.splitext(os.path.basename(path))[0]
+    if in_orca(aid):
+        return _row(aid, shown, "已加入 Orca", note)
+    if not re.match(r"^[a-z][a-z0-9_]{1,31}$", aid):
+        return _row(aid, shown, "支持 ACP", note + "；文件名推不出可用的 id（需要小写字母开头的英文文件名），请改个文件名再扫描")
+    return _row(aid, shown, "支持 ACP，未加入 Orca", note + "；可以加入 Orca 的智能体下拉框",
+                action="add", agent=aid, label=shown, command=path, args=list(args))
+
+
+def scan_all(path=None, args=("--acp",), label=""):
     if path and os.path.exists(path):
         stem = os.path.splitext(os.path.basename(path))[0].lower()
         if stem in ("doubao", "豆包"):
             return [scan_doubao()]
         if stem in ("workbuddy", "codebuddy"):
             return [scan_workbuddy()]
+        if stem in ("qwenwork", "千问办公"):
+            return [scan_qwenwork()]
         for aid, name, cmd, pkg in BUILTIN:
             if stem == cmd.lower():
                 return [scan_builtin(aid, name, cmd, pkg)]
-        ok, note = probe_acp(path)
-        return [_row("custom", os.path.basename(path), "支持 ACP" if ok else "无法识别", note)]
-    return ([scan_builtin(*a) for a in BUILTIN] + [scan_doubao(), scan_workbuddy()])
+        return [scan_custom(path, args, label)]
+    return ([scan_builtin(*a) for a in BUILTIN]
+            + [scan_doubao(), scan_workbuddy(), scan_qwenwork()])
 
 
 # ---------------------------------------------------------------- 动作
@@ -175,6 +233,18 @@ def _open_console(title, command, env=None):
                      cwd=HERE, creationflags=subprocess.CREATE_NEW_CONSOLE)
 
 
+def _tool_env():
+    """运行登记脚本需要的环境：node 用来做语法校验。"""
+    env = dict(os.environ)
+    if not env.get("NODE_EXE"):
+        hits = glob.glob(os.path.expandvars(r"%USERPROFILE%\.workbuddy\binaries\node\versions\*\node.exe"))
+        if not hits:
+            return None, "找不到 node.exe，无法重新打包 Orca。"
+        env["NODE_EXE"] = sorted(hits)[-1]
+    env.setdefault("PWSH", shutil.which("pwsh") or "pwsh")
+    return env, ""
+
+
 def install(pkg):
     npm = shutil.which("npm")
     if not npm:
@@ -183,20 +253,33 @@ def install(pkg):
     return True, ""
 
 
-def repair_doubao():
-    script = os.path.join(HERE, "restore_doubao.py")
-    if not os.path.exists(script):
-        return False, "找不到 %s" % script
-    env = dict(os.environ)
-    if not env.get("NODE_EXE"):
-        hits = glob.glob(os.path.expandvars(r"%USERPROFILE%\.workbuddy\binaries\node\versions\*\node.exe"))
-        if not hits:
-            return False, "找不到 node.exe，无法重新打包 Orca。"
-        env["NODE_EXE"] = sorted(hits)[-1]
-    env.setdefault("PWSH", shutil.which("pwsh") or "pwsh")
+def run_orca_tool(title, script, more=()):
+    """在新的命令行窗口里运行一个会修改 Orca 的脚本。"""
+    path = os.path.join(HERE, script)
+    if not os.path.exists(path):
+        return False, "找不到 %s" % path
+    env, msg = _tool_env()
+    if not env:
+        return False, msg
     py = sys.executable.replace("pythonw.exe", "python.exe")
-    _open_console("修复 Orca 里的豆包", '"%s" "%s"' % (py, script), env)
+    _open_console(title, '"%s" "%s" %s' % (py, path, " ".join(more)), env)
     return True, ""
+
+
+def repair_doubao():
+    return run_orca_tool("修复 Orca 里的豆包", "restore_doubao.py")
+
+
+def add_to_orca(agent_id, label, command, args, home="", icon=""):
+    # 参数是 JSON 数组。经过 cmd 再到 python，双引号会被吃掉一层，所以写成 \" 形式
+    more = ["--id", json.dumps(agent_id), "--label", json.dumps(label, ensure_ascii=False),
+            "--command", json.dumps(command),
+            "--args", '"%s"' % json.dumps(list(args), ensure_ascii=False).replace('"', '\\"')]
+    if home:
+        more += ["--home", home]
+    if icon and os.path.exists(icon):
+        more += ["--icon", '"%s"' % icon]
+    return run_orca_tool("把「%s」加入 Orca" % label, "add_agent.py", more)
 
 
 def do_action(row):
@@ -204,6 +287,12 @@ def do_action(row):
         return install(row["pkg"])
     if row["action"] == "repair":
         return repair_doubao()
+    if row["action"] == "add":
+        agent = row.get("agent")
+        if agent in BRIDGED:  # 桥接接入的：参数是固定的
+            label, command, home, icon = BRIDGED[agent]
+            return add_to_orca(agent, label, command, ["--acp"], home, icon)
+        return add_to_orca(agent, row.get("label") or agent, row["command"], row["args"])
     return False, "这一项没有可执行的操作"
 
 
@@ -227,6 +316,13 @@ def run_gui():
     ttk.Label(top, text="程序路径（不填则扫描全部）").grid(row=0, column=0, sticky="w")
     entry = ttk.Entry(top, width=34)
     entry.grid(row=0, column=1, padx=8)
+    ttk.Label(top, text="启动参数").grid(row=1, column=0, sticky="w", pady=(6, 0))
+    args_entry = ttk.Entry(top, width=34)
+    args_entry.insert(0, "--acp")
+    args_entry.grid(row=1, column=1, padx=8, pady=(6, 0))
+    ttk.Label(top, text="显示名（可不填）").grid(row=1, column=3, sticky="e", pady=(6, 0))
+    label_entry = ttk.Entry(top, width=16)
+    label_entry.grid(row=1, column=4, sticky="w", padx=8, pady=(6, 0))
 
     def browse():
         chosen = filedialog.askopenfilename(title="选择智能体程序",
@@ -235,7 +331,7 @@ def run_gui():
             entry.delete(0, "end")
             entry.insert(0, chosen)
 
-    ttk.Button(top, text="浏览…", command=browse).grid(row=0, column=2)
+    ttk.Button(top, text="浏览…", command=browse).grid(row=0, column=3, padx=(8, 0), columnspan=2, sticky="w")
 
     columns = ("name", "state", "note")
     table = ttk.Treeview(root, columns=columns, show="headings", selectmode="browse")
@@ -265,10 +361,15 @@ def run_gui():
                                        "将重新把豆包注入 Orca。\n\n会先备份原版，过程中 Orca 会自动重启。是否继续？",
                                        parent=root):
                 return
+        elif row["action"] == "add":
+            if not messagebox.askyesno("确认加入 Orca",
+                                       "将把「%s」加入 Orca 的智能体下拉框。\n\n会先备份，过程中 Orca 会自动重启；"
+                                       "任何一步出错都会自动还原。\n\n是否继续？" % row["name"], parent=root):
+                return
         ok, msg = do_action(row)
         status.set(msg or "已在新的命令行窗口中开始，完成后点「重新扫描」。")
 
-    action_btn = ttk.Button(bottom, text="安装 / 修复选中项", command=act, state="disabled")
+    action_btn = ttk.Button(bottom, text="安装 / 修复 / 加入 Orca", command=act, state="disabled")
     action_btn.pack(side="right")
 
     rows_by_id = {}
@@ -278,11 +379,13 @@ def run_gui():
     def run_scan():
         status.set("正在扫描…")
         path = entry.get().strip().strip('"')
-        threading.Thread(target=work, args=(path,), daemon=True).start()
+        args = tuple(a for a in args_entry.get().split() if a) or ("--acp",)
+        label = label_entry.get().strip()
+        threading.Thread(target=work, args=(path, args, label), daemon=True).start()
 
-    def work(path):
+    def work(path, args, label):
         try:
-            inbox.put(scan_all(path or None))
+            inbox.put(scan_all(path or None, args, label))
         except Exception as e:  # 出错也要让窗口知道，不能一直停在「正在扫描」
             inbox.put([_row("error", "扫描出错", "失败", repr(e))])
 
@@ -297,11 +400,11 @@ def run_gui():
         rows_by_id.clear()
         for r in rows:
             rows_by_id[table.insert("", "end", values=(r["name"], r["state"], r["note"]))] = r
-        n_ok = sum(1 for r in rows if r["state"] in ("已安装", "已就绪"))
+        n_ok = sum(1 for r in rows if r["state"] in ("已安装", "已就绪", "已加入 Orca"))
         status.set("共 %d 项，已就绪 %d 项。选中一项后可执行右侧按钮。" % (len(rows), n_ok))
         action_btn.configure(state="normal" if any(r["action"] for r in rows) else "disabled")
 
-    ttk.Button(top, text="扫描", command=run_scan).grid(row=0, column=3, padx=(8, 0))
+    ttk.Button(top, text="扫描", command=run_scan).grid(row=0, column=5, padx=(8, 0))
     ttk.Button(bottom, text="重新扫描", command=run_scan).pack(side="right", padx=8)
     entry.bind("<Return>", lambda e: run_scan())
     pump()
