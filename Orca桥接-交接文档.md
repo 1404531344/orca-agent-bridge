@@ -1176,3 +1176,38 @@ Original human instruction (room message <id>):
 - 只留“提到自己的”会漏掉广播式汇报（不点名但决定下一步），例如 workBuddy 的「台账四处改完」。
 - 现在：提到自己的全留，另外**无条件保留群历史最后一条**，前面加「（最新一条，供参考）」。
 - 构造用例验证：@自己的留下、最后一条带上、自己的发言去掉、无关闲聊去掉。
+
+## 39. WorkBuddy / 千问办公「一直开新会话」——按 bot 身份复用当前对话（12-07 06:45）
+
+**现象**
+- 用户在 Orca 里问 workBuddy，它每次都像第一次上班：上一轮说过的事不认。
+
+**根因**
+- Orca 每拉起一次机器人就发 `session/new`；`wb_acp.py`、`qw_acp.py` 里一律
+  `self.sessions[sid] = {"first": True, ...}`，`_ask` 里 `if first: cdp.new_task()`。
+- 结果每次都在应用侧新开一个对话，上下文全丢。
+- 千问办公更隐蔽：它的 `cwd` 是 `…\orca\acp-tool-free\run-XXXX`（每轮临时目录），
+  用 cwd 当键也不稳；设定来自 `sessionMeta`，`src` 也不是路径。
+
+**改法（wb_acp.py、qw_acp.py 同构）**
+- 新增 `bot_inited.json`（各桥自己目录下）+ `_bot_key_of(instr, src, cwd)`：
+  从常驻设定里抠 `You are 名字,` 作键 `bot:名字`；抠不到退回 `src:` 路径；再退回 `cwd:`。
+- `session/new`、`session/load`：`_first = not bool(_read_inited().get(_key))`，
+  并把 `_key` 存进会话。
+- `_ask` 成功后（分片发出前）`_mark_inited(sess["_key"])`：同一个 bot 只在**第一次**
+  `new_task()`，之后直接往当前对话发。第一次仍会注入设定。
+- 「只有管控块」的那一轮原来会 `sess["first"] = True`，现在改成
+  `sess["first"] = not bool(_read_inited().get(sess.get("_key")))`——已初始化过的 bot
+  不会因为一轮纯设定而再新开对话。
+- 豆包桥不动：它本来就有 `bot_chats.json` + `.doubao_chat_id` 那套按会话 id 的复用。
+
+**代价（要知道）**
+- 应用侧重启后 UI 可能停在空白对话，桥仍按「已初始化」续发：上下文会丢一轮，但不会报错。
+- 同一个应用窗口只服务一个 bot 时最稳；两个 bot 共用一个窗口时仍靠 `WindowLock` 串行，
+  但会共用同一段对话文本。
+
+**验证**
+- `_bot_key_of` 单测：`workBuddy-监工` → `bot:workbuddy-监工`；`千问-大脑` → `bot:千问-大脑`；
+  无身份时退回 `src:` 路径。
+- 两个文件 `py_compile` 通过。
+- 生效条件：重开 Orca 里的机器人；日志出现「续用当前对话」即成功（首轮是「首轮」）。

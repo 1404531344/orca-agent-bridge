@@ -34,6 +34,49 @@ PROTOCOL_VERSION = 1
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_FILE = os.environ.get("QW_BRIDGE_LOG", os.path.join(HERE, "bridge.log"))
 
+# 同一个 bot（按 cwd 区分）只在第一次新建对话，之后续用当前对话。
+# 否则 Orca 每次拉起机器人都发 session/new，桥一律 first=True →
+# 每次都在应用里新开一个对话，上一轮的上下文全丢（12-07 用户实测 wb 一直开新会话）。
+INIT_STATE = os.path.join(HERE, "bot_inited.json")
+
+
+def _cwd_key(cwd):
+    return "cwd:" + (cwd or "").replace("\\", "/").rstrip("/").lower()
+
+
+def _bot_key_of(instr, src, cwd):
+    """按 bot 身份算 key：设定里的 "You are 名字," 最稳（千问的 cwd 是临时目录）。"""
+    m = re.search(r"You are ([^,\n]{1,40}),", instr or "")
+    if m:
+        return "bot:" + m.group(1).strip().lower()
+    if src and src != "sessionMeta":
+        return "src:" + src.replace("\\", "/").lower()
+    return "cwd:" + (cwd or "").replace("\\", "/").rstrip("/").lower()
+
+
+def _read_inited():
+    try:
+        with open(INIT_STATE, encoding="utf-8") as f:
+            return json.load(f) or {}
+    except Exception:
+        return {}
+
+
+def _mark_inited(key):
+    if not key:
+        return
+    m = _read_inited()
+    if m.get(key):
+        return
+    m[key] = time.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with open(INIT_STATE, "w", encoding="utf-8") as f:
+            json.dump(m, f, ensure_ascii=False, indent=1)
+        log("记 bot 初始化：%s" % key)
+    except Exception as e:
+        log("记 bot 初始化失败：%r" % (e,))
+
+
 # 群聊回复要短：Orca 群里每个 bot 都能看到彼此的发言，把验证细节、命令、
 # 大表格全倒进聊天框，别的 bot 读起来是噪声，长文本过桥也容易卡/被截。
 REPLY_RULE = os.environ.get("QW_REPLY_RULE", "0") not in ("0", "off", "false", "no")
@@ -903,22 +946,27 @@ class LocalAcp:
         if method == "session/new":
             sid = "qw-%s" % uuid.uuid4().hex[:16]
             instr, src = instructions_for(params)
+            _key = _bot_key_of(instr, src, params.get("cwd"))
+            _first = not bool(_read_inited().get(_key))
             with self.lock:
-                self.sessions[sid] = {"first": True, "system_prompt": instr,
-                                      "settings_path": src,
+                self.sessions[sid] = {"first": _first, "system_prompt": instr,
+                                      "settings_path": src, "_key": _key,
                                       "cancelled": threading.Event()}
-            log("session/new -> %s (instructions %d 字，来自 %s)"
-                % (sid, len(instr), src or "无"))
+            log("session/new -> %s（%s，instructions %d 字，来自 %s）"
+                % (sid, "首轮" if _first else "续用当前对话", len(instr), src or "无"))
             self.reply(rid, {"sessionId": sid, "configOptions": self.config_options()})
             return
         if method == "session/load":
             sid = params.get("sessionId") or ("qw-%s" % uuid.uuid4().hex[:16])
             instr, src = instructions_for(params)
+            _key = _bot_key_of(instr, src, params.get("cwd"))
+            _first = not bool(_read_inited().get(_key))
             with self.lock:
-                self.sessions[sid] = {"first": True, "system_prompt": instr,
-                                      "settings_path": src,
+                self.sessions[sid] = {"first": _first, "system_prompt": instr,
+                                      "settings_path": src, "_key": _key,
                                       "cancelled": threading.Event()}
-            log("session/load -> %s（instructions %d 字）" % (sid, len(instr)))
+            log("session/load -> %s（%s，instructions %d 字）"
+                % (sid, "首轮" if _first else "续用当前对话", len(instr)))
             self.reply(rid, {"configOptions": self.config_options()})
             return
         if method in ("session/set_mode", "session/set_session_mode"):
@@ -1023,7 +1071,7 @@ class LocalAcp:
         question, _kind = _extract_user_text(parts, user_parts)
         if _kind in ("sys_only", "ping", "onboarding"):
             if _kind == "sys_only":
-                sess["first"] = True
+                sess["first"] = not bool(_read_inited().get(sess.get("_key")))
             text = {"sys_only": "（已收到开机设定，等你的消息。）",
                     "ping": "（我在，有具体的事直接说就行。）",
                     "onboarding": "（我在。直接说要做什么就行。）"}[_kind]
@@ -1226,6 +1274,7 @@ class LocalAcp:
                     if held:
                         log("等到了后续内容：%d chars" % len(sent_text))
                     log("done in %.1fs, %d chars" % (time.time() - t0, len(sent_text)))
+                    _mark_inited((sess or dict()).get("_key"))
                     step = 400
                     for i in range(0, len(sent_text), step):
                         if cancelled.is_set():
