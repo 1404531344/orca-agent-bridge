@@ -20,7 +20,7 @@ Orca  ──stdio ndJSON(ACP)──▶  *_acp.py  ──CDP(127.0.0.1)──▶ 
 | `workbuddy/` | WorkBuddy 桥：ACP 服务（本地 CDP 模式 + 旧 HTTP 网关模式）、CDP 问答器、模型切换器 |
 | `qwenwork/` | 千问办公桥：ACP 服务、CDP 问答器、C# stdio 垫片、给快捷方式加调试端口的脚本 |
 | `orca/` | Orca 侧的一组脚本。`agent_adder.py` 是桌面工具「orca智能体增加」（扫描、安装、加入、复原），`backups.py` 管备份的自动清理和复原，`restore_chain.py` / `add_agent.py` / `inject_agent.py` 负责把智能体加进 Orca，其余是解包、打补丁、重打包 |
-| `docs/` | 架构说明与踩坑记录 |
+| `docs/` | 架构说明、踩坑记录，以及给新应用写桥的 `接入新应用指南.md` |
 
 ## 三个桥的能力对照
 
@@ -105,7 +105,7 @@ powershell -ExecutionPolicy Bypass -File .\orca\make_desktop_shortcut.ps1
 
 **关于「启动参数」**：它是 Orca 以后启动这个程序时要带上的一个参数，作用是让智能体进入「和 Orca 对话」的模式。几乎所有智能体用的都是同一个值 `--acp`，所以窗口里不再显示这一栏，工具自动用默认值。「显示名」只对「填了程序路径、扫描一个别的程序」有用，不填就用文件名。
 
-**能把 Orca 名单里没有的智能体加进去，但有一个条件**：这个程序本身必须支持 ACP 协议，工具靠握手来判断。握手成功的可以加；握手失败的会显示「无法识别」。像千问办公这种需要靠调试端口操作界面的桌面应用没法通用添加，每一个都要单独写桥。
+**能把 Orca 名单里没有的智能体加进去，但有一个条件**：这个程序本身必须支持 ACP 协议，工具靠握手来判断。握手成功的可以加；握手失败的会显示「无法识别」。像千问办公这种需要靠调试端口操作界面的桌面应用没法通用添加，每一个都要单独写桥。写法见 `docs/接入新应用指南.md`，把那份说明和本仓库一起交给 AI，照着做即可。
 
 安装用的包名取自 Orca 程序文件里的更新表。Orca 自带的智能体（Claude、Codex 等）用 Orca 自己的方式安装，这个工具不管它们。
 
@@ -129,7 +129,7 @@ Orca 自带的名单里没有千问办公，要分四步（本机都已做完，
 
 1. 把 `qwenwork\` 里的文件放到 `D:\Tools\qw-office\`，按 `qwenwork_shim.cs` 编译出 `%APPDATA%\npm\qwenwork.exe`，并放一个把 `--acp` 转给桥的 `qwenwork.cmd`（写法同 WorkBuddy 的 `codebuddy.cmd`）。
 2. 运行 `qwenwork\set_shortcut_port.ps1`：给千问办公的快捷方式加调试端口参数。公共桌面和开始菜单的快捷方式需要管理员权限（会弹一次确认）。
-3. 运行**部署目录**里的 `D:\Tools\orca\add_agent.py --id qwenwork --label 千问办公 --command qwenwork --home https://qwenwork.cn --icon qwenwork\qwenwork_icon_datauri.txt`（需要环境变量 `NODE_EXE`、`PWSH`，以及打包用的工作副本 `D:\Tools\orca\asar_packed`；没有的话先运行一次 `install.cmd` 或 `extract_asar.py`）：备份 → 关 Orca → `inject_agent.py` 登记 → 语法检查 → 重打包 → 重启 Orca；任何一步不过就自动还原。它要求 Orca 里已经有豆包条目，没有的话先跑 `D:\Tools\orca\restore_chain.py`（不带参数，只恢复豆包）。也可以直接用桌面工具「orca智能体增加」，选中千问办公那一项点按钮，没有豆包时它会自动先加上，效果相同。
+3. 运行**部署目录**里的 `D:\Tools\orca\add_agent.py --id qwenwork --label 千问办公 --command qwenwork --home https://qwenwork.cn --icon qwenwork\qwenwork_icon_datauri.txt`（需要环境变量 `NODE_EXE`、`PWSH`，以及打包用的工作副本 `D:\Tools\orca\asar_packed`；没有的话先运行一次 `install.cmd` 或 `extract_asar.py`）：备份 → 关 Orca → `inject_agent.py` 登记 → 语法检查 → 重打包 → 重启 Orca；任何一步不过就自动还原。它不要求 Orca 里先有豆包，每个后加的智能体都是单独加入的。也可以直接用桌面工具「orca智能体增加」，选中千问办公那一项点按钮，没有豆包时它会自动先加上，效果相同。
 4. 验证：`python tools\smoke_bridge.py --bridge qwenwork`。
 
 千问办公按积分计费，「标准」免费，指定模型按积分消耗高低分档；每次冒烟测试会真实发一句话。
