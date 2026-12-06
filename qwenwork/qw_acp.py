@@ -34,6 +34,72 @@ PROTOCOL_VERSION = 1
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_FILE = os.environ.get("QW_BRIDGE_LOG", os.path.join(HERE, "bridge.log"))
 
+# 千问办公 桌面也只有一个窗口，Orca 里同一个应用加两个机器人就是两个进程，
+# 会互相切会话、互相打断（豆包那边 21:28 实测过）。用文件独占锁整轮串行。
+WINDOW_LOCK = os.environ.get(
+    "QW_WINDOW_LOCK", os.path.join(HERE, "window.lock"))
+
+
+class WindowLock:
+    """跨进程独占 千问办公 窗口。拿不到就等，等的时候回调一次提示。"""
+
+    def __init__(self, path=WINDOW_LOCK):
+        self.path = path
+        self.fh = None
+
+    def acquire(self, on_wait=None, poll=2.0):
+        import msvcrt
+        said = False
+        while True:
+            try:
+                fh = open(self.path, "a+", encoding="utf-8")
+            except Exception as e:
+                log("窗口锁打不开（不影响本轮）：%r" % (e,))
+                return False
+            try:
+                # 必须锁固定位置（第 0 字节）。a+ 打开时指针在末尾，
+                # 直接 locking 会各锁各的尾部字节，两个进程形同没锁。
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+                if not said and on_wait is not None:
+                    said = True
+                    try:
+                        on_wait()
+                    except Exception:
+                        pass
+                time.sleep(poll)
+                continue
+            self.fh = fh
+            try:
+                fh.seek(0)
+                fh.truncate()
+                fh.write("%d %s\n" % (os.getpid(), time.strftime("%Y-%m-%d %H:%M:%S")))
+                fh.flush()
+            except Exception:
+                pass
+            return True
+
+    def release(self):
+        import msvcrt
+        if not self.fh:
+            return
+        try:
+            self.fh.seek(0)
+            msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
+        except Exception:
+            pass
+        try:
+            self.fh.close()
+        except Exception:
+            pass
+        self.fh = None
+
+
 WBDIR = os.environ.get("QW_ASK_DIR", r"D:\Tools\qw-office")
 if WBDIR not in sys.path:
     sys.path.insert(0, WBDIR)
@@ -962,6 +1028,9 @@ class LocalAcp:
             })
 
         def worker():
+            # 同一个应用加两个机器人时，窗口只能一轮一轮来（跨进程锁）
+            wl = WindowLock()
+            got = wl.acquire(on_wait=lambda: emit("（千问办公窗口正被另一个机器人占用，这条排队等它跑完…）\n\n"))
             self.active += 1
             try:
                 try:
@@ -977,6 +1046,8 @@ class LocalAcp:
                     self.reply(rid, {"stopReason": "end_turn"})
             finally:
                 self.active -= 1
+                if got:
+                    wl.release()
 
         threading.Thread(target=worker, daemon=True).start()
 
