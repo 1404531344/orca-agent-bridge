@@ -413,9 +413,8 @@ def _clean_room_wrap(text: str) -> str:
     和 `Original human instruction (room message ...):`。原来的剥离只认
     `[Orca: ...]` 前缀，这段会原样送进应用，它接不住话，群里就「都停下来了」。
 
-    12-07 追加：Orca 还会塞一段英文群规则（"You are responding in the shared
-    group ..."）。它只是给模型的说明，但模型会把它连同群历史整段复述进回答，
-    群里每条回复都顶着一大串——这里直接按行删掉。
+    12-07：Orca 还会塞一段英文群规则（"You are responding in the shared
+    group ..."）。它带着 @ 派活的规则，用户明确要求保留，不清洗。
     群历史只保留最近 12 条、每条截到 2500 字，并写明「只是背景，不要复述」。
     """
     t = text or ""
@@ -451,9 +450,6 @@ def _clean_room_wrap(text: str) -> str:
     t = _ROOM_RE.sub(_repl, t)
     t = re.sub(r"</?quoted_room_history>", "", t)
     t = _ORIG_ROOM_RE.sub("", t)
-    # Orca 的英文群规则：整行删掉，别让它跟着进回答
-    t = "\n".join(l for l in t.splitlines()
-                  if not l.lstrip().startswith("You are responding in the shared group"))
     return t.strip()
 
 
