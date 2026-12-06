@@ -118,16 +118,38 @@ def restore_doubao_window():
         from ctypes import wintypes
 
         u32 = ctypes.windll.user32
+        k32 = ctypes.windll.kernel32
         hits = []
+
+        def _owner_exe(hwnd) -> str:
+            """窗口属主的 exe 名（小写）。标题里带「豆包」的可能是 Edge/GitHub 页面，
+            必须按进程判定，否则会把浏览器还原、豆包本体仍留在最小化里。"""
+            pid = wintypes.DWORD(0)
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if not pid.value:
+                return ""
+            h = k32.OpenProcess(0x1000, False, pid.value)  # QUERY_LIMITED_INFORMATION
+            if not h:
+                return ""
+            try:
+                size = wintypes.DWORD(1024)
+                buf = ctypes.create_unicode_buffer(size.value)
+                if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                    return os.path.basename(buf.value).lower()
+                return ""
+            finally:
+                k32.CloseHandle(h)
 
         @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         def _cb(hwnd, _lparam):
             n = u32.GetWindowTextLengthW(hwnd)
-            if n:
-                buf = ctypes.create_unicode_buffer(n + 1)
-                u32.GetWindowTextW(hwnd, buf, n + 1)
-                if "豆包" in buf.value:
-                    hits.append((hwnd, buf.value))
+            if not n:
+                return True
+            buf = ctypes.create_unicode_buffer(n + 1)
+            u32.GetWindowTextW(hwnd, buf, n + 1)
+            exe = _owner_exe(hwnd)
+            if exe.startswith("doubao") or "豆包" in exe:
+                hits.append((hwnd, buf.value))
             return True
 
         u32.EnumWindows(_cb, 0)

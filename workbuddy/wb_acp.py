@@ -437,6 +437,23 @@ class LocalAcp:
             self.reply(rid, {"stopReason": "end_turn"})
             return
 
+        # Orca 的开机系统块不是用户提问：剥掉；剥完为空就本地回一句，别让 WorkBuddy 答"你好"
+        if question.startswith("[Orca:") or question.startswith("[Your SOUL.md"):
+            cut = question.rfind("]")
+            rest = question[cut + 1:].strip() if cut != -1 else ""
+            if rest:
+                question = rest
+            else:
+                sess["first"] = True
+                self.notify("session/update", {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "agent_message_chunk",
+                               "content": {"type": "text", "text": "（已收到开机设定，等你的消息。）"}},
+                })
+                self.reply(rid, {"stopReason": "end_turn"})
+                log("只有系统块，本地回一句，不打扰 WorkBuddy")
+                return
+
         first = sess["first"]
         sess["first"] = False
         sys_prompt = (sess.get("system_prompt") or "").strip()

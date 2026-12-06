@@ -32,6 +32,59 @@ SEL_ANSWER = ".cr-markdown"          # 回复正文（markdown 容器）
 SEL_DONE = ".conversation-finished-footer"  # 只有答完才渲染
 
 
+def restore_app_window():
+    """WorkBuddy 最小化时 Chromium 停止渲染：Slate 收不到输入、发送按钮永远 disabled，
+    上层只会看到「一直在生成」。按**属主进程**判定，别拿标题匹配 —— 浏览器里一个带
+    「WorkBuddy」字样的标签页也会被误还原（12-06 踩过：还原了 Edge，豆包本体还躺着）。
+    """
+    if sys.platform != "win32":
+        return []
+    try:
+        import ctypes
+        import os
+        from ctypes import wintypes
+
+        u32 = ctypes.windll.user32
+        k32 = ctypes.windll.kernel32
+        hits = []
+
+        def _owner_exe(hwnd):
+            pid = wintypes.DWORD(0)
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if not pid.value:
+                return ""
+            h = k32.OpenProcess(0x1000, False, pid.value)
+            if not h:
+                return ""
+            try:
+                size = wintypes.DWORD(1024)
+                buf = ctypes.create_unicode_buffer(size.value)
+                if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                    return os.path.basename(buf.value).lower()
+                return ""
+            finally:
+                k32.CloseHandle(h)
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _cb(hwnd, _lparam):
+            if not u32.GetWindowTextLengthW(hwnd):
+                return True
+            exe = _owner_exe(hwnd)
+            if exe.startswith("workbuddy") or "codebuddy" in exe:
+                hits.append(hwnd)
+            return True
+
+        u32.EnumWindows(_cb, 0)
+        restored = []
+        for hwnd in hits:
+            if u32.IsIconic(hwnd):
+                u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                restored.append(hwnd)
+        return restored
+    except Exception:
+        return []
+
+
 class Cdp:
     def __init__(self, port=9223):
         self.port = port
@@ -106,6 +159,10 @@ class Cdp:
         只要各调一次，代价极低。"""
         if getattr(self, "_awake", False):
             return
+        try:
+            restore_app_window()
+        except Exception:
+            pass
         for method, params in (("Page.bringToFront", {}),
                                ("Emulation.setFocusEmulationEnabled", {"enabled": True})):
             try:

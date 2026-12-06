@@ -35,8 +35,12 @@ CODEBUDDY_LEGACY_MARK = "CodeBuddy lists its models only inside a session"
 
 DOUBAO_MODEL_OLD = "modelDiscovery:{kind:`unavailable`,reason:`豆包不提供模型列表`}"
 DOUBAO_MODEL_NEW = "modelDiscovery:{kind:`session`,listingNamesConfiguredModel:!1}"
-INSTR = ("instructions:{launch:async({text:e})=>({sessionMeta:{doubao:{systemPrompt:e}}},"
-         "takesSessionMeta:()=>!0})},")
+# 结构必须和 Orca 自带条目一致：QM 把 launch 包成 {eachStart, launch}；
+# launch 返回的对象里 sessionMeta 与 takesSessionMeta 是并列的两个属性。
+# 旧写法把 takesSessionMeta 写进了括号表达式，语法不成立（node --check 报 Unexpected token ':'）；
+# 而去掉这段，带常驻设定（SOUL）的 bot 会被 Orca 判为「无法接收常驻设定」而不启动。
+INSTR = ("instructions:QM(async({text:e})=>({sessionMeta:{doubao:{systemPrompt:e}},"
+         "takesSessionMeta:()=>!0})),")
 
 # unpacked renderer 补丁：(说明, old, new)
 RENDERER_PATCHES = [
@@ -100,7 +104,14 @@ def write_text(path, text, stamp):
 def node_check(path):
     node = os.environ.get("NODE_EXE") or "node"
     try:
-        r = subprocess.run([node, "--check", path], capture_output=True, text=True, timeout=120)
+        # 渲染层资源是 ESM，node --check 会按 .js 当 CJS 误报；
+        # 复制成 .mjs 再校验，避免把好补丁回滚掉。
+        import shutil as _sh, tempfile as _tf
+        tmpdir = _tf.mkdtemp(prefix="orcachk_")
+        tmp = os.path.join(tmpdir, "check.mjs")
+        _sh.copy2(path, tmp)
+        r = subprocess.run([node, "--check", tmp], capture_output=True, text=True, timeout=120)
+        _sh.rmtree(tmpdir, ignore_errors=True)
         return r.returncode, (r.stderr or "").strip()[:300]
     except FileNotFoundError:
         return None, "node 不可用，跳过语法校验"
