@@ -9,6 +9,8 @@
     Orca 里还没有豆包时，会先自动加入豆包，再加入千问办公。
   * 别的程序：试一下它是否支持 ACP 协议（Orca 和智能体对话用的协议）。
     支持的话可以一键加入 Orca 的智能体下拉框（会先备份，Orca 自动重启；出问题自动还原）。
+  * 「复原…」：每次加入、修复之前都会自动留一份备份（每类只保留最近 2 份，旧的后台自动清理）。
+    选中一份，Orca 就还原成那次操作之前的状态。
 
 命令行（不开窗口）：
     python agent_adder.py --scan              扫描全部
@@ -320,6 +322,12 @@ def run_gui():
 
     root = tk.Tk()
     root.title("orca智能体增加")
+    # 打开工具时顺手在后台清掉攒下来的旧备份（每类只留最近几份）
+    try:
+        import backups
+        backups.rotate_async()
+    except Exception:
+        pass
     root.geometry("1060x620")
     root.option_add("*Font", ("Microsoft YaHei UI", 10))
 
@@ -357,6 +365,55 @@ def run_gui():
     status = tk.StringVar(value="点「扫描」开始。")
     ttk.Label(bottom, textvariable=status).pack(side="left")
 
+    def open_restore():
+        """列出每次操作之前留下的备份，选一个就把 Orca 还原成那时的状态。"""
+        import backups
+        rows = backups.list_backups()
+        if not rows:
+            messagebox.showinfo("复原", "现在没有可用的备份。\n\n每次「加入」「修复」之前都会自动留一份，做过一次操作后这里就会有。", parent=root)
+            return
+        win = tk.Toplevel(root)
+        win.title("复原 Orca")
+        win.transient(root)
+        win.geometry("760x320")
+        ttk.Label(win, padding=(12, 12, 12, 6),
+                  text="每一次「加入」「修复」之前的 Orca 都留了一份。选中一份，Orca 会还原成那时的状态。").pack(fill="x")
+        lb = tk.Listbox(win, font=("Microsoft YaHei UI", 10), activestyle="none")
+        lb.pack(fill="both", expand=True, padx=12)
+        for r in rows:
+            lb.insert("end", "%s    %s" % (r["when"], r["label"] or "（旧备份，没记录是哪次操作）"))
+        lb.selection_set(0)
+        where = tk.StringVar(value=rows[0]["path"])
+        ttk.Label(win, textvariable=where, padding=(12, 6, 12, 6)).pack(fill="x")
+
+        def pick(_e=None):
+            sel = lb.curselection()
+            if sel:
+                where.set(rows[sel[0]]["path"])
+
+        lb.bind("<<ListboxSelect>>", pick)
+
+        def go():
+            sel = lb.curselection()
+            if not sel:
+                return
+            r = rows[sel[0]]
+            if not messagebox.askyesno(
+                    "确认复原",
+                    "将把 Orca 还原成这次操作之前的状态：\n\n%s    %s\n\n"
+                    "Orca 会自动关闭并重启；这次操作之后加入的智能体会从下拉框里消失。\n"
+                    "机器人和聊天记录不受影响。\n\n是否继续？" % (r["when"], r["label"] or "（旧备份）"),
+                    parent=win):
+                return
+            win.destroy()
+            ok, msg = run_orca_tool("复原 Orca", "restore_backup.py", ['"%s"' % r["path"]])
+            status.set(msg or "已在新的命令行窗口中开始复原，完成后点「重新扫描」。")
+
+        bar = ttk.Frame(win, padding=(12, 6, 12, 12))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="复原到选中的状态", command=go).pack(side="right")
+        ttk.Button(bar, text="关闭", command=win.destroy).pack(side="right", padx=8)
+
     def act():
         sel = table.selection()
         if not sel:
@@ -384,6 +441,7 @@ def run_gui():
 
     action_btn = ttk.Button(bottom, text="安装 / 修复 / 加入 Orca", command=act, state="disabled")
     action_btn.pack(side="right")
+    ttk.Button(bottom, text="复原…", command=open_restore).pack(side="left", padx=(12, 0))
 
     rows_by_id = {}
     # 扫描在后台线程跑，结果放进队列，由窗口这边定时取（Tk 的界面只能由主线程操作）。

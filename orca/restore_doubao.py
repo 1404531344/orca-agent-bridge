@@ -110,6 +110,8 @@ def rollback(reason):
     shutil.copytree(os.path.join(BACK, "unpacked_out"), UNP_OUT)
     start_orca()
     say("回滚", "已还原为原版 Orca 并重启；备份目录保留：" + BACK)
+    import backups
+    backups.rotate_async()
     sys.exit(1)
 
 
@@ -137,6 +139,8 @@ os.makedirs(BACK)
 shutil.copy2(ASAR, os.path.join(BACK, "app.asar"))
 shutil.copytree(UNP_OUT, os.path.join(BACK, "unpacked_out"))
 say("1", "已备份 app.asar 与 app.asar.unpacked\\out -> %s" % BACK)
+import backups
+backups.note(BACK, "restore-doubao", "恢复豆包之前")
 
 # ---------------------------------------------------------------- 2 关 Orca
 subprocess.run([PWSH, "-NoProfile", "-Command",
@@ -240,4 +244,5 @@ say("6", "Orca 进程数 %d；bootstrap-fatal %d -> %d" % (n, fatal0, fatal1))
 if n == 0 or fatal1 > fatal0:
     rollback("Orca 启动后没有进程或出现新的启动致命错误")
 
-say("完成", "豆包已恢复。原版备份保留在 %s（确认没问题后可删）" % BACK)
+say("完成", "豆包已恢复。想撤销时在桌面工具「orca智能体增加」里点「复原」。添加前的备份：" + BACK)
+backups.rotate_async()

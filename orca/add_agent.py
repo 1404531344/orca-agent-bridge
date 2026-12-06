@@ -39,6 +39,8 @@ KNOWN = {
     "qwenwork": {"label": "千问办公", "home": "https://qwenwork.cn"},
 }
 
+import backups  # noqa: E402  同目录：备份的登记、自动清理、复原
+
 
 def say(tag, msg):
     print("[%s] %s" % (tag, msg))
@@ -246,6 +248,7 @@ def main():
         say("回滚", "已还原 app.asar、解包目录和打包工作副本")
         start_orca()
         say("回滚", "已还原为添加前的 Orca 并重启；备份目录保留：" + back)
+        backups.rotate_async()
         sys.exit(1)
 
     # 1 备份
@@ -257,6 +260,7 @@ def main():
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copy2(os.path.join(PACKED, rel.replace("/", os.sep)), dst)
     say("备份", "app.asar、解包目录、打包工作副本已备份 -> %s" % back)
+    backups.note(back, "add", "加入「%s」之前" % a.label, a.id)
 
     # 2 关 Orca
     subprocess.run([PWSH, "-NoProfile", "-Command",
@@ -328,7 +332,8 @@ def main():
 
     save_registry(load_registry(), a.id, {"label": a.label, "home": a.home, "command": a.command,
                                           "args": json.loads(a.args), "added": time.strftime("%Y-%m-%d %H:%M")})
-    say("完成", "「%s」已加入 Orca 下拉框。添加前的备份保留在 %s（确认没问题后可删）" % (a.label, back))
+    say("完成", "「%s」已加入 Orca 下拉框。想撤销时在桌面工具「orca智能体增加」里点「复原」。添加前的备份：%s" % (a.label, back))
+    backups.rotate_async()
     return 0
 
 

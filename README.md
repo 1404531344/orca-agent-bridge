@@ -19,7 +19,7 @@ Orca  ──stdio ndJSON(ACP)──▶  *_acp.py  ──CDP(127.0.0.1)──▶ 
 | `doubao/` | 豆包桥：ACP 服务、CDP 问答器、模型切换器、C# stdio 垫片 |
 | `workbuddy/` | WorkBuddy 桥：ACP 服务（本地 CDP 模式 + 旧 HTTP 网关模式）、CDP 问答器、模型切换器 |
 | `qwenwork/` | 千问办公桥：ACP 服务、CDP 问答器、C# stdio 垫片、给快捷方式加调试端口的脚本 |
-| `orca/` | 给 Orca 打补丁用的一组脚本（重打包 asar、修 unpacked 头、各功能补丁；`add_agent.py` 负责把 Orca 名单里没有的智能体加进下拉框） |
+| `orca/` | Orca 侧的一组脚本。`agent_adder.py` 是桌面工具「orca智能体增加」（扫描、安装、加入、复原），`backups.py` 管备份的自动清理和复原，`restore_chain.py` / `add_agent.py` / `inject_agent.py` 负责把智能体加进 Orca，其余是解包、打补丁、重打包 |
 | `docs/` | 架构说明与踩坑记录 |
 
 ## 三个桥的能力对照
@@ -34,7 +34,11 @@ Orca  ──stdio ndJSON(ACP)──▶  *_acp.py  ──CDP(127.0.0.1)──▶ 
 | 权限模式 | 每次询问 / 完全访问 | 每次询问 / 完全访问 | 每次询问 / 完全访问 |
 | 没带调试端口时 | 手动用带端口的脚本启动 | 直接启动即可 | 桥自动关掉重开；快捷方式可改成自带端口 |
 
-## 安装（一条命令）
+## 安装
+
+分两步：第 1 步装桥接程序（一条命令），第 2 步用桌面工具把智能体加进 Orca。
+
+### 第 1 步：安装桥接和垫片（一条命令）
 
 在 **CMD 或 PowerShell** 里都行，也可以直接双击 `install.cmd`：
 
@@ -75,27 +79,41 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 
 补丁是按**内容特征**定位的，不依赖 Orca 文件名里的哈希，所以 Orca 小版本升级后直接重跑即可；大版本若改写了锚点，脚本会报 `[FAIL]` 且**不动** Orca，不会留下半截状态。
 
-> **Orca 重装或升级后智能体列表里没有「豆包」**：`install.ps1` 只调整已经存在的豆包条目，不负责从无到有注入。最省事的做法是打开桌面工具「orca智能体增加」，选中豆包点「安装 / 修复 / 加入 Orca」：它会按需重新解包，再备份原版、注入豆包、校验、重打包、重启，任何一步失败自动还原。它背后是 `orca\restore_chain.py`（部署在 `D:\Tools\orca\`）。`install.ps1` 目前还没有接入这一步。
+> **Orca 重装或升级后智能体列表里没有「豆包」**：打开桌面工具「orca智能体增加」，选中豆包点「安装 / 修复 / 加入 Orca」即可（见第 2 步）。`install.ps1` 只调整已经存在的豆包条目，不负责从无到有注入。
 
-### 桌面工具「orca智能体增加」
+### 第 2 步：把智能体加进 Orca —— 桌面工具「orca智能体增加」
 
-`orca\agent_adder.py` 是一个不依赖 Orca 界面的小窗口。桌面上的「orca智能体增加」快捷方式指向它（用 `pythonw.exe` 启动，需要 Python 3 自带的 tkinter）。
+桥接装好以后，智能体出现在 Orca 下拉框里、Orca 重装或升级后把它们找回来、出了问题复原，都只用这一个工具，不需要再敲命令。
 
-| 操作 | 结果 |
+**打开方式**：双击桌面上的「orca智能体增加」。桌面上没有这个图标时，在仓库目录里执行一次下面的命令就会创建（需要 Python 3，安装时勾选 tcl/tk）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\orca\make_desktop_shortcut.ps1
+```
+
+也可以不开窗口，直接在命令行里扫描：`python orca\agent_adder.py --scan`。
+
+| 在工具里做什么 | 结果 |
 | --- | --- |
 | 路径留空，点「扫描」 | 列出 Orca 自带的 19 个智能体和豆包、WorkBuddy、千问办公的状态 |
-| 选中「未安装」且说明里写着「可自动安装」的一项，点「安装 / 修复 / 加入 Orca」 | 确认后在命令行窗口里执行 `npm install -g <包名>@latest`，需要电脑上有 Node.js |
-| 豆包显示「下拉框里没有」，点「安装 / 修复 / 加入 Orca」 | 运行 `restore_chain.py`（工作副本不对时先重新解包，再恢复豆包），Orca 会自动重启 |
-| 千问办公显示「下拉框里没有」，而 Orca 里还没有豆包，点同一个按钮 | 先自动加入豆包，再加入千问办公，Orca 会重启两次 |
-| 千问办公显示「下拉框里没有」，点「安装 / 修复 / 加入 Orca」 | 运行 `add_agent.py` 把千问办公登记进下拉框，Orca 会自动重启 |
+| 选中「未安装」且说明里写着「可自动安装」的一项，点「安装 / 修复 / 加入 Orca」 | 确认后执行 `npm install -g <包名>@latest`，需要电脑上有 Node.js |
+| 豆包显示「下拉框里没有」，点「安装 / 修复 / 加入 Orca」 | 自动按需重新解包，再恢复豆包，Orca 会自动重启 |
+| 千问办公显示「下拉框里没有」，点「安装 / 修复 / 加入 Orca」 | 把千问办公登记进下拉框；Orca 里还没有豆包时会先自动加入豆包（Orca 重启两次） |
 | 填一个程序的路径再扫描 | 认得出 Orca 自带的智能体和豆包、WorkBuddy、千问办公；别的程序会试一次 ACP 握手 |
 | 扫描结果显示「支持 ACP，未加入 Orca」，点「安装 / 修复 / 加入 Orca」 | 确认后把它加进下拉框，Orca 会自动重启。「启动参数」默认 `--acp`，「显示名」不填就用文件名 |
+| 点「复原…」，选中一份，点「复原到选中的状态」 | Orca 还原成那次操作之前的状态并自动重启，见下一节 |
 
 **能把 Orca 名单里没有的智能体加进去，但有一个条件**：这个程序本身必须支持 ACP 协议，工具靠握手来判断。握手成功的可以加；握手失败的会显示「无法识别」。像千问办公这种需要靠调试端口操作界面的桌面应用没法通用添加，每一个都要单独写桥。
 
 安装用的包名取自 Orca 程序文件里的更新表。Claude、Cursor、Antigravity、Goose、Hermes、Factory Droid、Cline、Devin 这 8 个 Orca 没有给出安装命令，工具只报告状态。
 
-撤销一次添加：`python D:\Tools\orca\add_agent.py --undo <备份目录> --undo-id <id>`（备份目录在添加时会打印出来）。
+#### 备份和复原
+
+每次「加入」「修复」之前，工具都会先把 Orca 当时的状态存成一个备份，放在 `D:\Tools\orca\` 下（`agent-backup-<时间>`、`restore-backup-<时间>`）。任何一步出错，脚本会自动还原，不会留下改了一半的 Orca。
+
+- **复原**：在工具里点「复原…」，列表里是每一次操作之前的状态（新的在前，并注明是「加入某个智能体之前」还是「恢复豆包之前」）。选中一份确认即可。复原会关掉并重启 Orca，之后加入的智能体会从下拉框里消失，机器人和聊天记录不受影响。
+- **备份不会越攒越多**：每类备份只保留最近 2 份，更早的在操作结束后后台自动删除，不用手动清理。Orca 目录下每次操作留下的主程序包备份、程序文件旁边的 `.bak-*` 副本同理（保留最早的一份和最近 2 份）。**最早的那一份是没有打过补丁的原版，永远保留**，所以随时能回到原版。
+- 等价的命令行：`python D:\Tools\orca\backups.py --list` 列出备份，`python D:\Tools\orca\backups.py --restore <备份目录>` 复原。
 
 **还没有做的**：在 Orca 的「新建 bot」窗口里加「手动添加」按钮（已决定不做）。
 
@@ -197,7 +215,7 @@ python tools\smoke_bridge.py --bridge workbuddy
 python tools\verify_inject_doubao.py       # 注入脚本重跑后与线上文件逐字节比对（需要原版备份）
 ```
 
-`smoke_bridge.py` 走的是 ACP 协议，和 Orca 发消息是同一条路；它会占用豆包窗口并在豆包里新建任务。桥会把每条请求的原文存到各自目录的 `prompts\` 下（默认保留最近 300 条），排查「答非所问」时先看那里。
+`smoke_bridge.py` 走的是 ACP 协议，和 Orca 发消息是同一条路；它会真的向智能体发一句话，问豆包时用的是桥自己的专用窗口（豆包里会多出一个小窗口，不影响你正在用的那个）。桥会把每条请求的原文存到各自目录的 `prompts\` 下（默认保留最近 300 条），排查「答非所问」时先看那里。
 
 `orca/` 里的脚本默认按 `%LOCALAPPDATA%\Programs\orca` 和 `D:\Tools\orca\asar_packed` 布局写，换机器改顶部常量或直接用 `install.ps1`。
 
