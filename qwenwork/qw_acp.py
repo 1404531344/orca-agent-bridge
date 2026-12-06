@@ -36,7 +36,7 @@ LOG_FILE = os.environ.get("QW_BRIDGE_LOG", os.path.join(HERE, "bridge.log"))
 
 # 群聊回复要短：Orca 群里每个 bot 都能看到彼此的发言，把验证细节、命令、
 # 大表格全倒进聊天框，别的 bot 读起来是噪声，长文本过桥也容易卡/被截。
-REPLY_RULE = os.environ.get("QW_REPLY_RULE", "1") not in ("0", "off", "false", "no")
+REPLY_RULE = os.environ.get("QW_REPLY_RULE", "0") not in ("0", "off", "false", "no")
 REPLY_LIMIT = int(os.environ.get("QW_REPLY_LIMIT", "1200"))
 REPLY_RULE_TEXT = (
     "\n\n【群聊回复要求】你在群里，别把过程倒进聊天框。"
@@ -621,11 +621,12 @@ def _clean_room_wrap(text: str) -> str:
     和 `Original human instruction (room message ...):`。原来的剥离只认
     `[Orca: ...]` 前缀，这段会原样送进应用，它接不住话，群里就「都停下来了」。
 
-    12-07：Orca 还会塞一段英文群规则（"You are responding in the shared
-    group ..."）。它带着 @ 派活的规则，用户明确要求保留，不清洗。
-    群历史只保留最近 12 条、每条截到 2500 字，并写明「只是背景，不要复述」。
+    12-07：群历史只保留与自己相关的 —— 自己的发言、以及提到自己名字（含 @）
+    的发言，其余丢掉。否则每轮都要背着别人几十条对话进应用，又长又容易被复述。
     """
     t = text or ""
+    _m = re.search(r'as "([^"]+)"', t)
+    me = _m.group(1) if _m else ""
 
     def _repl(m):
         raw = (m.group(1) or "").strip()
@@ -640,16 +641,20 @@ def _clean_room_wrap(text: str) -> str:
             if not isinstance(it, dict):
                 continue
             au = it.get("author") or {}
+            is_me = bool(me) and au.get("name") == me
             if au.get("kind") == "owner":
                 name = "主人"
             else:
                 name = au.get("name") or au.get("id") or "群成员"
             body = (it.get("text") or "").strip()
-            if body:
-                lines.append("%s：%s" % (name, body))
+            if not body:
+                continue
+            if me and not is_me and me not in body:
+                continue
+            lines.append("%s：%s" % (name, body))
         if not lines:
-            return "\n"
-        return "\n【群里最近的发言，按时间顺序】\n" + "\n\n".join(lines) + "\n\n"
+            return "\n（群里最近没有与你相关的发言）\n"
+        return "\n【群里最近与你相关的发言】\n" + "\n\n".join(lines) + "\n\n"
 
     t = _ROOM_RE.sub(_repl, t)
     t = re.sub(r"</?quoted_room_history>", "", t)
