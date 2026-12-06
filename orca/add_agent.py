@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 """add_agent.py — 把一个 Orca 名单里没有的智能体加进下拉框，并重启 Orca。
 
-新条目自动接在名单里最后一个自定义智能体后面（从 Orca 主程序里读出来，
-它的显示名和主页从 custom-agents.json 里查）。
+每个后加的智能体都是独立的一项：Orca 里还没有别的后加智能体时，它就是第一个；
+已有的时候，它接在名单里最后一个的后面。都不依赖豆包。
+（要加的正好是豆包、而且它是第一个时，改走 restore_doubao.py 那条路。）
 
-步骤：前置检查 -> 备份 -> 关 Orca -> inject_agent.py -> 语法校验 -> 重打包
-      -> 修整解包头 -> 校验 asar -> 重启 Orca -> 观察进程与启动错误。
+步骤：前置检查 -> （解包副本和 Orca 不一致时重新解包）-> 备份 -> 关 Orca -> inject_agent.py
+      -> 语法校验 -> 重打包 -> 修整解包头 -> 校验 asar -> 重启 Orca -> 观察进程与启动错误。
 任何一步不过：还原备份、重启 Orca、退出 1。
 
     python add_agent.py --id myagent --label 我的智能体 --command D:\\path\\myagent.exe
@@ -98,19 +99,36 @@ def one(pattern):
     return hits[0] if len(hits) == 1 else None
 
 
-def last_custom(main_text):
-    """名单里最后一个自定义智能体：(条目名, id)。没有则 (None, None)。"""
-    m = re.search(r"var Ubr=\[[\s\S]*?(\w+AgentSpecOrca)\];", main_text)
+def chain_of(main_text):
+    """Orca 名单里已有的后加智能体，按名单顺序：[id]。没有则 []。"""
+    m = re.search(r"var Ubr=\[[\s\S]*?\];", main_text)
     if not m:
-        return None, None
-    name = m.group(1)
-    spec = re.search(re.escape(name) + r"=\{agent:[`\"]([\w\-]+)[`\"]", main_text)
-    return name, (spec.group(1) if spec else None)
+        return []
+    out = []
+    for name in re.findall(r"(\w+AgentSpecOrca)", m.group(0)):
+        spec = re.search(re.escape(name) + r"=\{agent:[`\"]([\w\-]+)[`\"]", main_text)
+        if spec:
+            out.append(spec.group(1))
+    return out
+
+
+def installed_ids():
+    """已安装的 Orca（app.asar）里有哪些后加智能体。读不到时返回 None。"""
+    try:
+        with open(ASAR, "rb") as fh:
+            blob = fh.read()
+    except OSError:
+        return None
+    ids = set(KNOWN) | set(load_registry().get("agents", {}))
+    return {i for i in ids if (spec_name(i) + "={agent:`" + i + "`").encode() in blob}
+
+
+def spec_name(agent_id):
+    return re.sub(r"[^A-Za-z0-9]", "", agent_id)[:1].upper() + re.sub(r"[^A-Za-z0-9]", "", agent_id)[1:] + "AgentSpecOrca"
 
 
 def is_registered(main_text, agent_id):
-    name = re.sub(r"[^A-Za-z0-9]", "", agent_id)[:1].upper() + re.sub(r"[^A-Za-z0-9]", "", agent_id)[1:] + "AgentSpecOrca"
-    return re.search(re.escape(name) + r"=\{agent:", main_text) is not None
+    return re.search(re.escape(spec_name(agent_id)) + r"=\{agent:", main_text) is not None
 
 
 def load_registry():
@@ -183,8 +201,8 @@ def undo(back, agent_id):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--id")
-    ap.add_argument("--label")
-    ap.add_argument("--command")
+    ap.add_argument("--label", default="")
+    ap.add_argument("--command", default="")
     ap.add_argument("--args", default='["--acp"]')
     ap.add_argument("--home", default="")
     ap.add_argument("--icon", default="")
@@ -194,25 +212,47 @@ def main():
     a = ap.parse_args()
     if a.undo:
         return undo(a.undo, a.undo_id)
-    if not (a.id and a.label and a.command):
-        ap.error("添加时需要 --id、--label、--command")
+    if not a.id:
+        ap.error("添加时需要 --id（加豆包时其余参数可以不填）")
 
     main_path = one(os.path.join(PACKED, "out", "main", "chunks", "main-startup-*.js"))
     lazy = one(os.path.join(PACKED, "out", "main", "chunks", "main-lazy-misc-*.js"))
     if not main_path or not lazy:
         say("前置", "找不到解包目录里的主进程文件（%s）。需要先解包 Orca（extract_asar.py）。" % PACKED)
         return 2
+    # 解包副本必须和已安装的 Orca 一致，否则按旧副本改出来的东西会把 Orca 里已有的智能体弄丢
+    have = installed_ids()
+    if have is not None and set(chain_of(read(main_path))) != have:
+        say("前置", "解包副本和已安装的 Orca 不一致，重新解包。")
+        if a.dry_run:
+            return 2
+        if subprocess.run([sys.executable, os.path.join(HERE, "extract_asar.py")]).returncode != 0:
+            say("前置", "重新解包没有成功，Orca 没有被改动。")
+            return 2
     text = read(main_path)
     if is_registered(text, a.id):
         say("前置", "「%s」已经在 Orca 名单里，不用重复添加。" % a.id)
         return 0
-    prev_name, prev = last_custom(text)
-    if not prev:
-        say("前置", "Orca 里还没有任何自定义智能体。请先运行 restore_doubao.py 加入豆包，再添加别的。")
-        return 2
-    info = dict(KNOWN.get(prev, {}), **load_registry().get("agents", {}).get(prev, {}))
-    prev_label, prev_home = info.get("label", prev), info.get("home", "")
-    say("前置", "新条目「%s」将接在「%s」（%s）后面" % (a.label, prev_label, prev))
+    chain = chain_of(text)
+    if a.id == "doubao":
+        a.label, a.command = a.label or KNOWN["doubao"]["label"], a.command or "doubao"
+        a.home = a.home or KNOWN["doubao"]["home"]
+        a.icon = a.icon or os.path.join(os.path.dirname(HERE), "doubao-agent", "doubao_icon_datauri.txt")
+        if not chain:
+            # 豆包是第一个：走原来那条已经反复验证过的路（inject_doubao + patch_orca）
+            if a.dry_run:
+                say("前置", "豆包将是 Orca 里的第一个后加智能体（由 restore_doubao.py 加入）")
+                return 0
+            return subprocess.run([sys.executable, os.path.join(HERE, "restore_chain.py")]).returncode
+    reg = load_registry().get("agents", {})
+    chain_info = []
+    for i in chain:
+        info = dict(KNOWN.get(i, {}), **reg.get(i, {}))
+        chain_info.append({"id": i, "label": info.get("label", i), "cmd": info.get("command") or i,
+                           "home": info.get("home") or ""})
+    say("前置", "名单里已有的后加智能体：%s；「%s」%s" % (
+        "、".join(c["label"] for c in chain_info) or "无", a.label,
+        "接在「%s」后面" % chain_info[-1]["label"] if chain_info else "将是第一个（不依赖豆包）"))
     if not command_exists(a.command):
         say("前置", "找不到要登记的程序：%s" % a.command)
         return 2
@@ -224,8 +264,9 @@ def main():
             say("前置", "已安装的 Orca 比解包副本新（可能升级过），停止")
             return 2
 
-    cmd = [sys.executable, os.path.join(HERE, "inject_agent.py"), "--after", prev,
-           "--after-label", prev_label, "--after-home", prev_home, "--id", a.id, "--label", a.label,
+    cmd = [sys.executable, os.path.join(HERE, "inject_agent.py"), "--chain-json",
+           json.dumps(chain_info, ensure_ascii=False),
+           "--id", a.id, "--label", a.label,
            "--command", a.command, "--args", a.args, "--home", a.home or "", "--icon", a.icon or "",
            "--packed", PACKED, "--unpacked", UNP_OUT]
     if a.dry_run:
@@ -273,14 +314,16 @@ def main():
     # 3 登记
     t0 = time.time()
     rc, _ = run("登记 " + a.id, cmd)
-    # 新条目要登记上，名单里上一个条目和新条目也都要在
-    # （曾经出过把名单末尾的上一个条目换成新条目、导致豆包从名单里掉掉的错）
-    roster = re.search(r"var Ubr=\[[\s\S]*?\];", read(main_path))
-    names = [re.sub(r"[^A-Za-z0-9]", "", x)[:1].upper() + re.sub(r"[^A-Za-z0-9]", "", x)[1:]
-             for x in (prev, a.id)]
-    in_roster = [bool(roster) and (n + "AgentSpecOrca" in roster.group(0)) for n in names]
-    if rc != 0 or not is_registered(read(main_path), a.id) or not all(in_roster):
-        rollback("登记未完成（新条目没登记上，或名单里缺少它或上一个条目「%s」：%s）" % (prev, in_roster))
+    if rc == 0 and a.id == "doubao":
+        # 豆包接在别的后面加入时，条目行为的调整和 WorkBuddy 显示名仍由 patch_orca.py 负责（已做过的不重复做）
+        rc2, _ = run("调整豆包条目", [sys.executable, os.path.join(HERE, "patch_orca.py"), "--packed-dir", PACKED])
+        rc = rc or rc2
+    # 新条目要登记上，名单里原有的后加智能体也都要还在
+    # （曾经出过把名单末尾的上一个条目换成新条目、导致上一个条目从名单里掉掉的错）
+    after = chain_of(read(main_path))
+    kept = after == chain + [a.id]
+    if rc != 0 or not is_registered(read(main_path), a.id) or not kept:
+        rollback("登记未完成（新条目没登记上，或名单变了：%s -> %s）" % (chain, after))
 
     # 4 校验
     bad = []

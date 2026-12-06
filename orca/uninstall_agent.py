@@ -5,8 +5,9 @@ Orca 的名单是直接写在程序文件里的，「去掉一个」没有稳妥
 
     1. 把 Orca 现在的状态备份一份（想反悔时在桌面工具的「复原…」里能找回）
     2. 回到原版 Orca（没有任何后加的智能体）
-    3. 自动把其余的智能体重新加回来：先加豆包，再按登记的顺序加别的
+    3. 自动把其余的智能体重新加回来（按原来在名单里的顺序）
 
+每个后加的智能体都是独立的一项：去掉哪一个，其余的照常保留。
 每加一个 Orca 会重启一次。任何一步失败都会停下并说明做到哪一步，用「复原…」还原即可。
 
     python uninstall_agent.py --id qwenwork
@@ -86,16 +87,16 @@ def main():
     if not in_orca(aid):
         say("卸载", "「%s」不在 Orca 的下拉框里，不用卸载。" % name)
         return 0
-    # 其余还在 Orca 里的后加智能体：豆包排最前（别的都接在它后面），其余按登记顺序
-    others = [i for i in ["doubao"] + [k for k in registry() if k != "doubao"] if i != aid and in_orca(i)]
-    if aid == "doubao" and others:
-        say("卸载", "「%s」接在豆包后面，不能只卸载豆包。要先把它们卸载，或者用「回到原版 Orca」一次全去掉。"
-            % names(others))
-        return 2
-    minutes = 1 + 2 * len(others)
-    infos = {i: info_of(i) for i in others}     # 回到原版后登记表会被清空，先把信息记下来
+    # 其余还在 Orca 里的后加智能体，按它们在 Orca 名单里的先后顺序（重新加入后下拉框里的顺序不变）
+    with open(backups.ASAR, "rb") as fh:
+        blob = fh.read()
+    def pos(i):
+        return blob.find(("AgentSpecOrca={agent:`%s`" % i).encode())
+    others = sorted(dict.fromkeys(i for i in list(KNOWN) + list(registry()) if i != aid and in_orca(i)), key=pos)
+    minutes = 1 + len(others)
+    infos = {i: info_of(i) for i in others}      # 回到原版后登记表会被清空，先把信息记下来
     names = lambda ids: "、".join(infos[i]["label"] for i in ids) or "无"  # noqa: E731
-    say("卸载", "将把「%s」从 Orca 的下拉框里去掉。做法：回到原版 Orca，再自动重新加入其余的智能体（%s）。"
+    say("卸载", "将把「%s」从 Orca 的下拉框里去掉。做法：回到原版 Orca，再自动重新加入其余的智能体（%s），它们各自独立、互不影响。"
         % (name, names(others)))
     say("卸载", "Orca 会自动重启 %d 次，大约需要 %d 分钟。请让 Orca 开着，不要手动关闭这个窗口。"
         % (1 + len(others), minutes))
@@ -119,13 +120,13 @@ def main():
     for i in others:
         inf = infos[i]
         if i == "doubao":
-            rc = run("重新加入豆包", [py, os.path.join(HERE, "restore_chain.py")])
+            more = ["--id", "doubao"]          # 显示名、主页、图标用脚本里的默认值
         else:
             more = ["--id", i, "--label", inf["label"], "--command", inf["command"],
                     "--args", json.dumps(inf["args"], ensure_ascii=False), "--home", inf.get("home") or ""]
             if inf.get("icon") and os.path.exists(inf["icon"]):
                 more += ["--icon", inf["icon"]]
-            rc = run("重新加入「%s」" % inf["label"], [py, os.path.join(HERE, "add_agent.py")] + more)
+        rc = run("重新加入「%s」" % inf["label"], [py, os.path.join(HERE, "add_agent.py")] + more)
         if rc != 0 or not in_orca(i):
             say("卸载", "重新加入「%s」时没有成功，已停下。已经加回去的：%s。"
                 "想要全部恢复，请在桌面工具里用「复原…」还原到「卸载「%s」之前」。"
@@ -133,7 +134,7 @@ def main():
             return 1
 
     say("完成", "「%s」已从 Orca 的下拉框里去掉；现在下拉框里的后加智能体：%s。" % (name, names(others)))
-    say("完成", "如果又想要它，在桌面工具里扫描后选中它，点「安装 / 修复 / 加入 Orca」即可。")
+    say("完成", "如果又想要它，在桌面工具里选中它，点「加入 / 卸载」即可。")
     backups.rotate_async()
     return 0
 
