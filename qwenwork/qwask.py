@@ -10,6 +10,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 import time
 
@@ -245,6 +246,41 @@ class Cdp:
         return r or "none"
 
 
+# 结尾像没写完时，最多再等千问办公这么久（秒）；超过就按完成处理，不会一直等下去
+CUT_WAIT = int(os.environ.get("QW_CUT_WAIT", "45"))
+
+
+def looks_done(text):
+    """粗看结尾像不像说完了（只看最后几个字符，不求准确）。"""
+    t = (text or "").rstrip()
+    if not t:
+        return False
+    if t.count("```") % 2 == 1:          # 代码块没闭合
+        return False
+    if t[-1] in "，、：,:（(【[—-" or t[-1] in ",:(-":
+        return False
+    if re.search(r"(接下来|下面|下一步|继续|如下|然后)[:：]?$", t[-20:]):
+        return False
+    return True
+
+
+def looks_cut(text):
+    """结尾像不像「写到一半」。收尾信号出现后，像的话再等一会儿（有上限）。
+
+    12-06 豆包桥实测过：任务模式下应用分几段写，每段结束都会短暂显示「已结束」，
+    只读到 124 字（结尾是半个「W」）就收工，而它在窗口里接着写到了 1072 字。
+    """
+    if not looks_done(text):
+        return True
+    t = (text or "").rstrip()
+    if len(t) <= 60:                     # 很短的回答（「好的」这种）不算写到一半
+        return False
+    line = t.split("\n")[-1].strip()
+    if line in ("```", "---", "***"):    # 代码块、分隔线正常收尾
+        return False
+    return 0 < len(line) <= 4 and line[-1] not in "。！？.!?」”』）)】]…~"
+
+
 def wait_answer(cdp, question, timeout=300, stable=2.0):
     """等与 question 对应的那一轮答完：状态行写成「已完成」一类，且正文不再变化。"""
     t0 = time.time()
@@ -257,7 +293,9 @@ def wait_answer(cdp, question, timeout=300, stable=2.0):
             if r.get("answer") != last:
                 last, changed = r.get("answer"), time.time()
             if r.get("done") and (last or "").strip() and time.time() - changed >= stable:
-                return {"text": last, "seconds": round(time.time() - t0, 1), "stopped": True}
+                # 结尾像没写完：先不收工，最多再等 CUT_WAIT 秒，看它会不会接着写
+                if not (looks_cut(last) and time.time() - changed < CUT_WAIT):
+                    return {"text": last, "seconds": round(time.time() - t0, 1), "stopped": True}
         time.sleep(0.6)
     return {"text": last or "", "seconds": round(time.time() - t0, 1), "stopped": False,
             "found": seen}

@@ -758,6 +758,7 @@ class LocalAcp:
             last_change = time.time()
             deadline = time.time() + ASK_TIMEOUT
             started = False
+            held = False
             while time.time() < deadline:
                 if cancelled.is_set():
                     self.reply(rid, {"stopReason": "cancelled"})
@@ -795,7 +796,17 @@ class LocalAcp:
                     self.reply(rid, {"stopReason": "end_turn"})
                     return
                 idle_ok = (time.time() - last_change >= 1.0 and not cdp.busy()) or (time.time() - last_change >= 20)
-                if idle_ok and fresh and sent_text.strip():
+                if idle_ok and fresh and sent_text.strip() and wbask.looks_cut(sent_text) \
+                        and time.time() - last_change < wbask.CUT_WAIT:
+                    # 结尾像没写完（冒号、半个词收尾）：应用可能分几段写，先不收工，
+                    # 最多再等 CUT_WAIT 秒；它接着写了就继续正常等待，没写就按完成处理。
+                    if not held:
+                        held = True
+                        log("这一段显示结束了，但结尾像没写完，再等 WorkBuddy 接着写（最多 %d 秒）"
+                            % wbask.CUT_WAIT)
+                elif idle_ok and fresh and sent_text.strip():
+                    if held:
+                        log("等到了后续内容：%d chars" % len(sent_text))
                     log("done in %.1fs, %d chars" % (time.time() - t0, len(sent_text)))
                     step = 400
                     for i in range(0, len(sent_text), step):

@@ -287,6 +287,9 @@ def now() -> str:
 # 用户就不用干等整段答案生成完。人看的日志一律改走 stderr，避免污染事件流。
 STREAM = False
 
+# 结尾像没写完时，最多再等豆包这么久（秒）；超过就按完成处理，不会一直等下去
+CUT_WAIT = int(os.environ.get("DOUBAO_CUT_WAIT", "45"))
+
 
 def emit(obj) -> None:
     if not STREAM:
@@ -623,6 +626,7 @@ def wait_answer(cdp: Cdp, before: str, timeout: int, idle: int, watch_quiet: boo
     poll = 0.45 if STREAM else 0.7
     left_tries = 0
     _media_next = 0.0
+    held = said_fb = gave_up = False     # 等过后续内容 / 说过兜底 / 说过放弃，各只记一次日志
     while time.time() - t0 < timeout:
         if expect_chat and chat_now(cdp) != expect_chat:
             # 取答案期间被切到别的对话。不处理的话，下一次采样会把别人会话
@@ -693,15 +697,50 @@ def wait_answer(cdp: Cdp, before: str, timeout: int, idle: int, watch_quiet: boo
             if not done and quiet >= max(idle, 20):
                 # busy 卡住（preamble 停在「思考中」/任务模式没有「共用时」）时
                 # 不能永远等下去：正文 20 秒没动就按完成收工。
-                log("收尾兜底：busy=%s，正文已 %d 秒没动，按完成处理"
-                    % (busy, int(quiet)))
+                if not said_fb:
+                    said_fb = True
+                    log("收尾兜底：busy=%s，正文已 %d 秒没动，按完成处理"
+                        % (busy, int(quiet)))
                 done = True
+            if done and looks_cut(last):
+                # 12-06 实测：任务模式下豆包分几段写，每段结束时都会短暂显示
+                # 「共用时」、停止键也不在。只读到 124 字（结尾是半个「W」）就
+                # 收工交差，而它在豆包窗口里接着写到了 1072 字。
+                # 所以结尾像没写完时先不收工，看它会不会接着写。
+                if quiet < CUT_WAIT:
+                    if not held:
+                        held = True
+                        log("这一段显示结束了，但结尾像没写完，再等豆包接着写（最多 %d 秒）"
+                            % CUT_WAIT)
+                    done = False
+                elif not gave_up:
+                    gave_up = True
+                    log("结尾像没写完，但正文已 %d 秒没动，按完成处理" % int(quiet))
             if done and cdp.answer_count() >= 1:
+                if held:
+                    log("等到了后续内容：%d 字" % len(last or ""))
                 return {"text": last, "chars": len(last or ""),
                         "seconds": round(time.time() - t0, 1), "stopped": True}
         time.sleep(poll)
     return {"text": last or "", "chars": len(last or ""),
             "seconds": round(time.time() - t0, 1), "stopped": False}
+
+
+def looks_cut(text: str) -> bool:
+    """结尾像不像「写到一半」。只用来决定收尾信号出现后要不要再等一会儿。
+
+    looks_done 管不到的一种：最后一行只剩一两个字符（实测是半个「W」），
+    前面一行以冒号结尾——这是豆包写到一半停住的样子。
+    """
+    if not looks_done(text):
+        return True
+    t = (text or "").rstrip()
+    if len(t) <= 60:          # 很短的回答（「好的」这种）不算写到一半
+        return False
+    last_line = t.split("\n")[-1].strip()
+    if last_line in ("```", "---", "***"):   # 代码块、分隔线正常收尾，不算写到一半
+        return False
+    return 0 < len(last_line) <= 4 and last_line[-1] not in "。！？.!?」”』）)】]…~"
 
 
 def looks_done(text: str) -> bool:
