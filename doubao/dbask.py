@@ -391,6 +391,19 @@ class Cdp:
             "const e=es.length?es[es.length-1]:null;return e?(e.innerText||''):''})()"
             % SEL_EDITOR) or "").strip()
 
+    # 只看「最后一个用户气泡之后的那条回复」的盒子。
+    # 12-06 19:21 实测：页面里留着所有历史回答的 DOM，每条都有自己的
+    # preamble-elapsed。用 document.querySelector 取到的是第一条（旧回答）的
+    # 「共用时 23 秒」，于是 finished_marker() 永远为真、busy() 永远为空，
+    # 桥在正文停 2 秒时就当成答完了 —— 表格只交出前三行就是这么来的。
+    _LAST_BOX = ("(()=>{const list=%s;if(!list.length)return null;"
+                 "return list[list.length-1].closest('[data-testid=\"receive_message\"]')"
+                 "||list[list.length-1];})()")
+
+    def _box(self):
+        """当前这条回复的外层容器（找不到就 None）。"""
+        return self._LAST_BOX % (self._AFTER_LAST_BUBBLE % (SEL_BUBBLE, SEL_ANSWER))
+
     def busy(self) -> str:
         """返回 '' / 'thinking' / 'writing'，用于判断豆包有没有在动。
 
@@ -398,17 +411,18 @@ class Cdp:
         （innerText 变成「共用时 1 分 25 秒」，有时甚至被清成空串），旧实现只要
         元素存在就判 thinking，导致永远 busy、任何调用都超时。现在：
           - 有可见的停止按钮              → writing
-          - 有可见 preamble 且文本非空且没「共用时」→ thinking
+          - 当前这条回复有可见 preamble 且文本非空且没「共用时」→ thinking
           - 其余                          → ''
         """
         v = self.js(
             "(()=>{const s=document.querySelector(%r);"
             "if(s&&s.offsetParent!==null)return 'writing';"
-            "const p=document.querySelector(%r);"
+            "const box=%s;if(!box)return '';"
+            "const p=box.querySelector(%r);"
             "if(p&&p.offsetParent!==null){const t=(p.innerText||'').trim();"
             "if(t&&!/共用时/.test(t))return 'thinking';}"
             "return ''})()"
-            % (SEL_STOP, SEL_BUSY))
+            % (SEL_STOP, self._box(), SEL_BUSY))
         return v or ""
 
     # 只认「当前可见消息列表里、最后一个用户气泡之后」的回复。
@@ -527,16 +541,31 @@ class Cdp:
             % SEL_BUBBLE) or "")
 
     def finished_marker(self) -> bool:
-        """豆包彻底答完时，preamble 的文字会变成「共用时 …」。
+        """豆包彻底答完时，**这条回复**的 preamble 文字会变成「共用时 …」。
 
-        这是比「文本 N 秒没变」更强的完成信号：文本没变可能只是它在憋长句，
-        但「共用时」只在收尾时出现。用它可以把每轮白等的 20 多秒砍掉。
+        只读当前这条回复的，不能读页面上第一个 —— 历史回答的 preamble
+        一直留在 DOM 里且都是「共用时」，读了就等于恒定返回真。
         """
         v = self.js(
-            "(()=>{const p=document.querySelector(%r);"
+            "(()=>{const box=%s;if(!box)return '';"
+            "const p=box.querySelector(%r);"
             "if(!p||p.offsetParent===null)return '';"
-            "return (p.innerText||'').trim()})()" % SEL_BUSY) or ""
+            "return (p.innerText||'').trim()})()" % (self._box(), SEL_BUSY)) or ""
         return "共用时" in v
+
+    def actions_ready(self) -> bool:
+        """当前这条回复底部是否已经出现「复制 / 点赞 / 重新生成」那排按钮。
+
+        豆包分段输出、中途停顿时这排按钮不出现，只有真正答完才出现。
+        读不到（页面异常）时返回 True，按原来的判定走，不额外拦。
+        """
+        try:
+            return bool(self.js(
+                "(()=>{const box=%s;if(!box)return 0;"
+                "return box.querySelector('[data-testid=\"message_action_regenerate\"]')?1:0})()"
+                % (self._box(),)))
+        except Exception:
+            return True
 
     # ---- 动作 ----
     def clear_editor(self):
@@ -690,13 +719,16 @@ def wait_answer(cdp: Cdp, before: str, timeout: int, idle: int, watch_quiet: boo
             except Exception as e:
                 log("空文本查图失败：%r" % (e,))
         if watch_quiet and (last or "").strip():
-            # 收尾信号（preamble 变「共用时」）+ 文本 2 秒没动 → 立刻收工，
-            # 不必再白等整个 idle。
-            done = (not busy) and ((quiet >= 2.0 and cdp.finished_marker())
+            # 收工候选：preamble 变「共用时」+ 正文 2 秒没动，或正文 idle 秒没动。
+            # 还要加一道：这条回复底部的「复制/重新生成」按钮已经出现。
+            # 分段输出时上面的信号会短暂满足，但按钮还不会出现 —— 12-06 19:21
+            # 只交出表格前三行，就是前一道判定太早。
+            cand = (not busy) and ((quiet >= 2.0 and cdp.finished_marker())
                                    or quiet >= idle)
-            if not done and quiet >= max(idle, 20):
-                # busy 卡住（preamble 停在「思考中」/任务模式没有「共用时」）时
-                # 不能永远等下去：正文 20 秒没动就按完成收工。
+            done = bool(cand and cdp.actions_ready())
+            if not done and quiet >= (40 if cand else max(idle, 20)):
+                # 兜底：页面不给按钮（纯图、异常页）时不能无限等。
+                # cand 为真却一直没按钮 → 多等 40 秒；cand 为假 → 20 秒。
                 if not said_fb:
                     said_fb = True
                     log("收尾兜底：busy=%s，正文已 %d 秒没动，按完成处理"
