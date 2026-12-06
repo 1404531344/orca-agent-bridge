@@ -359,7 +359,7 @@ def _clean_room_wrap(text: str) -> str:
         if isinstance(data, dict):
             data = [data]
         lines = []
-        for it in (data if isinstance(data, list) else [])[-12:]:
+        for it in data if isinstance(data, list) else []:
             if not isinstance(it, dict):
                 continue
             au = it.get("author") or {}
@@ -369,14 +369,10 @@ def _clean_room_wrap(text: str) -> str:
                 name = au.get("name") or au.get("id") or "群成员"
             body = (it.get("text") or "").strip()
             if body:
-                if len(body) > 2500:
-                    body = body[:2500] + "…（后略）"
                 lines.append("%s：%s" % (name, body))
         if not lines:
             return "\n"
-        return ("\n【背景：群里最近的发言，按时间顺序。只是背景资料，"
-                "回复里不要复述、不要整段引用，也不要提这段说明】\n"
-                + "\n\n".join(lines) + "\n\n")
+        return "\n【群里最近的发言，按时间顺序】\n" + "\n\n".join(lines) + "\n\n"
 
     t = _ROOM_RE.sub(_repl, t)
     t = re.sub(r"</?quoted_room_history>", "", t)
@@ -1578,8 +1574,6 @@ class AcpServer:
         """一轮问答：流式转发 + 结束后补档位清单。"""
         sent = {}          # round -> 已经原样发给 Orca 的那段前缀
         first_round = {"v": True}
-        budget = [REPLY_LIMIT]          # 这一轮还能往群里发多少字
-        overflow = {"hit": False}       # 超长被截住，收尾要落盘
 
         def push(rnd, text):
             """把「当前轮的全文」按前缀增量发出去。
@@ -1600,17 +1594,7 @@ class AcpServer:
                 return
             delta = text[len(prev):]
             if delta and not sess["cancelled"].is_set():
-                # 超过 REPLY_LIMIT 就不再往群里发，收尾时整段落盘（见下方 overflow）
-                if REPLY_LIMIT and budget[0] <= 0:
-                    overflow["hit"] = True
-                    sent[rnd] = text
-                    return
-                out = delta
-                if REPLY_LIMIT and len(out) > budget[0]:
-                    out = out[:budget[0]]
-                    overflow["hit"] = True
-                self.send_chunk(sid, out)
-                budget[0] -= len(out)
+                self.send_chunk(sid, delta)
                 sent[rnd] = text
 
         def on_event(ev):
@@ -1672,22 +1656,16 @@ class AcpServer:
             self.reply(rid, {"stopReason": "end_turn"})
             return
         # 流式没覆盖到的尾巴（最后一轮被重写过 / 事件丢了）在这里补齐
-        if overflow["hit"]:
-            # 这一轮太长，群里只放了前 REPLY_LIMIT 字；全文落盘，给路径
-            p = _dump_long_answer(sess, answer)
-            self.send_chunk(sid, "\n\n（回答共 %d 字，群里只放了前 %d 字；全文已存到 %s）"
-                            % (len(answer), REPLY_LIMIT, p or "（落盘失败）"))
-        else:
-            last = max(sent) if sent else 0
-            prev = sent.get(last, "")
-            if answer.startswith(prev) and len(answer) > len(prev):
-                self.send_chunk(sid, answer[len(prev):])
-            elif not any(sent.values()):
-                for i in range(0, len(answer), 400):
-                    if sess["cancelled"].is_set():
-                        break
-                    self.send_chunk(sid, answer[i:i + 400])
-                    time.sleep(0.02)
+        last = max(sent) if sent else 0
+        prev = sent.get(last, "")
+        if answer.startswith(prev) and len(answer) > len(prev):
+            self.send_chunk(sid, answer[len(prev):])
+        elif not any(sent.values()):
+            for i in range(0, len(answer), 400):
+                if sess["cancelled"].is_set():
+                    break
+                self.send_chunk(sid, answer[i:i + 400])
+                time.sleep(0.02)
         try:
             _bump_bot_chat(sess.get("_bot_key"), sess.get("chat_id"), sess.get("cwd") or "")
         except Exception as e:

@@ -428,7 +428,7 @@ def _clean_room_wrap(text: str) -> str:
         if isinstance(data, dict):
             data = [data]
         lines = []
-        for it in (data if isinstance(data, list) else [])[-12:]:
+        for it in data if isinstance(data, list) else []:
             if not isinstance(it, dict):
                 continue
             au = it.get("author") or {}
@@ -438,14 +438,10 @@ def _clean_room_wrap(text: str) -> str:
                 name = au.get("name") or au.get("id") or "群成员"
             body = (it.get("text") or "").strip()
             if body:
-                if len(body) > 2500:
-                    body = body[:2500] + "…（后略）"
                 lines.append("%s：%s" % (name, body))
         if not lines:
             return "\n"
-        return ("\n【背景：群里最近的发言，按时间顺序。只是背景资料，"
-                "回复里不要复述、不要整段引用，也不要提这段说明】\n"
-                + "\n\n".join(lines) + "\n\n")
+        return "\n【群里最近的发言，按时间顺序】\n" + "\n\n".join(lines) + "\n\n"
 
     t = _ROOM_RE.sub(_repl, t)
     t = re.sub(r"</?quoted_room_history>", "", t)
@@ -986,20 +982,13 @@ class LocalAcp:
                     if held:
                         log("等到了后续内容：%d chars" % len(sent_text))
                     log("done in %.1fs, %d chars" % (time.time() - t0, len(sent_text)))
-                    if REPLY_LIMIT and len(sent_text) > REPLY_LIMIT:
-                        # 太长就不全倒进群：前 REPLY_LIMIT 字发出去，全文落盘
-                        p = _dump_long_answer(sess, sent_text)
-                        emit(sent_text[:REPLY_LIMIT])
-                        emit("\n\n（回答共 %d 字，群里只放了前 %d 字；全文已存到 %s）"
-                             % (len(sent_text), REPLY_LIMIT, p or "（落盘失败）"))
-                    else:
-                        step = 400
-                        for i in range(0, len(sent_text), step):
-                            if cancelled.is_set():
-                                self.reply(rid, {"stopReason": "cancelled"})
-                                return
-                            emit(sent_text[i:i + step])
-                            time.sleep(0.02)
+                    step = 400
+                    for i in range(0, len(sent_text), step):
+                        if cancelled.is_set():
+                            self.reply(rid, {"stopReason": "cancelled"})
+                            return
+                        emit(sent_text[i:i + step])
+                        time.sleep(0.02)
                     try:
                         self._emit_media(cdp, emit, sess)
                     except Exception as e:
