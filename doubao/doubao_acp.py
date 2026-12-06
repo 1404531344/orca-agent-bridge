@@ -72,6 +72,73 @@ ASK_MAX_CONTINUE = int(os.environ.get("DOUBAO_ASK_MAX_CONTINUE", "3"))
 
 LOG_FILE = os.environ.get("DOUBAO_BRIDGE_LOG", r"D:\Tools\doubao-agent\bridge.log")
 
+# 豆包桌面只有一个窗口，但 Orca 里每个机器人都是一个独立进程 —— 进程内的
+# prompt_lock 挡不住跨进程互抢。实测（21:28）：豆包-大脑正在生成时，豆包-手
+# 这边直接切走了会话，两边的回答互相踩，表现就是「干着干着不回了」。
+# 这里用文件独占锁把整轮（切会话 → 发问 → 收完）串起来，锁随进程退出自动释放。
+WINDOW_LOCK = os.environ.get(
+    "DOUBAO_WINDOW_LOCK", os.path.join(os.path.dirname(os.path.abspath(__file__)), "window.lock"))
+
+
+class WindowLock:
+    """跨进程独占豆包窗口。拿不到就等，等的时候回调一次提示。"""
+
+    def __init__(self, path=WINDOW_LOCK):
+        self.path = path
+        self.fh = None
+
+    def acquire(self, on_wait=None, poll=2.0):
+        import msvcrt
+        said = False
+        while True:
+            try:
+                fh = open(self.path, "a+", encoding="utf-8")
+            except Exception as e:
+                log("窗口锁打不开（不影响本轮）：%r" % (e,))
+                return False
+            try:
+                # 必须锁固定位置（第 0 字节）。a+ 打开时指针在末尾，
+                # 直接 locking 会各锁各的尾部字节，两个进程形同没锁（实测漏过）。
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+                if not said and on_wait is not None:
+                    said = True
+                    try:
+                        on_wait()
+                    except Exception:
+                        pass
+                time.sleep(poll)
+                continue
+            self.fh = fh
+            try:
+                fh.seek(0)
+                fh.truncate()
+                fh.write("%d %s\n" % (os.getpid(), time.strftime("%Y-%m-%d %H:%M:%S")))
+                fh.flush()
+            except Exception:
+                pass
+            return True
+
+    def release(self):
+        import msvcrt
+        if not self.fh:
+            return
+        try:
+            self.fh.seek(0)
+            msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
+        except Exception:
+            pass
+        try:
+            self.fh.close()
+        except Exception:
+            pass
+        self.fh = None
+
 # 会话 → 豆包会话 id 的映射。桥是「每轮一个进程」，内存里的东西留不住，
 # 必须落盘，否则下一轮又不知道要切回哪条会话（豆包桌面只有一个窗口，
 # 显示的是用户最后点开的那条 —— 不钉住就会把话发进别的对话里）。
@@ -1369,11 +1436,27 @@ class AcpServer:
             if not self.prompt_lock.acquire(blocking=False):
                 self.send_chunk(sid, "（豆包上一个任务还没结束，这条排队等待…）\n\n")
                 self.prompt_lock.acquire()
+            # 跨进程锁：Orca 里别的豆包机器人（比如「豆包-手」）是另一个进程，
+            # 上面那把锁管不到它。整轮独占窗口，轮到谁谁才切会话、发问。
+            wl = WindowLock()
+            noted = []
+
+            def _wait_note():
+                noted.append(1)
+                try:
+                    self.send_chunk(sid, "（豆包窗口正被另一个机器人占用，这条排队等它跑完…）\n\n")
+                except Exception:
+                    pass
+                log("跨进程锁：豆包窗口被别的机器人占用，排队等待（pid=%d）" % os.getpid())
+
+            got = wl.acquire(on_wait=_wait_note)
             self.active += 1
             try:
                 self._run_prompt_turn(rid, sid, sess, question, first)
             finally:
                 self.active -= 1
+                if got:
+                    wl.release()
                 self.prompt_lock.release()
 
         threading.Thread(target=worker, daemon=True).start()
