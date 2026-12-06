@@ -621,7 +621,8 @@ def _clean_room_wrap(text: str) -> str:
     和 `Original human instruction (room message ...):`。原来的剥离只认
     `[Orca: ...]` 前缀，这段会原样送进应用，它接不住话，群里就「都停下来了」。
 
-    12-07：群历史只保留提到自己名字（含 @）的发言，自己发的不再带，其余丢掉。否则每轮都要背着别人几十条对话进应用，又长又容易被复述。
+    12-07：群历史只留提到自己名字（含 @）的发言；另外无论有没有点到自己，
+    都兜底带上最后一条 —— 群里很多是广播式汇报，不点名但决定下一步。
     """
     t = text or ""
     _m = re.search(r'as "([^"]+)"', t)
@@ -635,10 +636,10 @@ def _clean_room_wrap(text: str) -> str:
             return "\n"
         if isinstance(data, dict):
             data = [data]
+        items = [it for it in (data if isinstance(data, list) else []) if isinstance(it, dict)]
         lines = []
-        for it in data if isinstance(data, list) else []:
-            if not isinstance(it, dict):
-                continue
+        last_line = ""
+        for idx, it in enumerate(items):
             au = it.get("author") or {}
             if au.get("kind") == "owner":
                 name = "主人"
@@ -647,9 +648,14 @@ def _clean_room_wrap(text: str) -> str:
             body = (it.get("text") or "").strip()
             if not body:
                 continue
+            line = "%s：%s" % (name, body)
             if me and me not in body:
+                if idx == len(items) - 1:
+                    last_line = line
                 continue
-            lines.append("%s：%s" % (name, body))
+            lines.append(line)
+        if last_line and (not lines or lines[-1] != last_line):
+            lines.append("（最新一条，供参考）" + last_line)
         if not lines:
             return "\n（群里最近没有与你相关的发言）\n"
         return "\n【群里最近与你相关的发言】\n" + "\n\n".join(lines) + "\n\n"
