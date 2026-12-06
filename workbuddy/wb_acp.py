@@ -416,7 +416,7 @@ def _clean_room_wrap(text: str) -> str:
     12-07 追加：Orca 还会塞一段英文群规则（"You are responding in the shared
     group ..."）。它只是给模型的说明，但模型会把它连同群历史整段复述进回答，
     群里每条回复都顶着一大串——这里直接按行删掉。
-    群历史只保留最近 8 条、每条截到 400 字，并写明「只是背景，不要复述」。
+    群历史只保留最近 12 条、每条截到 2500 字，并写明「只是背景，不要复述」。
     """
     t = text or ""
 
@@ -429,7 +429,7 @@ def _clean_room_wrap(text: str) -> str:
         if isinstance(data, dict):
             data = [data]
         lines = []
-        for it in (data if isinstance(data, list) else [])[-8:]:
+        for it in (data if isinstance(data, list) else [])[-12:]:
             if not isinstance(it, dict):
                 continue
             au = it.get("author") or {}
@@ -439,8 +439,8 @@ def _clean_room_wrap(text: str) -> str:
                 name = au.get("name") or au.get("id") or "群成员"
             body = (it.get("text") or "").strip()
             if body:
-                if len(body) > 400:
-                    body = body[:400] + "…（后略）"
+                if len(body) > 2500:
+                    body = body[:2500] + "…（后略）"
                 lines.append("%s：%s" % (name, body))
         if not lines:
             return "\n"
