@@ -239,6 +239,11 @@ def main():
         if os.path.isdir(UNP_OUT):
             shutil.rmtree(UNP_OUT)
         shutil.copytree(os.path.join(back, "unpacked_out"), UNP_OUT)
+        # 登记是一个文件一个文件写的，失败时打包工作副本可能已经改了一部分，也要还原
+        for rel in expected:
+            dst = os.path.join(PACKED, rel.replace("/", os.sep))
+            shutil.copy2(os.path.join(back, "packed", rel.replace("/", os.sep)), dst)
+        say("回滚", "已还原 app.asar、解包目录和打包工作副本")
         start_orca()
         say("回滚", "已还原为添加前的 Orca 并重启；备份目录保留：" + back)
         sys.exit(1)
@@ -264,8 +269,14 @@ def main():
     # 3 登记
     t0 = time.time()
     rc, _ = run("登记 " + a.id, cmd)
-    if rc != 0 or not is_registered(read(main_path), a.id):
-        rollback("登记未完成（有位置没找到）")
+    # 新条目要登记上，名单里上一个条目和新条目也都要在
+    # （曾经出过把名单末尾的上一个条目换成新条目、导致豆包从名单里掉掉的错）
+    roster = re.search(r"var Ubr=\[[\s\S]*?\];", read(main_path))
+    names = [re.sub(r"[^A-Za-z0-9]", "", x)[:1].upper() + re.sub(r"[^A-Za-z0-9]", "", x)[1:]
+             for x in (prev, a.id)]
+    in_roster = [bool(roster) and (n + "AgentSpecOrca" in roster.group(0)) for n in names]
+    if rc != 0 or not is_registered(read(main_path), a.id) or not all(in_roster):
+        rollback("登记未完成（新条目没登记上，或名单里缺少它或上一个条目「%s」：%s）" % (prev, in_roster))
 
     # 4 校验
     bad = []

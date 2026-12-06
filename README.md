@@ -75,7 +75,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 
 补丁是按**内容特征**定位的，不依赖 Orca 文件名里的哈希，所以 Orca 小版本升级后直接重跑即可；大版本若改写了锚点，脚本会报 `[FAIL]` 且**不动** Orca，不会留下半截状态。
 
-> **Orca 重装后智能体列表里没有「豆包」**：`install.ps1` 只调整已经存在的豆包条目，不负责从无到有注入。这种情况运行 `orca\restore_doubao.py`（先备份原版，再用 `inject_doubao.py` 注入，任何一步失败自动还原）。`install.ps1` 目前还没有接入这一步。
+> **Orca 重装或升级后智能体列表里没有「豆包」**：`install.ps1` 只调整已经存在的豆包条目，不负责从无到有注入。最省事的做法是打开桌面工具「orca智能体增加」，选中豆包点「安装 / 修复 / 加入 Orca」：它会按需重新解包，再备份原版、注入豆包、校验、重打包、重启，任何一步失败自动还原。它背后是 `orca\restore_chain.py`（部署在 `D:\Tools\orca\`）。`install.ps1` 目前还没有接入这一步。
 
 ### 桌面工具「orca智能体增加」
 
@@ -85,7 +85,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 | --- | --- |
 | 路径留空，点「扫描」 | 列出 Orca 自带的 19 个智能体和豆包、WorkBuddy、千问办公的状态 |
 | 选中「未安装」且说明里写着「可自动安装」的一项，点「安装 / 修复 / 加入 Orca」 | 确认后在命令行窗口里执行 `npm install -g <包名>@latest`，需要电脑上有 Node.js |
-| 豆包显示「下拉框里没有」，点「安装 / 修复 / 加入 Orca」 | 运行 `restore_doubao.py`，Orca 会自动重启 |
+| 豆包显示「下拉框里没有」，点「安装 / 修复 / 加入 Orca」 | 运行 `restore_chain.py`（工作副本不对时先重新解包，再恢复豆包），Orca 会自动重启 |
+| 千问办公显示「下拉框里没有」，而 Orca 里还没有豆包，点同一个按钮 | 先自动加入豆包，再加入千问办公，Orca 会重启两次 |
 | 千问办公显示「下拉框里没有」，点「安装 / 修复 / 加入 Orca」 | 运行 `add_agent.py` 把千问办公登记进下拉框，Orca 会自动重启 |
 | 填一个程序的路径再扫描 | 认得出 Orca 自带的智能体和豆包、WorkBuddy、千问办公；别的程序会试一次 ACP 握手 |
 | 扫描结果显示「支持 ACP，未加入 Orca」，点「安装 / 修复 / 加入 Orca」 | 确认后把它加进下拉框，Orca 会自动重启。「启动参数」默认 `--acp`，「显示名」不填就用文件名 |
@@ -104,7 +105,7 @@ Orca 自带的名单里没有千问办公，要分四步（本机都已做完，
 
 1. 把 `qwenwork\` 里的文件放到 `D:\Tools\qw-office\`，按 `qwenwork_shim.cs` 编译出 `%APPDATA%\npm\qwenwork.exe`，并放一个把 `--acp` 转给桥的 `qwenwork.cmd`（写法同 WorkBuddy 的 `codebuddy.cmd`）。
 2. 运行 `qwenwork\set_shortcut_port.ps1`：给千问办公的快捷方式加调试端口参数。公共桌面和开始菜单的快捷方式需要管理员权限（会弹一次确认）。
-3. 运行**部署目录**里的 `D:\Tools\orca\add_agent.py --id qwenwork --label 千问办公 --command qwenwork --home https://qwenwork.cn --icon qwenwork\qwenwork_icon_datauri.txt`（需要环境变量 `NODE_EXE`、`PWSH`，以及打包用的工作副本 `D:\Tools\orca\asar_packed`；没有的话先运行一次 `install.cmd` 或 `extract_asar.py`）：备份 → 关 Orca → `inject_agent.py` 登记 → 语法检查 → 重打包 → 重启 Orca；任何一步不过就自动还原。它要求 Orca 里已经有豆包条目，没有的话先跑 `restore_doubao.py`。也可以直接用桌面工具「orca智能体增加」，选中千问办公那一项点按钮，效果相同。
+3. 运行**部署目录**里的 `D:\Tools\orca\add_agent.py --id qwenwork --label 千问办公 --command qwenwork --home https://qwenwork.cn --icon qwenwork\qwenwork_icon_datauri.txt`（需要环境变量 `NODE_EXE`、`PWSH`，以及打包用的工作副本 `D:\Tools\orca\asar_packed`；没有的话先运行一次 `install.cmd` 或 `extract_asar.py`）：备份 → 关 Orca → `inject_agent.py` 登记 → 语法检查 → 重打包 → 重启 Orca；任何一步不过就自动还原。它要求 Orca 里已经有豆包条目，没有的话先跑 `D:\Tools\orca\restore_chain.py`（不带参数，只恢复豆包）。也可以直接用桌面工具「orca智能体增加」，选中千问办公那一项点按钮，没有豆包时它会自动先加上，效果相同。
 4. 验证：`python tools\smoke_bridge.py --bridge qwenwork`。
 
 千问办公按积分计费，「标准」免费，指定模型按积分消耗高低分档；每次冒烟测试会真实发一句话。

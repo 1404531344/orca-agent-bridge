@@ -6,6 +6,7 @@
   * Orca 自带的智能体（Claude、Codex、DeepSeek 等）：报告装没装。
     没装、而且 Orca 自己给出了 npm 包名的，可以一键安装。
   * 豆包 / WorkBuddy / 千问办公：检查桥接是否就绪；不在 Orca 下拉框里时可以一键修复（重新加入）。
+    Orca 里还没有豆包时，会先自动加入豆包，再加入千问办公。
   * 别的程序：试一下它是否支持 ACP 协议（Orca 和智能体对话用的协议）。
     支持的话可以一键加入 Orca 的智能体下拉框（会先备份，Orca 自动重启；出问题自动还原）。
 
@@ -122,6 +123,10 @@ def scan_workbuddy():
 def scan_qwenwork():
     shims = [os.path.join(NPM_DIR, n) for n in ("qwenwork.exe", "qwenwork.cmd")]
     if not in_orca("qwenwork"):
+        if not in_orca("doubao"):
+            return _row("qwenwork", "千问办公", "下拉框里没有",
+                        "Orca 里还没有豆包；加入时会先自动加入豆包，再加入千问办公（Orca 会重启两次）",
+                        action="add", agent="qwenwork")
         return _row("qwenwork", "千问办公", "下拉框里没有",
                     "需要重新加入 Orca（会自动备份并重启 Orca）", action="add", agent="qwenwork")
     if not all(os.path.exists(p) for p in shims):
@@ -228,8 +233,12 @@ def scan_all(path=None, args=("--acp",), label=""):
 # ---------------------------------------------------------------- 动作
 
 def _open_console(title, command, env=None):
-    """开一个看得见的命令行窗口执行 command，结束后窗口保留，方便看输出。"""
-    subprocess.Popen(["cmd", "/c", "start", title, "cmd", "/k", command], env=env,
+    """开一个看得见的命令行窗口执行 command，结束后窗口保留，方便看输出。
+
+    命令要作为一整条文字交给命令行，并且在外面再包一层引号：命令行会去掉最外层的
+    首尾两个引号，里面的引号保持原样。如果拆成几段分别传入，带引号的命令会启动不了。
+    """
+    subprocess.Popen('cmd /c start "%s" cmd /k "%s"' % (title, command), env=env,
                      cwd=HERE, creationflags=subprocess.CREATE_NEW_CONSOLE)
 
 
@@ -267,7 +276,8 @@ def run_orca_tool(title, script, more=()):
 
 
 def repair_doubao():
-    return run_orca_tool("修复 Orca 里的豆包", "restore_doubao.py")
+    # 经 restore_chain.py：工作副本不对时它会先重新解包，再去恢复豆包
+    return run_orca_tool("修复 Orca 里的豆包", "restore_chain.py")
 
 
 def add_to_orca(agent_id, label, command, args, home="", icon=""):
@@ -279,7 +289,9 @@ def add_to_orca(agent_id, label, command, args, home="", icon=""):
         more += ["--home", home]
     if icon and os.path.exists(icon):
         more += ["--icon", '"%s"' % icon]
-    return run_orca_tool("把「%s」加入 Orca" % label, "add_agent.py", more)
+    # 新智能体要接在豆包后面；Orca 里还没有豆包时，restore_chain.py 会先把它加进去
+    script = "add_agent.py" if in_orca("doubao") else "restore_chain.py"
+    return run_orca_tool("把「%s」加入 Orca" % label, script, more)
 
 
 def do_action(row):
@@ -362,9 +374,10 @@ def run_gui():
                                        parent=root):
                 return
         elif row["action"] == "add":
+            extra = "" if in_orca("doubao") else "\n\nOrca 里还没有豆包，会先自动加入豆包再加入它，Orca 会重启两次。"
             if not messagebox.askyesno("确认加入 Orca",
                                        "将把「%s」加入 Orca 的智能体下拉框。\n\n会先备份，过程中 Orca 会自动重启；"
-                                       "任何一步出错都会自动还原。\n\n是否继续？" % row["name"], parent=root):
+                                       "任何一步出错都会自动还原。%s\n\n是否继续？" % (row["name"], extra), parent=root):
                 return
         ok, msg = do_action(row)
         status.set(msg or "已在新的命令行窗口中开始，完成后点「重新扫描」。")

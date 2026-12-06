@@ -96,7 +96,10 @@ def jobs(prev, prev_label, prev_home, new, label, command, args, home, icon):
             (cat(prev, prev_label, prev, prev_home), cat(new, label, command, home) + cat(prev, prev_label, prev, prev_home)),
         ] + ([("codebuddy:`codebuddy.ai`,doubao:`doubao.com`,%s:`%s`" % (prev, domain(prev_home)),
                "codebuddy:`codebuddy.ai`,doubao:`doubao.com`,%s:`%s`,%s:`%s`" % (prev, domain(prev_home), new, dom))]
-             if home and prev_home else [])),
+             if home and prev_home and prev != "doubao" else
+             [("codebuddy:`codebuddy.ai`,doubao:`doubao.com`,",
+               "codebuddy:`codebuddy.ai`,doubao:`doubao.com`,%s:`%s`," % (new, dom))]
+             if home else [])),
         ("U", "renderer/assets/code-font-smoothing-*.js", "渲染层图标", [(
             "%s:`data:image/png;base64," % prev, "%s:`%s`,%s:`data:image/png;base64," % (new, icon, prev))]),
         ("U", "renderer/assets/agent-session-option-launch-*.js", "渲染层原生聊天名单+权限", [
@@ -121,24 +124,34 @@ def jobs(prev, prev_label, prev_home, new, label, command, args, home, icon):
              "codebuddy:`WorkBuddy`,%s:`%s`,%s:`%s`," % (prev, prev_label, new, label), "optional"),
             (",%s:`%s`," % (prev, prev), ",%s:`%s`,%s:`%s`," % (prev, prev, new, new)),
             ("var Ubr=[", SPEC + "var Ubr=[", "done:" + spec + "="),
-            (_tail_anchor(prev), _tail_anchor(new)),
+            _tail_pair(prev, new),
         ]),
         ("P", "out/main/chunks/main-lazy-misc-*.js", "main 不自动起会话名", [
             ("`%s`].includes(a.provider)" % prev, "`%s`,`%s`].includes(a.provider)" % (prev, new)),
         ]),
-        # 下面 5 处与豆包做的「走原生聊天」判定一一对应
-        ("R", "renderer/assets/*.js", "选择器允许进入候选名单", [
-            ("codebuddy.jcode.doubao.%s`.split(" % prev, "codebuddy.jcode.doubao.%s.%s`.split(" % (prev, new))]),
-        ("R", "renderer/assets/*.js", "渲染层判定走原生聊天", [
-            ("||e===`doubao`||e===`%s`}" % prev, "||e===`doubao`||e===`%s`||e===`%s`}" % (prev, new))]),
-        ("R", "renderer/assets/*.js", "原生聊天开关放行", [
-            ("if(t===`doubao`||t===`%s`)return!0;" % prev, "if(t===`doubao`||t===`%s`||t===`%s`)return!0;" % (prev, new))]),
+        # 下面 5 处与豆包做的「走原生聊天」判定一一对应。
+        # 上一个条目就是豆包时（全新的 Orca 就是这种情况），豆包后面还没有「||e===…」这类续写，
+        # 所以要找的文字和「上一个条目在豆包后面」时不一样。
+        ("R", "renderer/assets/*.js", "选择器允许进入候选名单", [(
+            "codebuddy.jcode.doubao.%s`.split(" % prev,
+            "codebuddy.jcode.doubao.%s.%s`.split(" % (prev, new))] if prev != "doubao" else [(
+            "codebuddy.jcode.doubao`.split(", "codebuddy.jcode.doubao.%s`.split(" % new)]),
+        ("R", "renderer/assets/*.js", "渲染层判定走原生聊天", [(
+            "||e===`doubao`||e===`%s`}" % prev, "||e===`doubao`||e===`%s`||e===`%s`}" % (prev, new))]
+            if prev != "doubao" else [(
+            "||e===`doubao`}", "||e===`doubao`||e===`%s`}" % new)]),
+        ("R", "renderer/assets/*.js", "原生聊天开关放行", [(
+            "if(t===`doubao`||t===`%s`)return!0;" % prev, "if(t===`doubao`||t===`%s`||t===`%s`)return!0;" % (prev, new))]
+            if prev != "doubao" else [(
+            "if(t===`doubao`)return!0;", "if(t===`doubao`||t===`%s`)return!0;" % new)]),
         ("R", "renderer/assets/*.js", "候选行强制包含", [
             ("i.includes(`%s`)||i.push(`%s`);" % (prev, prev),
              "i.includes(`%s`)||i.push(`%s`);i.includes(`%s`)||i.push(`%s`);" % (prev, prev, new, new))]),
-        ("R", "renderer/assets/*.js", "不标记为待设置", [
-            ("t!==`doubao`&&t!==`%s`&&!e.detectedOnHost?.includes(t)" % prev,
-             "t!==`doubao`&&t!==`%s`&&t!==`%s`&&!e.detectedOnHost?.includes(t)" % (prev, new))]),
+        ("R", "renderer/assets/*.js", "不标记为待设置", [(
+            "t!==`doubao`&&t!==`%s`&&!e.detectedOnHost?.includes(t)" % prev,
+            "t!==`doubao`&&t!==`%s`&&t!==`%s`&&!e.detectedOnHost?.includes(t)" % (prev, new))]
+            if prev != "doubao" else [(
+            "t!==`doubao`&&!e.detectedOnHost?.includes(t)", "t!==`doubao`&&t!==`%s`&&!e.detectedOnHost?.includes(t)" % new)]),
     ]
     return out
 
@@ -154,6 +167,17 @@ def env_name(agent_id):
 def domain(home):
     m = re.match(r"^[a-z]+://(?:www\.)?([^/]+)", home or "", re.I)
     return m.group(1).lower() if m else ""
+
+
+def _tail_pair(prev, new):
+    """主进程名单的末尾：…上一个自定义条目的名字];（名单里其余名字都是三个字母，不会撞）。
+
+    返回 (要找的文字, 替换成什么)。新条目是「追加」在上一个条目后面，不能把上一个条目换掉：
+    上一个就是豆包时，名单末尾是「…,DoubaoAgentSpecOrca];」，前面没有逗号，要单独处理。
+    """
+    if prev == "doubao":
+        return spec_name(prev) + "];", "%s,%s];" % (spec_name(prev), spec_name(new))
+    return ",%s];" % spec_name(prev), ",%s,%s];" % (spec_name(prev), spec_name(new))
 
 
 def _tail_anchor(agent_id):
