@@ -953,3 +953,37 @@ Orca 的群聊可以让两个 bot 真正配合：一个当监工、一个当执�
 **没做的**
 - WorkBuddy、千问办公没有这个 12 轮机制，本次未改。
 - 已经丢掉的历史上下文找不回来，只能保证从现在起不再换会话。
+
+## 31. 2026-12-06 22:00 追加：群里发消息带一堆标签，几个机器人都接不住
+
+**用户看到的**：在 Orca 群里的输入框能看到 `</quoted_room_history>` 和 `Original human instruction (room message c830e979-...): @everyone 为什么都停来了？`，机器人们在群里也「都停下来了」。
+
+**这是 Orca 本身加的包装**：给群发消息时，Orca 会把最近的房间历史包成
+
+```
+<quoted_room_history>[{"author":{"kind":"owner"},"text":"..."}, ...]</quoted_room_history>
+
+Original human instruction (room message <id>):
+<用户这句话>
+```
+
+这是 Orca 的群聊协议，不是桥写进去的；在输入框里看到它，是 Orca 的「编辑/重发」把原始请求原文填回去了。
+
+**桥的问题**：三个桥原本只剥 `[Orca: ...]` 这类宿主管控前缀，`<quoted_room_history>` 和 `Original human instruction (...)` 原样送进了应用。日志实证：21:28:43 发给豆包的内容以 `</quoted_room_history>` 开头，后面跟着一串 JSON。应用看到的是标签和 JSON，接不住话。
+
+**改法（`doubao_acp.py`、`wb_acp.py`、`qw_acp.py` 三处相同）**
+- 新增 `_clean_room_wrap()`，在 `_extract_user_text()` 返回前统一清洗：
+  - 把 `<quoted_room_history>` 里的 JSON 转成「名字：发言」的普通对话，前面加一行「【群里最近的发言，按时间顺序】」；主人显示为「主人」，其他成员用它们的名字。
+  - 标签本身一律删掉；JSON 解不开就整块删，绝不把标签留给应用。
+  - `Original human instruction (room message ...):` 前缀删掉，只留用户那句话。
+
+**验证**
+- 三个文件语法检查通过。
+- 用 21:28:31 那一轮的真实请求原文跑了一遍：输出里不再有 `quoted_room_history` / `Original human instruction`，结局是「@everyone 为什么都停来了？」。
+- WorkBuddy、千问办公用同一组样例直测，结果一致。
+
+**生效方式**
+- 三个桥都是常驻进程，**要重开 Orca 里的机器人（或重启 Orca）才生效**。
+
+**没做的**
+- Orca 输入框里显示原始包装，是 Orca 自己的行为，桥改不了，也不影响使用。

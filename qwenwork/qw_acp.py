@@ -518,6 +518,51 @@ def _dump_prompt(params: dict) -> None:
         log("请求原文落盘失败：%r" % (e,))
 
 
+_ROOM_RE = re.compile(r"<quoted_room_history>(.*?)</quoted_room_history>", re.S)
+_ORIG_ROOM_RE = re.compile(r"Original human instruction\s*\(room message[^)]*\)\s*:\s*", re.I)
+
+
+def _clean_room_wrap(text):
+    """把 Orca 群聊的包装换成应用看得懂的普通文字。
+
+    12-06 实测：给群发消息时 Orca 会在用户那句前面塞 `<quoted_room_history>[JSON]`
+    和 `Original human instruction (room message ...):`。原来的剥离只认
+    `[Orca: ...]` 前缀，这段会原样送进应用，它接不住话，群里就「都停下来了」。
+    这里把历史转成「名字：发言」的普通对话，标签一律去掉；
+    JSON 解不开就整块删，绝不把标签留给应用。
+    """
+    t = text or ""
+
+    def _repl(m):
+        raw = (m.group(1) or "").strip()
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return "\n"
+        if isinstance(data, dict):
+            data = [data]
+        lines = []
+        for it in data if isinstance(data, list) else []:
+            if not isinstance(it, dict):
+                continue
+            au = it.get("author") or {}
+            if au.get("kind") == "owner":
+                name = "主人"
+            else:
+                name = au.get("name") or au.get("id") or "群成员"
+            body = (it.get("text") or "").strip()
+            if body:
+                lines.append("%s：%s" % (name, body))
+        if not lines:
+            return "\n"
+        return "\n【群里最近的发言，按时间顺序】\n" + "\n\n".join(lines) + "\n\n"
+
+    t = _ROOM_RE.sub(_repl, t)
+    t = re.sub(r"</?quoted_room_history>", "", t)
+    t = _ORIG_ROOM_RE.sub("", t)
+    return t.strip()
+
+
 def _extract_user_text(parts, user_parts):
     """从 Orca 发来的 prompt 块里取出用户真正说的话，返回 (用户话, 类型)。
 
@@ -568,6 +613,9 @@ def _extract_user_text(parts, user_parts):
         if _tail and not _is_onboarding(_tail):
             log("从 onboarding 文本里取到用户话（%d 字）" % len(_tail))
             question = _tail
+    if not question:
+        return "", "sys_only"
+    question = _clean_room_wrap(question)
     if not question:
         return "", "sys_only"
     if _is_ping(question):
