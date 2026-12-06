@@ -406,14 +406,17 @@ _ROOM_RE = re.compile(r"<quoted_room_history>(.*?)</quoted_room_history>", re.S)
 _ORIG_ROOM_RE = re.compile(r"Original human instruction\s*\(room message[^)]*\)\s*:\s*", re.I)
 
 
-def _clean_room_wrap(text):
+def _clean_room_wrap(text: str) -> str:
     """把 Orca 群聊的包装换成应用看得懂的普通文字。
 
     12-06 实测：给群发消息时 Orca 会在用户那句前面塞 `<quoted_room_history>[JSON]`
     和 `Original human instruction (room message ...):`。原来的剥离只认
     `[Orca: ...]` 前缀，这段会原样送进应用，它接不住话，群里就「都停下来了」。
-    这里把历史转成「名字：发言」的普通对话，标签一律去掉；
-    JSON 解不开就整块删，绝不把标签留给应用。
+
+    12-07 追加：Orca 还会塞一段英文群规则（"You are responding in the shared
+    group ..."）。它只是给模型的说明，但模型会把它连同群历史整段复述进回答，
+    群里每条回复都顶着一大串——这里直接按行删掉。
+    群历史只保留最近 8 条、每条截到 400 字，并写明「只是背景，不要复述」。
     """
     t = text or ""
 
@@ -426,7 +429,7 @@ def _clean_room_wrap(text):
         if isinstance(data, dict):
             data = [data]
         lines = []
-        for it in data if isinstance(data, list) else []:
+        for it in (data if isinstance(data, list) else [])[-8:]:
             if not isinstance(it, dict):
                 continue
             au = it.get("author") or {}
@@ -436,14 +439,21 @@ def _clean_room_wrap(text):
                 name = au.get("name") or au.get("id") or "群成员"
             body = (it.get("text") or "").strip()
             if body:
+                if len(body) > 400:
+                    body = body[:400] + "…（后略）"
                 lines.append("%s：%s" % (name, body))
         if not lines:
             return "\n"
-        return "\n【群里最近的发言，按时间顺序】\n" + "\n\n".join(lines) + "\n\n"
+        return ("\n【背景：群里最近的发言，按时间顺序。只是背景资料，"
+                "回复里不要复述、不要整段引用，也不要提这段说明】\n"
+                + "\n\n".join(lines) + "\n\n")
 
     t = _ROOM_RE.sub(_repl, t)
     t = re.sub(r"</?quoted_room_history>", "", t)
     t = _ORIG_ROOM_RE.sub("", t)
+    # Orca 的英文群规则：整行删掉，别让它跟着进回答
+    t = "\n".join(l for l in t.splitlines()
+                  if not l.lstrip().startswith("You are responding in the shared group"))
     return t.strip()
 
 
