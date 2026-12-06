@@ -726,14 +726,25 @@ def wait_answer(cdp: Cdp, before: str, timeout: int, idle: int, watch_quiet: boo
             cand = (not busy) and ((quiet >= 2.0 and cdp.finished_marker())
                                    or quiet >= idle)
             done = bool(cand and cdp.actions_ready())
-            if not done and quiet >= (40 if cand else max(idle, 20)):
-                # 兜底：页面不给按钮（纯图、异常页）时不能无限等。
-                # cand 为真却一直没按钮 → 多等 40 秒；cand 为假 → 20 秒。
-                if not said_fb:
-                    said_fb = True
-                    log("收尾兜底：busy=%s，正文已 %d 秒没动，按完成处理"
-                        % (busy, int(quiet)))
-                done = True
+            if not done:
+                # 兜底上限按「豆包到底在不在干活」分三档。原来一律 20/40 秒就收工，
+                # 长任务（跑工具、写大文件）正文几分钟不动很正常，会被误砍。
+                #   writing（有停止键）：明确还在生成 → 等到 20 分钟再说
+                #   thinking（思考中/跑工具）：静默 180 秒
+                #   其余：cand 40 秒，非 cand 20 秒
+                if busy == "writing":
+                    limit = 1200
+                elif busy == "thinking":
+                    limit = 180
+                else:
+                    limit = 40 if cand else max(idle, 20)
+                if quiet >= limit:
+                    # 页面不给按钮（纯图、异常页）时不能无限等。
+                    if not said_fb:
+                        said_fb = True
+                        log("收尾兜底：busy=%s，正文已 %d 秒没动，按完成处理"
+                            % (busy, int(quiet)))
+                    done = True
             if done and looks_cut(last):
                 # 12-06 实测：任务模式下豆包分几段写，每段结束时都会短暂显示
                 # 「共用时」、停止键也不在。只读到 124 字（结尾是半个「W」）就

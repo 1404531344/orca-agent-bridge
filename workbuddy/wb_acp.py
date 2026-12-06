@@ -40,7 +40,7 @@ if WBDIR not in sys.path:
 
 CATALOG_CACHE = os.path.join(HERE, "wbmodels.json")
 CATALOG_TTL = 6 * 3600
-ASK_TIMEOUT = int(os.environ.get("WB_ASK_TIMEOUT", "600"))
+ASK_TIMEOUT = int(os.environ.get("WB_ASK_TIMEOUT", "3600"))
 CDP_PORT = int(os.environ.get("WB_CDP_PORT", "9223"))
 
 FALLBACK_MODELS = ["快速", "均衡", "极致", "Hy4", "Hy4 flash"]

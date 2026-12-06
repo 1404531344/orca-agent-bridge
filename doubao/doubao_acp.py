@@ -63,7 +63,9 @@ def _warm_stop_client():
     threading.Thread(target=run, name="warm-stop", daemon=True).start()
 
 # 一次问句最多等多久（秒）；dbask 自己还会补「继续」
-ASK_TIMEOUT = int(os.environ.get("DOUBAO_ASK_TIMEOUT", "900"))
+# 一轮最多等多久（秒）。长任务（跑工具、写大文件）一分钟以上很常见，
+# 900 秒会被硬砍；给到 1 小时，真正卡死时也可以随时暂停/停止。
+ASK_TIMEOUT = int(os.environ.get("DOUBAO_ASK_TIMEOUT", "3600"))
 ASK_IDLE = int(os.environ.get("DOUBAO_ASK_IDLE", "8"))
 ASK_MAX_CONTINUE = int(os.environ.get("DOUBAO_ASK_MAX_CONTINUE", "3"))
 

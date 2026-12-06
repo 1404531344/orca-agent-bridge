@@ -40,7 +40,7 @@ if WBDIR not in sys.path:
 
 CATALOG_CACHE = os.path.join(HERE, "qwmodels.json")
 CATALOG_TTL = 6 * 3600
-ASK_TIMEOUT = int(os.environ.get("QW_ASK_TIMEOUT", "600"))
+ASK_TIMEOUT = int(os.environ.get("QW_ASK_TIMEOUT", "3600"))
 CDP_PORT = int(os.environ.get("QW_CDP_PORT", "9224"))
 
 # 读不到应用里的模型菜单时先用这份名单（2026-12-06 从千问办公 2.4.4 的菜单里抄下来的）
