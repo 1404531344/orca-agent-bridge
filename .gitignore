@@ -7,6 +7,9 @@ __pycache__/
 *.log
 models.json
 wbmodels.json
+qwmodels.json
+shortcut-backup/
+prompts/
 exe-invocations.log
 *.bak
 *.bak-*

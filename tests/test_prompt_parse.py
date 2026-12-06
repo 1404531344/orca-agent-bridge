@@ -18,16 +18,23 @@ sys.dont_write_bytecode = True
 _tmp = tempfile.mkdtemp(prefix="bridge-test-")
 os.environ["DOUBAO_BRIDGE_LOG"] = os.path.join(_tmp, "doubao.log")
 os.environ["WB_BRIDGE_LOG"] = os.path.join(_tmp, "wb.log")
+os.environ["QW_BRIDGE_LOG"] = os.path.join(_tmp, "qw.log")
 
 sys.path.insert(0, os.path.join(ROOT, "doubao"))
 import doubao_acp as db  # noqa: E402
 
-wb = None
-try:
-    sys.path.insert(0, os.path.join(ROOT, "workbuddy"))
-    import wb_acp as wb  # noqa: E402
-except Exception as e:  # noqa: BLE001
-    print("（WorkBuddy 桥无法加载，只测豆包桥：%r）" % (e,))
+EXTRA = []  # 其余桥：[(说明, 模块)]；哪个加载不了就只测剩下的
+for _note, _dir, _env in (("WorkBuddy", "workbuddy", "WB_ASK_DIR"), ("千问办公", "qwenwork", "QW_ASK_DIR")):
+    _mod = None
+    try:
+        os.environ.setdefault(_env, os.path.join(ROOT, _dir))
+        sys.path.insert(0, os.path.join(ROOT, _dir))
+        _mod = __import__(_dir.replace("workbuddy", "wb").replace("qwenwork", "qw") + "_acp")
+    except Exception as e:  # noqa: BLE001
+        print("（%s 桥无法加载，跳过它：%r）" % (_note, e))
+    if _mod is not None:
+        EXTRA.append((_note, _mod))
+wb = dict(EXTRA).get("WorkBuddy")
 
 RULES = ("\n## First run\n\n- You are new. When Orca tells you that you were just created, run no commands.\n"
          "- When your owner answers, work from what they said.\n"
@@ -77,19 +84,26 @@ def run(module, extract):
     return bad
 
 
+BRIDGES = [("doubao", "doubao_acp.py")] + [(d, {"workbuddy": "wb_acp.py", "qwenwork": "qw_acp.py"}[d]) for _n, d in
+                                                   (("WorkBuddy", "workbuddy"), ("千问办公", "qwenwork"))]
+
+
 def check_same_code():
-    """两个桥里的 orca-prompt 代码段必须逐字相同，否则同样的请求会得到不同的处理。"""
+    """各个桥里的 orca-prompt 代码段必须逐字相同，否则同样的请求会得到不同的处理。"""
     a, b = "# >>> orca-prompt", "# <<< orca-prompt"
     segs = []
-    for f in (os.path.join(ROOT, "doubao", "doubao_acp.py"), os.path.join(ROOT, "workbuddy", "wb_acp.py")):
-        with open(f, encoding="utf-8") as fh:
+    for d, f in BRIDGES:
+        path = os.path.join(ROOT, d, f)
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8") as fh:
             t = fh.read().replace("\r\n", "\n")
         if a not in t or b not in t:
-            print("  [FAIL] %s 里没有 orca-prompt 代码段标记" % os.path.basename(f))
+            print("  [FAIL] %s 里没有 orca-prompt 代码段标记" % f)
             return 1
-        segs.append(t[t.index(a):t.index(b)])
-    ok = segs[0] == segs[1]
-    print("  [%s] 两个桥的 orca-prompt 代码段逐字相同" % ("ok" if ok else "FAIL"))
+        segs.append((f, t[t.index(a):t.index(b)]))
+    ok = all(seg == segs[0][1] for _f, seg in segs[1:])
+    print("  [%s] %d 个桥的 orca-prompt 代码段逐字相同" % ("ok" if ok else "FAIL", len(segs)))
     return 0 if ok else 1
 
 
@@ -99,11 +113,10 @@ def main():
     bad += check_same_code()
     print("豆包桥 doubao_acp._extract_user_text：")
     bad += run(db, db._extract_user_text)
-    if wb is not None and hasattr(wb, "_extract_user_text"):
-        print("WorkBuddy 桥 wb_acp._extract_user_text：")
-        bad += run(wb, wb._extract_user_text)
-    elif wb is not None:
-        print("WorkBuddy 桥还没有共用的解析函数，跳过")
+    for note, mod in EXTRA:
+        if hasattr(mod, "_extract_user_text"):
+            print("%s 桥 %s._extract_user_text：" % (note, mod.__name__))
+            bad += run(mod, mod._extract_user_text)
     print("结果：%s" % ("全部通过" if not bad else "%d 条失败" % bad))
     return 1 if bad else 0
 

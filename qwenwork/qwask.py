@@ -1,0 +1,305 @@
+# -*- coding: utf-8 -*-
+"""qwask.py — 通过 CDP 驱动「千问办公」桌面版问一句、取回答案。
+
+用法：
+    python qwask.py "你的问题"            # 在新任务里发问并等答案
+    python qwask.py --status              # 只看状态，不发消息
+    python qwask.py --stop                # 按停正在生成的那一轮
+    python qwask.py --scan "问题"         # 发问并把对话区的结构打印出来（调试用）
+"""
+import argparse
+import json
+import os
+import sys
+import time
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+import requests
+import websocket
+
+CDP = int(os.environ.get("QWENWORK_CDP_PORT", "9224"))
+SEL_EDITOR = '[role="textbox"][contenteditable="true"]'
+LABEL_SEND = "发送消息"
+LABEL_NEW = "新建任务"
+
+
+class Cdp:
+    def __init__(self, port=CDP):
+        self.port = port
+        self.ws = None
+        self.i = 0
+        self._awake = False
+        self._connect()
+
+    def _connect(self):
+        try:
+            targets = requests.get("http://127.0.0.1:%d/json/list" % self.port, timeout=5).json()
+        except Exception as e:
+            raise RuntimeError(
+                "连不上千问办公的调试端口 %d（%r）。千问办公需要用 "
+                "--remote-debugging-port=%d 启动。" % (self.port, e, self.port))
+        pages = [t for t in targets if t.get("type") == "page"]
+        main = [t for t in pages if "windowId=main" in (t.get("url") or "")] or pages
+        if not main:
+            raise RuntimeError("千问办公调试端口 %d 上没有页面（应用还没起好？）" % self.port)
+        self.ws = websocket.create_connection(main[0]["webSocketDebuggerUrl"], timeout=40,
+                                              suppress_origin=True)
+        self._awake = False
+
+    def call(self, method, params=None):
+        for attempt in (0, 1):
+            self.i += 1
+            try:
+                self.ws.send(json.dumps({"id": self.i, "method": method,
+                                         "params": params or {}}))
+                while True:
+                    m = json.loads(self.ws.recv())
+                    if m.get("id") == self.i:
+                        return m
+            except Exception as e:
+                soft = isinstance(e, (OSError, websocket.WebSocketException))
+                if attempt or not soft:
+                    raise
+                try:
+                    self.ws.close()
+                except Exception:
+                    pass
+                time.sleep(0.4)
+                self._connect()
+
+    def js(self, expr):
+        m = self.call("Runtime.evaluate", {"expression": expr, "returnByValue": True,
+                                           "awaitPromise": True})
+        if "exceptionDetails" in m:
+            d = m["exceptionDetails"].get("exception", {}).get("description")
+            raise RuntimeError("JS 出错: %s" % (d or m["exceptionDetails"].get("text")))
+        return m.get("result", {}).get("result", {}).get("value")
+
+    def awake(self):
+        """窗口被遮挡或最小化时页面可能不渲染，先把窗口叫到前台。"""
+        if self._awake:
+            return
+        for method, params in (("Page.bringToFront", {}),
+                               ("Emulation.setFocusEmulationEnabled", {"enabled": True})):
+            try:
+                self.call(method, params)
+            except Exception:
+                pass
+        self._awake = True
+
+    def _editor_rect(self):
+        return self.js("""(()=>{const e=[...document.querySelectorAll(%r)]
+          .find(x=>x.offsetParent!==null);if(!e)return null;
+          const b=e.getBoundingClientRect();return {x:b.x+b.width/2,y:b.y+Math.min(20,b.height/2)};})()""" % SEL_EDITOR)
+
+    def _send_btn(self):
+        return self.js("""(()=>{const b=[...document.querySelectorAll('button')]
+          .filter(x=>x.offsetParent!==null&&x.getAttribute('aria-label')===%r);
+          return b.length? (b[b.length-1].disabled?'disabled':'enabled') : 'no-btn'})()""" % LABEL_SEND)
+
+    def editor_text(self):
+        return (self.js("""(()=>{const e=[...document.querySelectorAll(%r)]
+          .find(x=>x.offsetParent!==null);return e?(e.innerText||''):''})()""" % SEL_EDITOR) or "").strip()
+
+    def insert(self, text):
+        self.awake()
+        r = self._editor_rect()
+        if not r:
+            return False
+        for t in ("mousePressed", "mouseReleased"):
+            self.call("Input.dispatchMouseEvent",
+                      {"type": t, "x": r["x"], "y": r["y"], "button": "left", "clickCount": 1})
+        time.sleep(0.1)
+        self.call("Input.insertText", {"text": text})
+        for _ in range(10):
+            time.sleep(0.2)
+            if self._send_btn() == "enabled":
+                return True
+        return False
+
+    def new_task(self):
+        return self.js("""(()=>{const b=[...document.querySelectorAll('button')]
+          .find(x=>x.offsetParent!==null&&x.getAttribute('aria-label')===%r);
+          if(!b)return 'no-btn';b.click();return 'clicked'})()""" % LABEL_NEW)
+
+    def send(self, text):
+        self.last_error = ""
+        if self.dialog_open():
+            self.last_error = "千问办公窗口上开着对话框，先把它关掉"
+            return False
+        draft = self.editor_text()
+        if draft:
+            if len(draft) > 8 and text[:40] not in draft:
+                self.last_error = "输入框里有草稿：%s" % draft[:40]
+                return False
+            self.clear_editor()
+            time.sleep(0.2)
+        if not self.insert(text):
+            self.last_error = "文字没进输入框或发送按钮没变成可点"
+            return False
+        r = self.js("""(()=>{const b=[...document.querySelectorAll('button')]
+          .filter(x=>x.offsetParent!==null&&x.getAttribute('aria-label')===%r);
+          if(!b.length)return 'no-btn';const x=b[b.length-1];if(x.disabled)return 'disabled';x.click();return 'clicked'})()""" % LABEL_SEND)
+        if r != "clicked":
+            self.last_error = "发送按钮点不动（%s）" % r
+            return False
+        return True
+
+    def buttons(self):
+        """当前可见、带名称的按钮，用来观察生成过程中出现和消失的控件。"""
+        return self.js("""(()=>[...document.querySelectorAll('button,[role=button]')]
+          .filter(x=>x.offsetParent!==null)
+          .map(x=>(x.getAttribute('aria-label')||x.getAttribute('title')||''))
+          .filter(Boolean))()""") or []
+
+    def dialog_open(self):
+        """窗口上开着设置之类的对话框时不能往输入框里打字。"""
+        return bool(self.js("""(()=>[...document.querySelectorAll('[role=dialog],[role=alertdialog]')]
+          .some(x=>x.offsetParent!==null))()"""))
+
+    def turn_count(self):
+        return self.js("document.querySelectorAll('[class~=\"group/session-turn-reply\"]').length") or 0
+
+    def answer_images(self):
+        """千问办公回复里的图片：还没接，先按没有处理。"""
+        return []
+
+    def answer_files(self):
+        return []
+
+    def _locate(self, question):
+        """按内容定位：找到文字与 question 对得上的最后一条用户消息，返回它后面最后一轮回答的信息。
+
+        不用「数量比发送前多一轮」来判断——切换任务时上一个对话的页面不会立刻撤掉，
+        数量会一会儿多一会儿少（12-06 实测因此白等到超时）。
+        """
+        q = (question or "")[:30].replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ")
+        return self.js("""(()=>{const q=%r;const els=[...document.querySelectorAll(
+            '[class~="group/session-user"],[class~="group/session-turn-reply"]')];
+          let u=-1;for(let i=0;i<els.length;i++){const c=els[i].classList;
+            if(c.contains('group/session-user')&&(els[i].innerText||'').replace(/\\s+/g,' ').includes(q.replace(/\\s+/g,' ')))u=i;}
+          if(u<0)return null;let t=null;for(let i=u+1;i<els.length;i++){if(els[i].classList.contains('group/session-turn-reply'))t=els[i];}
+          if(!t)return {answer:'',done:false,found:true};
+          const box=t.parentElement;const b=box?box.querySelector('button'):null;
+          const n=t.cloneNode(true);n.querySelectorAll('style,script,button,svg').forEach(e=>e.remove());
+          const stop=[...document.querySelectorAll('button')].some(x=>x.offsetParent!==null&&/停止/.test((x.getAttribute('aria-label')||'')+(x.innerText||'')));
+          const st=b?(b.innerText||'').trim():'';
+          return {answer:(n.innerText||'').trim(),done:!stop&&/完成|已停止|已中断|出错|失败/.test(st),status:st};})()""" % q)
+
+    def last_answer(self):
+        """最后一条回答的正文（不带按钮、状态行和样式文字）。"""
+        r = self._locate_any()
+        return (r or {}).get("answer", "")
+
+    def _locate_any(self):
+        return self.js("""(()=>{const a=[...document.querySelectorAll('[class~="group/session-turn-reply"]')];
+          if(!a.length)return null;const t=a[a.length-1];
+          const box=t.parentElement;const b=box?box.querySelector('button'):null;
+          const n=t.cloneNode(true);n.querySelectorAll('style,script,button,svg').forEach(e=>e.remove());
+          return {answer:(n.innerText||'').trim(),status:b?(b.innerText||'').trim():''}})()""")
+
+    def turn_status(self):
+        """最后一轮的状态行文字，例如「任务已完成 15 秒」。"""
+        return self.js("""(()=>{const a=[...document.querySelectorAll('[class~="group/session-turn-reply"]')];
+          if(!a.length)return '';
+          const box=a[a.length-1].parentElement;const b=box?box.querySelector('button'):null;
+          return b?(b.innerText||'').trim():''})()""") or ""
+
+    def busy(self):
+        """还在生成：界面上有「停止生成」按钮，或状态行还没写成「任务已完成」。"""
+        if any("停止" in b for b in self.buttons()):
+            return True
+        n = self.turn_count()
+        return bool(n) and "完成" not in self.turn_status()
+
+    def clear_editor(self):
+        r = self._editor_rect()
+        if not r:
+            return
+        for t in ("mousePressed", "mouseReleased"):
+            self.call("Input.dispatchMouseEvent",
+                      {"type": t, "x": r["x"], "y": r["y"], "button": "left", "clickCount": 1})
+        self.js("""(()=>{const e=[...document.querySelectorAll(%r)].find(x=>x.offsetParent!==null);
+          if(!e)return;e.focus();const s=getSelection(),r=document.createRange();
+          r.selectNodeContents(e);s.removeAllRanges();s.addRange(r);document.execCommand('delete');})()""" % SEL_EDITOR)
+
+    def stop(self):
+        r = self.js("""(()=>{const b=[...document.querySelectorAll('button,[role=button]')]
+          .filter(x=>x.offsetParent!==null)
+          .find(x=>/停止/.test((x.getAttribute('aria-label')||'')+(x.getAttribute('title')||'')+(x.innerText||'')));
+          if(!b)return 'none';b.click();return 'clicked:'+(b.getAttribute('aria-label')||'').slice(0,20)})()""")
+        return r or "none"
+
+
+def wait_answer(cdp, question, timeout=300, stable=2.0):
+    """等与 question 对应的那一轮答完：状态行写成「已完成」一类，且正文不再变化。"""
+    t0 = time.time()
+    last, changed = None, time.time()
+    seen = False
+    while time.time() - t0 < timeout:
+        r = cdp._locate(question)
+        if r:
+            seen = True
+            if r.get("answer") != last:
+                last, changed = r.get("answer"), time.time()
+            if r.get("done") and (last or "").strip() and time.time() - changed >= stable:
+                return {"text": last, "seconds": round(time.time() - t0, 1), "stopped": True}
+        time.sleep(0.6)
+    return {"text": last or "", "seconds": round(time.time() - t0, 1), "stopped": False,
+            "found": seen}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("question", nargs="?")
+    ap.add_argument("--status", action="store_true")
+    ap.add_argument("--stop", action="store_true")
+    ap.add_argument("--new", action="store_true", help="先点「新建任务」再问")
+    ap.add_argument("--scan", action="store_true")
+    ap.add_argument("--timeout", type=int, default=300)
+    a = ap.parse_args()
+
+    cdp = Cdp()
+    if a.stop:
+        print(json.dumps({"ok": True, "result": cdp.stop()}, ensure_ascii=False))
+        return 0
+    if a.status or not a.question:
+        print(json.dumps({"ok": True, "editor": bool(cdp._editor_rect()), "send": cdp._send_btn(),
+                          "dialog": cdp.dialog_open(), "busy": cdp.busy(), "turns": cdp.turn_count(),
+                          "last": cdp.last_answer()[:80], "status": cdp.turn_status()}, ensure_ascii=False))
+        return 0
+    if a.new:
+        cdp.new_task()
+        time.sleep(1.2)
+    if not cdp.send(a.question):
+        print(json.dumps({"ok": False, "err": cdp.last_error}, ensure_ascii=False))
+        return 1
+    seen = {}
+    t0 = time.time()
+    while time.time() - t0 < 90:
+        for b in cdp.buttons():
+            seen.setdefault(b, 0)
+            seen[b] += 1
+        if not cdp.busy() and time.time() - t0 > 8:
+            break
+        time.sleep(1.0)
+    if a.scan:
+        print("== 生成期间出现过的按钮（次数）==")
+        print(json.dumps(seen, ensure_ascii=False))
+        print("== 最后一轮状态 ==", cdp.turn_status())
+        print("== 最后一轮回答 ==")
+        print(cdp.last_answer()[:600])
+        return 0
+    res = wait_answer(cdp, a.question, timeout=a.timeout)
+    print(json.dumps({"ok": bool((res["text"] or "").strip()), "text": res["text"][-1500:],
+                      "seconds": res["seconds"], "stopped": res["stopped"]}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

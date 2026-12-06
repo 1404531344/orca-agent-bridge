@@ -26,6 +26,7 @@ BRIDGES = {
         "status": os.environ.get("DOUBAO_DBASK") or r"D:\Tools\db\v2\dbask.py",
     },
     "workbuddy": {"script": os.environ.get("WB_ACP") or r"D:\Tools\wb-agent\wb_acp.py", "status": None},
+    "qwenwork": {"script": os.environ.get("QW_ACP") or r"D:\Tools\qw-office\qw_acp.py", "status": None},
 }
 
 SOUL = ("You are 冒烟测试助手, a bot that runs in Orca. 回答尽量简短，不要提问，不要列清单。")

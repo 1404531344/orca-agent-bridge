@@ -1,0 +1,1110 @@
+"""qw_acp.py — 让 Orca 把「千问办公」当成原生聊天智能体（ACP over stdio）。
+
+用 CDP 直接驱动千问办公桌面版（调试端口 9224），和 WorkBuddy、豆包那条路同构：
+Orca 的 session/prompt → 往输入框打字 + 点发送 → 等回答 → 以 agent_message_chunk 流回 Orca。
+
+本文件以 wb_acp.py 为底稿改写，结构一致；处理 Orca 请求的 orca-prompt 代码段
+与另外两个桥逐字相同（tests/test_prompt_parse.py 会比对）。
+
+模型：读输入框旁的模型菜单（标准 / 高级 / 指定模型），Orca 里选哪个就在菜单里点哪个，
+显示名后面带积分消耗（如「Qwen3.8-Flash（积分极低）」「标准（免费）」）。
+启动：千问办公没开就带调试端口启动；开着但没带端口就关掉重开（平时用的
+快捷方式可以用 set_shortcut_port.ps1 改成自带端口，就不需要这一步）。
+"""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+VERSION = "0.1.0"
+PROTOCOL_VERSION = 1
+HERE = os.path.dirname(os.path.abspath(__file__))
+LOG_FILE = os.environ.get("QW_BRIDGE_LOG", os.path.join(HERE, "bridge.log"))
+
+WBDIR = os.environ.get("QW_ASK_DIR", r"D:\Tools\qw-office")
+if WBDIR not in sys.path:
+    sys.path.insert(0, WBDIR)
+
+CATALOG_CACHE = os.path.join(HERE, "qwmodels.json")
+CATALOG_TTL = 6 * 3600
+ASK_TIMEOUT = int(os.environ.get("QW_ASK_TIMEOUT", "600"))
+CDP_PORT = int(os.environ.get("QW_CDP_PORT", "9224"))
+
+# 读不到应用里的模型菜单时先用这份名单（2026-12-06 从千问办公 2.4.4 的菜单里抄下来的）
+FALLBACK_MODELS = ["标准", "高级", "Qwen4-Max", "Qwen3.8-Max", "Qwen3.8-Flash", "MiniMax-M4", "Step-5",
+                   "GLM-5.4", "Ling-3.1-Flash", "DeepSeek-V4.1-Flash", "Deepseek-V4-Pro", "GLM-5.3",
+                   "GLM-5.3-Flash", "Kimi-K3.1-Pro", "MiniMax-M3.1-Flash"]
+# 菜单里除了模型名以外的字都是计费/活动提示（免费、极低、首发上线、限时1折……），原样带进显示名
+_COST_WORDS = ("免费", "极低", "较低", "适中", "较高", "很高", "首发上线", "限时")
+
+
+def log(msg: str) -> None:
+    try:
+        sys.stderr.write("[qw-acp] %s\n" % msg)
+        sys.stderr.flush()
+    except Exception:
+        pass
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write("%s pid=%d %s\n"
+                     % (time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid(), msg))
+    except Exception:
+        pass
+
+
+def rotate_logs(max_bytes=2 * 1024 * 1024):
+    """日志轮转：超过 2MB 改名成 *.log.1，只留一份旧的（serve 启动时做）。"""
+    d = os.path.dirname(LOG_FILE) or HERE
+    try:
+        names = [n for n in os.listdir(d) if n.endswith(".log")]
+    except Exception:
+        return
+    for name in names:
+        p = os.path.join(d, name)
+        try:
+            if os.path.getsize(p) < max_bytes:
+                continue
+            old = p + ".1"
+            if os.path.exists(old):
+                os.remove(old)
+            os.replace(p, old)
+        except Exception as e:
+            log("rotate %r 失败：%r" % (name, e))
+
+
+# ============================================================ 本地 CDP 模式
+try:
+    import qwask  # noqa: E402
+except Exception as _e:  # pragma: no cover
+    qwask = None
+    log("导入 qwask 失败：%r" % (_e,))
+
+
+def _menu_opened(cdp):
+    """菜单是否已打开（打开后页面上会出现 role=menu）。"""
+    return bool(cdp.js("Array.from(document.querySelectorAll('[role=\"menu\"]')).length > 0"))
+
+
+def _open_menu(cdp):
+    """打开输入框旁的模型菜单。它只认指针事件，不认 click：先在页面里派发一遍
+    按下/松开，没打开再用调试接口发真实鼠标事件。返回是否打开。"""
+    cdp.js(_JS_MENU_OPEN)
+    time.sleep(0.6)
+    if _menu_opened(cdp):
+        return True
+    rect = cdp.js(_JS_MENU_RECT)
+    if rect:
+        for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+            cdp.call("Input.dispatchMouseEvent", {
+                "type": kind, "x": rect["x"], "y": rect["y"], "button": "left",
+                "clickCount": 1 if kind == "mouseReleased" else 0})
+        time.sleep(0.6)
+    return _menu_opened(cdp)
+
+
+def _close_menu(cdp):
+    if not _menu_opened(cdp):
+        return
+    for kind in ("keyDown", "keyUp"):
+        cdp.call("Input.dispatchKeyEvent", {"type": kind, "key": "Escape", "code": "Escape",
+                                           "windowsVirtualKeyCode": 27})
+    time.sleep(0.3)
+
+
+def _menu_items(cdp):
+    """[(模型名, 显示名)]；没打开菜单时返回 []。"""
+    raw = cdp.js(_JS_MENU_ITEMS) or []
+    out = []
+    for text in raw:
+        words = text.split()
+        if not words:
+            continue
+        name, rest = words[0], words[1:]
+        if any(name == n for n, _ in out):
+            continue
+        tag = "，".join(w if w in ("免费", "首发上线", "限时1折") else "积分" + w
+                        for w in rest if any(w.startswith(c) for c in _COST_WORDS))
+        out.append((name, "%s（%s）" % (name, tag) if tag else name))
+    return out
+
+
+def _menu_choose(cdp, name):
+    """在已打开的菜单里点模型名为 name 的那一项。"""
+    return cdp.js(_JS_MENU_CHOOSE.replace("__NAME__", json.dumps(name)))
+
+
+def read_model_menu():
+    """打开模型菜单读一遍名单再关掉，返回 [(模型名, 显示名)]。"""
+    cdp = CDP()
+    try:
+        if not _open_menu(cdp):
+            log("模型菜单打不开（当前页面可能不是对话页）")
+            return []
+        return _menu_items(cdp)
+    finally:
+        _close_menu(cdp)
+
+
+def load_catalog(force=False):
+    """{models:[...], names:{模型名:显示名}, current:'标准', ts:...}"""
+    if not force and os.path.exists(CATALOG_CACHE):
+        try:
+            with open(CATALOG_CACHE, encoding="utf-8") as fh:
+                data = json.load(fh)
+            if time.time() - float(data.get("ts") or 0) < CATALOG_TTL and data.get("models"):
+                return data
+        except Exception:
+            pass
+    data = {"ts": time.time(), "models": list(FALLBACK_MODELS), "names": {}, "current": None}
+    try:
+        items = read_model_menu()
+    except Exception as e:  # noqa: BLE001
+        log("读模型菜单失败：%r" % (e,))
+        reset_cdp()
+        items = []
+    if items:
+        data["models"] = [n for n, _ in items]
+        data["names"] = dict(items)
+    else:
+        log("模型菜单没读到，先用内置名单")
+    save_catalog(data)
+    log("catalog: %d models, current=%r" % (len(data["models"]), data["current"]))
+    return data
+
+
+def save_catalog(data):
+    try:
+        with open(CATALOG_CACHE, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+_CDP = None
+_CDP_LOCK = threading.RLock()
+
+
+APP_GLOB = os.environ.get("QW_APP_GLOB", r"C:\Program Files\QwenWorkCN\*\QwenWorkCN.exe")
+LAUNCHER = os.environ.get("QW_LAUNCHER", r"C:\Program Files\QwenWorkCN\Launcher.exe")
+APP_EXE = "QwenWorkCN.exe"
+
+
+def _running():
+    """千问办公主程序是否在运行（看进程名）。"""
+    try:
+        r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq " + APP_EXE, "/NH"], capture_output=True,
+                           text=True, encoding="gbk", errors="replace", timeout=15)
+        return APP_EXE.lower() in (r.stdout or "").lower()
+    except Exception:
+        return False
+
+
+def _close_app():
+    """先正常关闭，关不掉再强制结束（Electron 应用点关闭常常只是缩到托盘）。"""
+    subprocess.run(["taskkill", "/IM", APP_EXE], capture_output=True, timeout=20)
+    for _ in range(5):
+        if not _running():
+            return "正常关闭"
+        time.sleep(1)
+    subprocess.run(["taskkill", "/IM", APP_EXE, "/F"], capture_output=True, timeout=20)
+    for _ in range(5):
+        if not _running():
+            return "强制结束"
+        time.sleep(1)
+    return "没关掉"
+
+
+def _wait_ready(cdp, timeout=45):
+    """等界面加载完（输入框和「新建任务」按钮都出现）。刚启动的头几秒它们还没有。"""
+    probe = ("!!(document.querySelector('[role=\"textbox\"][contenteditable=\"true\"]')"
+             " && document.querySelector('[aria-label=\"新建任务\"]'))")
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if cdp.js(probe):
+                return True
+        except Exception:
+            pass
+        time.sleep(1)
+    return False
+
+
+def _launch_with_port():
+    args = ["--remote-debugging-port=%d" % CDP_PORT, "--remote-allow-origins=*"]
+    if os.path.exists(LAUNCHER):  # 启动器会认最新版本目录，Orca 升级千问办公后也不用改这里
+        exe, cwd = LAUNCHER, os.path.dirname(LAUNCHER)
+    else:
+        apps = sorted(glob.glob(APP_GLOB.replace("\\", os.sep)))
+        if not apps:
+            raise RuntimeError("找不到千问办公的主程序（%s）。" % APP_GLOB)
+        exe, cwd = apps[-1], os.path.dirname(apps[-1])
+    log("带调试端口启动千问办公：%s %s" % (exe, " ".join(args)))
+    subprocess.Popen([exe] + args, cwd=cwd, creationflags=subprocess.DETACHED_PROCESS)
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        time.sleep(1.5)
+        try:
+            cdp = qwask.Cdp(port=CDP_PORT)
+            break
+        except RuntimeError:
+            continue
+    else:
+        raise RuntimeError("千问办公启动后 60 秒内调试端口 %d 仍连不上。" % CDP_PORT)
+    if not _wait_ready(cdp):
+        log("警告：千问办公启动 45 秒后界面仍未就绪")
+    return cdp
+
+
+def _connect_cdp():
+    """连千问办公的调试端口。连不上时分两种情况处理（都能用 QW_NO_AUTOLAUNCH 关掉）：
+    没开      -> 带端口启动；
+    开着但没带端口（从别的入口打开的）-> 关掉再带端口打开。"""
+    try:
+        return qwask.Cdp(port=CDP_PORT)
+    except RuntimeError as e:
+        first = e
+    if os.environ.get("QW_NO_AUTOLAUNCH"):
+        raise first
+    if _running():
+        time.sleep(3)  # 可能只是刚启动还没就绪
+        try:
+            return qwask.Cdp(port=CDP_PORT)
+        except RuntimeError:
+            pass
+        log("千问办公已经开着，但没带调试端口（%s）——关掉后带端口重新打开" % first)
+        log("关闭结果：%s" % _close_app())
+        time.sleep(1.5)
+    else:
+        log("千问办公没开（%s），现在启动" % first)
+    return _launch_with_port()
+
+
+def CDP():
+    """整个进程共用一条 CDP 连接（千问办公 只有一个页面 target）。"""
+    global _CDP
+    with _CDP_LOCK:
+        if _CDP is None:
+            _CDP = _connect_cdp()
+        return _CDP
+
+
+def _close(cdp):
+    try:
+        cdp.ws.close()
+    except Exception:
+        pass
+
+
+def reset_cdp():
+    global _CDP
+    with _CDP_LOCK:
+        if _CDP is not None:
+            _close(_CDP)
+        _CDP = None
+
+
+def live_current():
+    """应用里当前选中的模型（输入框旁那个按钮上的字）；找不到按钮返回 None。"""
+    return CDP().js(_JS_MENU_CURRENT)
+
+
+# 模型菜单在输入框右侧：按钮文字就是当前模型（标准 / 高级 / 模型名），带 aria-haspopup="menu"。
+_JS_FIND_BTN = ("Array.from(document.querySelectorAll('button[aria-haspopup=\"menu\"]'))"
+                ".find(function(x){return /^(标准|高级|[A-Za-z][A-Za-z0-9.\\-]*)$/.test((x.innerText||'').trim());})")
+_JS_MENU_CURRENT = "(function(){var b=" + _JS_FIND_BTN + ";return b?(b.innerText||'').trim():null;})()"
+_JS_MENU_OPEN = ("(function(){var b=" + _JS_FIND_BTN + ";if(!b)return 'no button';"
+                 "var r=b.getBoundingClientRect();"
+                 "var o={bubbles:true,cancelable:true,button:0,buttons:1,pointerId:1,pointerType:'mouse',isPrimary:true,"
+                 "clientX:r.x+r.width/2,clientY:r.y+r.height/2};"
+                 "b.dispatchEvent(new PointerEvent('pointerdown',o));b.dispatchEvent(new MouseEvent('mousedown',o));"
+                 "b.dispatchEvent(new PointerEvent('pointerup',o));b.dispatchEvent(new MouseEvent('mouseup',o));"
+                 "return 'sent';})()")
+_JS_MENU_RECT = ("(function(){var b=" + _JS_FIND_BTN + ";if(!b)return null;var r=b.getBoundingClientRect();"
+                 "return {x:r.x+r.width/2,y:r.y+r.height/2};})()")
+_JS_MENU_ITEMS = ("(function(){var ms=Array.from(document.querySelectorAll('[role=\"menu\"]'));var m=ms[ms.length-1];"
+                  "if(!m)return null;"
+                  "return Array.from(m.querySelectorAll('[role=\"menuitem\"],[role=\"menuitemradio\"],"
+                  "[role=\"menuitemcheckbox\"],[role=\"option\"]'))"
+                  ".map(function(i){return (i.innerText||'').replace(/\\s+/g,' ').trim().slice(0,60);});})()")
+_JS_MENU_CHOOSE = ("(function(){var ms=Array.from(document.querySelectorAll('[role=\"menu\"]'));var m=ms[ms.length-1];"
+                   "if(!m)return 'no menu';var want=__NAME__;"
+                   "var it=Array.from(m.querySelectorAll('[role=\"menuitem\"],[role=\"menuitemradio\"],"
+                   "[role=\"menuitemcheckbox\"],[role=\"option\"]'))"
+                   ".find(function(i){var t=(i.innerText||'').replace(/\\s+/g,' ').trim();"
+                   "return t===want||t.indexOf(want+' ')=== 0;});"
+                   "if(!it)return 'no item';var r=it.getBoundingClientRect();"
+                   "var o={bubbles:true,cancelable:true,button:0,buttons:1,pointerId:1,pointerType:'mouse',isPrimary:true,"
+                   "clientX:r.x+r.width/2,clientY:r.y+r.height/2};"
+                   "it.dispatchEvent(new PointerEvent('pointerdown',o));it.dispatchEvent(new MouseEvent('mousedown',o));"
+                   "it.dispatchEvent(new PointerEvent('pointerup',o));it.dispatchEvent(new MouseEvent('mouseup',o));"
+                   "it.click();return 'clicked';})()")
+
+
+def read_instructions(cwd):
+    """Orca 把 bot 的常驻设定写进工作区里的 QWENWORK.local.md（与 WorkBuddy 的
+    CODEBUDDY.local.md 同一约定）。CLI 会自己读这个文件，我们走 CDP 就得自己带。"""
+    for name in ("QWENWORK.local.md", "AGENTS.md", "CODEBUDDY.local.md"):
+        try:
+            p = os.path.join(cwd or "", name)
+            if cwd and os.path.exists(p):
+                with open(p, encoding="utf-8", errors="replace") as fh:
+                    txt = fh.read().strip()
+                if txt:
+                    return txt, p
+        except Exception:
+            continue
+    return "", ""
+
+
+def instructions_for(params):
+    """常驻设定：优先工作区里的 QWENWORK.local.md；没有就用 Orca 随会话发来的
+    sessionMeta（智能体条目声明了「可接收常驻设定」后，Orca 会这样带过来）。"""
+    instr, src = read_instructions(params.get("cwd"))
+    if not instr:
+        meta = None
+        for holder in (params.get("_meta"), params.get("sessionMeta")):
+            if isinstance(holder, dict) and isinstance(holder.get("qwenwork"), dict):
+                meta = holder["qwenwork"]
+                if (meta.get("systemPrompt") or "").strip():
+                    break
+        if isinstance(meta, dict) and (meta.get("systemPrompt") or "").strip():
+            instr, src = meta["systemPrompt"], "sessionMeta"
+    return instr, src
+
+
+def _im_sig(im):
+    """图片指纹：src + data 前缀（有的图只有 data、没有 src）。"""
+    return (im.get("src") or "") + "|" + (im.get("data") or "")[:64]
+
+
+# >>> orca-prompt
+# 下面这一段（直到 <<< orca-prompt）与 wb_acp.py 里的同名段落逐字相同：
+# 两个桥对同一条 Orca 请求必须得出同样的判断，tests/test_prompt_parse.py 会比对两段代码。
+
+# Orca 会分块发 prompt：一块是宿主管控文本（[Orca: …] / [Your SOUL.md …]），
+# 另一块才是用户话。新建 bot 的第一轮只有前者，里面写的是「你刚被创建，
+# 做首次设置」——把它当问题发给豆包，豆包只会回 "Hi! What should I start on?"。
+_SYS_BLOCK_PREFIXES = ("[Orca:", "[Your SOUL.md")
+_ONBOARD_HINTS = ("first-run setup", "you were just created", "start your first-run")
+
+
+_ORCA_TAIL_MARKERS = ("Start your first-run setup.", "start your first-run setup.",
+                      "Explain a feature when it comes up.", "explain a feature when it comes up.")
+_PING_CHARS = set("？?！!。.~～…，,、 \t\n")
+
+
+def _orca_tail(text: str) -> str:
+    """从「[Orca: 一大段规则] 用户的话」里取出用户的话。
+
+    实测有两种写法：规则以 `]` 收尾（直接切），或者根本没写 `]`、规则一路铺到
+    最后一句（"…Explain a feature when it comes up." / "…Start your first-run setup."），
+    用户的话紧跟在后面。后一种按「结束句」切，不能整段当规则丢掉。
+
+    还有一种：`## First run` 规则正文和结尾那句 Orca 提示之间夹着用户的话，
+    交给 _user_after_first_run_rules 处理。
+    """
+    t = (text or "").strip()
+    cand = t
+    if t.startswith("[Orca:"):
+        cand = ""
+        i = t.find("]")
+        if 0 < i < len(t) - 1:
+            rest = t[i + 1:].strip()
+            if rest and not rest.startswith("[Orca:"):
+                cand = rest
+        if not cand:
+            cut = -1
+            for m in _ORCA_TAIL_MARKERS:
+                j = t.rfind(m)
+                if j >= 0:
+                    cut = max(cut, j + len(m))
+            if cut > 0:
+                cand = t[cut:].strip()
+    if "## First run" in cand:
+        return _user_after_first_run_rules(cand)
+    return cand
+
+
+def _user_after_first_run_rules(text: str) -> str:
+    """首轮规则与结尾提示之间夹着用户的话时，把中间那段取出来。
+
+    2026-12-06 实测（blocks=2 lens=[1908, 56]）：
+        [Orca: …] ## First run\\n\\n- 规则条目…\\n…Explain a feature when it comes up.
+        你是谁？
+        Orca: you were just created. Start your first-run setup.
+    用户的话在规则之后、结尾那句 Orca 提示之前；按「最后一句提示之后」切会把它一起丢掉，
+    整轮被当成设置轮，Orca 里就多出一句「（我在。直接说要做什么就行。）」。
+    """
+    t = (text or "").strip()
+    if "## First run" not in t:
+        return ""
+    lines = t.split("## First run", 1)[1].split("\n")
+    i = 0
+    while i < len(lines) and (not lines[i].strip() or lines[i].lstrip().startswith("-")):
+        i += 1
+    rest = [ln for ln in lines[i:] if not ln.lstrip().startswith("Orca:")]
+    return "\n".join(rest).strip()
+
+
+def _is_ping(text: str) -> bool:
+    """只有一个问号/句号这类标点：没有可答的内容，不值得开一轮豆包。"""
+    t = (text or "").strip()
+    return 0 < len(t) <= 3 and all(c in _PING_CHARS for c in t)
+
+
+def _is_sys_block(text: str) -> bool:
+    return (text or "").lstrip().startswith(_SYS_BLOCK_PREFIXES)
+
+
+def _is_onboarding(text: str) -> bool:
+    low = (text or "").lower()
+    return any(k in low for k in _ONBOARD_HINTS)
+
+
+# 请求原文落盘目录：bridge.log 每行只留前 300 字，出问题时看不到请求全貌
+# （2026-12-06 首轮「多回一句」就只能靠 Orca 源码反推）。每轮一个文件，只留最近 N 个。
+PROMPT_DIR = os.environ.get("BRIDGE_PROMPT_DIR") or os.path.join(HERE, "prompts")
+PROMPT_KEEP = int(os.environ.get("BRIDGE_PROMPT_KEEP", "300"))
+
+
+def _dump_prompt(params: dict) -> None:
+    try:
+        os.makedirs(PROMPT_DIR, exist_ok=True)
+        name = "%s-%s.txt" % (time.strftime("%Y%m%d-%H%M%S"), (params.get("sessionId") or "nosid")[-8:])
+        with open(os.path.join(PROMPT_DIR, name), "w", encoding="utf-8") as fh:
+            fh.write("time=%s pid=%d sessionId=%s\n"
+                     % (time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid(), params.get("sessionId")))
+            for i, b in enumerate(params.get("prompt") or []):
+                if not isinstance(b, dict):
+                    continue
+                body = b.get("text")
+                if body is None:
+                    res = b.get("resource") or {}
+                    body = res.get("text") or ("[uri] %s" % (b.get("uri") or ""))
+                fh.write("\n===== block %d type=%s chars=%d =====\n%s\n"
+                         % (i + 1, b.get("type"), len(body or ""), body or ""))
+        old = sorted(f for f in os.listdir(PROMPT_DIR) if f.endswith(".txt"))[:-PROMPT_KEEP]
+        for f in old:
+            try:
+                os.remove(os.path.join(PROMPT_DIR, f))
+            except OSError:
+                pass
+    except Exception as e:
+        log("请求原文落盘失败：%r" % (e,))
+
+
+def _extract_user_text(parts, user_parts):
+    """从 Orca 发来的 prompt 块里取出用户真正说的话，返回 (用户话, 类型)。
+
+    类型四种：user（正常提问）、sys_only（只有宿主管控文本）、ping（只有一个标点）、
+    onboarding（新建 bot 的首轮设置指令）。只做判断、没有副作用，
+    tests/test_prompt_parse.py 直接测它；遇到新格式时先往那里加一条用例。
+
+    Orca 会在 prompt 前面塞宿主管控前缀：`[Orca: ...]`（first-run 规则、上下文提醒）
+    或 `[Your SOUL.md was updated; ...]`，而**用户这句话常常就拼在前缀后面**。
+    原样发给豆包会答非所问（回「Hi! What should I start on?」）；整条丢掉又会把
+    用户的话一起吞掉。实测过的几种形状（都收录在测试里）：
+      "[Orca: ...] 你是谁？"
+      "[Your SOUL.md was updated; ...] <<<SOUL.md ... >>>\\n[Orca: ...]\\n测试四：你是谁"
+      "[Orca: 规则一路铺到最后一句，没有 ]Explain a feature when it comes up. 你是谁？"
+      "[Orca: ...] ## First run\\n- 规则条目…\\n你是谁？\\nOrca: you were just created. ..."
+    """
+    question = "\n".join(p for p in parts if p).strip()
+    # 多条前缀会串在一起发，循环剥，直到剩下的不再以 [Orca: / [Your SOUL.md 开头。
+    for _ in range(4):
+        if question.startswith("[Your SOUL.md"):
+            _tag = "SOUL 变更提醒"
+        elif question.startswith("[Orca:"):
+            _tag = "宿主管控指令"
+        else:
+            break
+        if _tag == "SOUL 变更提醒" and ">>>" in question:
+            _cut = question.rfind(">>>") + 3          # SOUL 正文以 >>> 收尾
+        elif question.rfind("]") >= 0:
+            _cut = question.rfind("]") + 1            # 指令以 ] 收尾
+        elif "## First run" in question:
+            _cut = 0          # 没有 ] 的首轮规则：不能整条丢掉，交给 _orca_tail 按规则结束句切
+        else:
+            _cut = len(question)
+        if _cut >= len(question):
+            _cut = len(question)
+        _before = question
+        question = question[_cut:].strip()
+        log("剥掉一段 Orca 的%s（%d 字 → 剩 %d 字）" % (_tag, len(_before), len(question)))
+    if not question or _is_onboarding(question):
+        # 分块发的那一半：把「不是 [Orca: 开头」的块捞回来当用户话。
+        _uo = "\n".join(user_parts).strip()
+        if _uo and not _is_onboarding(_uo):
+            log("从独立块取到用户话（%d 字）" % len(_uo))
+            question = _uo
+    if _is_onboarding(question):
+        # 用户的话可能夹在规则正文和结尾那句 Orca 提示之间，先从中间抠出来再判断。
+        _tail = _orca_tail(question)
+        if _tail and not _is_onboarding(_tail):
+            log("从 onboarding 文本里取到用户话（%d 字）" % len(_tail))
+            question = _tail
+    if not question:
+        return "", "sys_only"
+    if _is_ping(question):
+        return question, "ping"
+    if _is_onboarding(question):
+        return question, "onboarding"
+    return question, "user"
+# <<< orca-prompt
+
+
+
+class LocalAcp:
+    """ACP 服务：JSON-RPC 走 stdin/stdout，问题交给 千问办公 桌面版回答。"""
+
+    def __init__(self):
+        self.sessions = {}
+        self.lock = threading.Lock()
+        self.write_lock = threading.Lock()
+        self.mode = "default"
+        self.active = 0             # 正在跑的轮数（stdin EOF 时据此决定要不要按停）
+        self.catalog = None
+        self.intended = {}
+        self.reported = {}
+
+    # ---------------- 目录 / 选项 ----------------
+    def get_catalog(self):
+        if self.catalog is None:
+            self.catalog = load_catalog()
+        return self.catalog
+
+    def config_options(self, refresh=True):
+        """configOptions：mode（必须带 category='mode'）、model（category='model'）。
+
+        currentValue 一定现读应用里的真实模型——Orca 有 adoptSatisfiedWrite：
+        上报值等于用户选的值时它会跳过 set_config_option，只有真实值才能让
+        「在 Orca 里换模型 → 千问办公 真的换」成立。
+        """
+        cat = self.get_catalog()
+        models = list(cat.get("models") or FALLBACK_MODELS)
+        names = cat.get("names") or {}
+        cur = None
+        if refresh:
+            try:
+                cur = live_current()
+            except Exception as e:
+                log("读当前模型失败：%r" % (e,))
+                reset_cdp()
+        if cur:
+            cat["current"] = cur
+            save_catalog(cat)
+        cur = cur or cat.get("current") or "标准"
+        if cur not in models:
+            models.append(cur)
+        self.reported = {"model": cur}
+        return [
+            {
+                "id": "mode",
+                "name": "权限模式",
+                "type": "select",
+                "category": "mode",
+                "currentValue": self.mode,
+                "options": [
+                    {"value": "default", "name": "每次询问"},
+                    {"value": "fullAccess", "name": "完全访问"},
+                ],
+            },
+            {
+                "id": "model",
+                "name": "模型",
+                "type": "select",
+                "category": "model",
+                "currentValue": cur,
+                "options": [{"value": m, "name": names.get(m) or m} for m in models],
+            },
+        ]
+
+    def apply_model(self, value):
+        """真的去 千问办公 的模型菜单里切。"""
+        value = str(value)
+        if value == "默认":  # 早期版本只上报过一个「默认」，机器人记录里可能还存着它
+            value = "标准"
+        self.intended["model"] = value
+        try:
+            ok, info = self._switch_model(value)
+        except Exception as e:
+            log("set_model %r 失败：%r" % (value, e))
+            reset_cdp()
+            ok, info = False, repr(e)
+        log("apply model=%r ok=%s info=%r" % (value, ok, info))
+        if not ok:
+            return False
+        cat = self.get_catalog()
+        cat["current"] = value
+        save_catalog(cat)
+        return True
+
+    def _switch_model(self, value):
+        """打开千问办公的模型菜单点选 value，再读按钮上的字确认。"""
+        with _CDP_LOCK:
+            cdp = CDP()
+            if not _open_menu(cdp):
+                return False, "模型菜单打不开"
+            try:
+                r = _menu_choose(cdp, value)
+                time.sleep(0.6)
+            finally:
+                _close_menu(cdp)
+            cur = cdp.js(_JS_MENU_CURRENT)
+        if r != "clicked" or cur != value:
+            log("切模型 %r 未生效：选择=%r，应用当前=%r" % (value, r, cur))
+            return False, "应用里现在是 %r" % (cur,)
+        return True, cur
+
+    def sync_model(self, sid):
+        """发问前对齐：用户可能在桌面版手动换过模型。"""
+        try:
+            cur = live_current()
+        except Exception as e:
+            log("sync 读模型失败：%r" % (e,))
+            reset_cdp()
+            return
+        want = self.intended.get("model")
+        if want and cur and cur != want:
+            log("sync: 应用当前 %r，Orca 要 %r → 重新切" % (cur, want))
+            self.apply_model(want)
+            cur = live_current() or want
+        if cur and cur != self.reported.get("model"):
+            log("sync: 应用侧已变成 %r，回推给 Orca" % (cur,))
+            cat = self.get_catalog()
+            cat["current"] = cur
+            save_catalog(cat)
+            self.notify("session/update", {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": self.config_options(refresh=False),
+                },
+            })
+
+    # ---------------- 传输 ----------------
+    def send(self, obj):
+        line = json.dumps(obj, ensure_ascii=False)
+        with self.write_lock:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+
+    def notify(self, method, params):
+        self.send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def reply(self, rid, result=None, error=None):
+        if error is not None:
+            self.send({"jsonrpc": "2.0", "id": rid, "error": error})
+        else:
+            self.send({"jsonrpc": "2.0", "id": rid,
+                       "result": result if result is not None else {}})
+
+    # ---------------- 方法 ----------------
+    def handle(self, msg):
+        method = msg.get("method")
+        rid = msg.get("id")
+        params = msg.get("params") or {}
+
+        if method == "initialize":
+            self.reply(rid, {
+                "protocolVersion": PROTOCOL_VERSION,
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "promptCapabilities": {"image": False, "audio": False,
+                                           "embeddedContext": True},
+                    "sessionCapabilities": {},
+                },
+                "authMethods": [],
+            })
+            return
+        if method == "authenticate":
+            self.reply(rid, {})
+            return
+        if method == "session/new":
+            sid = "qw-%s" % uuid.uuid4().hex[:16]
+            instr, src = instructions_for(params)
+            with self.lock:
+                self.sessions[sid] = {"first": True, "system_prompt": instr,
+                                      "settings_path": src,
+                                      "cancelled": threading.Event()}
+            log("session/new -> %s (instructions %d 字，来自 %s)"
+                % (sid, len(instr), src or "无"))
+            self.reply(rid, {"sessionId": sid, "configOptions": self.config_options()})
+            return
+        if method == "session/load":
+            sid = params.get("sessionId") or ("qw-%s" % uuid.uuid4().hex[:16])
+            instr, src = instructions_for(params)
+            with self.lock:
+                self.sessions[sid] = {"first": True, "system_prompt": instr,
+                                      "settings_path": src,
+                                      "cancelled": threading.Event()}
+            log("session/load -> %s（instructions %d 字）" % (sid, len(instr)))
+            self.reply(rid, {"configOptions": self.config_options()})
+            return
+        if method in ("session/set_mode", "session/set_session_mode"):
+            self.reply(rid, {})
+            return
+        if method == "session/set_model":
+            model = params.get("modelId") or params.get("model") or params.get("value")
+            if model:
+                self.apply_model(model)
+            self.reply(rid, {"configOptions": self.config_options()})
+            return
+        if method in ("session/set_config_option", "session/update_config", "session/config"):
+            log("set_config_option: %r" % (params,))
+            cfg_id = params.get("configId") or "mode"
+            value = params.get("value")
+            if cfg_id == "mode":
+                if value in ("default", "fullAccess"):
+                    self.mode = value
+                self.reply(rid, {"configOptions": self.config_options()})
+                return
+            if cfg_id == "model":
+                self.apply_model(value)
+                self.reply(rid, {"configOptions": self.config_options()})
+                return
+            is_bool = params.get("type") == "boolean" or isinstance(value, bool)
+            if is_bool:
+                option = {"id": cfg_id, "name": str(cfg_id), "type": "boolean",
+                          "currentValue": bool(value)}
+            else:
+                option = {"id": cfg_id, "name": str(cfg_id), "type": "select",
+                          "currentValue": value if value is not None else "",
+                          "options": [{"value": value, "name": str(value)}]
+                          if value is not None else []}
+            self.reply(rid, {"configOptions": [option]})
+            return
+        if method == "session/cancel":
+            sid = params.get("sessionId")
+            with self.lock:
+                sess = self.sessions.get(sid)
+            if sess:
+                sess["cancelled"].set()
+            # Orca 的 cancel 经常落到一个新拉起的桥进程上（里面没有这条会话），
+            # 所以按停 千问办公 要无条件执行 —— 它本来就是个全局动作。
+            log("cancel: %s（本进程%s该会话）" % (sid, "有" if sess else "没有"))
+            self._stop_generation()
+            if rid is not None:
+                self.reply(rid, {})
+            return
+        if method == "session/prompt":
+            self.start_prompt(rid, params)
+            return
+        if rid is not None:
+            log("unknown method (replying {}): %s" % method)
+            self.reply(rid, {})
+
+    # ---------------- 提问 ----------------
+    def _stop_generation(self):
+        """按停 千问办公 桌面版里正在生成的那一轮（同步做）。
+
+        Orca 暂停/停止会发 session/cancel，但应用自己不会停 —— 早先桥只结束等待，
+        千问办公 还在接着写。必须同步：Orca 发完 cancel 常常一秒内就断开 stdin。
+        这里用一条独立连接去点停止按钮，不抢正在用的那条。
+        """
+        try:
+            c = _connect_cdp()
+            res = c.stop()
+            log("已请求 千问办公 停止生成：%r" % (res,))
+            return res
+        except Exception as e:
+            log("停止 千问办公 生成失败：%r" % (e,))
+            return None
+
+    def start_prompt(self, rid, params):
+        sid = params.get("sessionId")
+        with self.lock:
+            sess = self.sessions.get(sid)
+        if not sess:
+            self.reply(rid, error={"code": -32602, "message": "unknown sessionId"})
+            return
+        sess["cancelled"].clear()
+
+        parts = []
+        for b in params.get("prompt") or []:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "text":
+                parts.append(b.get("text") or "")
+            elif b.get("type") == "resource_link":
+                parts.append("[文件] %s" % (b.get("uri") or ""))
+            elif b.get("type") == "resource":
+                res = b.get("resource") or {}
+                if res.get("text"):
+                    parts.append(res["text"])
+        question = "\n".join(p for p in parts if p).strip()
+        if not question:
+            self.reply(rid, {"stopReason": "end_turn"})
+            return
+
+        _dump_prompt(params)
+        user_parts = [p for p in parts if not _is_sys_block(p)]
+        # 与豆包桥同一段解析（见文件上方 orca-prompt 段）：先取出用户真正说的话
+        question, _kind = _extract_user_text(parts, user_parts)
+        if _kind in ("sys_only", "ping", "onboarding"):
+            if _kind == "sys_only":
+                sess["first"] = True
+            text = {"sys_only": "（已收到开机设定，等你的消息。）",
+                    "ping": "（我在，有具体的事直接说就行。）",
+                    "onboarding": "（我在。直接说要做什么就行。）"}[_kind]
+            self.notify("session/update", {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk",
+                           "content": {"type": "text", "text": text}},
+            })
+            self.reply(rid, {"stopReason": "end_turn"})
+            log("这一轮没有可答的用户话（%s），本地回一句，不打扰 千问办公" % _kind)
+            return
+
+        first = sess["first"]
+        sess["first"] = False
+        sys_prompt = (sess.get("system_prompt") or "").strip()
+        if first and sys_prompt:
+            # 输入框吃不下几万字：前 3000 字内联，其余靠指回原文件补齐
+            head = sys_prompt
+            if len(sys_prompt) > 3000:
+                head = sys_prompt[:3000] + "\n……（其余设定已省略）"
+            pointer = ""
+            if len(sys_prompt) > 3000 and sess.get("settings_path"):
+                pointer = ("\n\n【完整设定（共 %d 字）在 %s\n"
+                           "需要细节时先读这个文件，再回答】"
+                           % (len(sys_prompt), sess["settings_path"]))
+            question = ("【以下是你在这个对话里的常驻设定，请严格遵守】\n%s%s\n\n【用户消息】\n%s"
+                        % (head, pointer, question))
+            sess["system_prompt"] = ""
+            log("首轮已注入常驻设定 %d 字（全文 %d 字，文件 %s）"
+                % (len(head), len(sys_prompt), sess.get("settings_path") or "无"))
+
+        def emit(text):
+            if not text:
+                return
+            self.notify("session/update", {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk",
+                           "content": {"type": "text", "text": text}},
+            })
+
+        def worker():
+            self.active += 1
+            try:
+                try:
+                    self.sync_model(sid)
+                except Exception as e:
+                    log("sync_model 失败：%r" % (e,))
+                try:
+                    self._ask(question, first, emit, sess["cancelled"], rid, sess)
+                except Exception as e:
+                    log("ask 异常：%r" % (e,))
+                    reset_cdp()
+                    emit("（千问办公 没回话：%s）" % (e,))
+                    self.reply(rid, {"stopReason": "end_turn"})
+            finally:
+                self.active -= 1
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    _IMG_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp",
+                "image/gif": "gif", "image/bmp": "bmp"}
+
+    def _emit_media(self, cdp, emit, sess):
+        """答完之后补发图片与附件链接。
+
+        Orca 的 ACP 客户端只累加 text 块，图只能落盘给路径；附件同理。
+        """
+        base = os.path.dirname((sess or {}).get("settings_path") or "") or \
+            os.path.join(os.path.expanduser("~"), ".qwenwork", "bridge-media")
+        d = os.path.join(base, "images")
+        imgs = cdp.answer_images()
+        for im in imgs:
+            data = im.get("data") or ""
+            raw = b""
+            mime = "image/png"
+            if data.startswith("data:") and "," in data:
+                head, _, b64 = data.partition(",")
+                if ";" in head:
+                    mime = head[5:head.index(";")] or mime
+                import base64
+                try:
+                    raw = base64.b64decode(b64)
+                except Exception:
+                    raw = b""
+            dim = "%dx%d" % (int(im.get("w") or 0), int(im.get("h") or 0))
+            if not raw:
+                src = im.get("src") or ""
+                if src:
+                    emit("\n\n（千问办公 回了张图，%s，地址：%s）\n" % (dim, src))
+                continue
+            try:
+                os.makedirs(d, exist_ok=True)
+                fn = time.strftime("%Y%m%d-%H%M%S") + "-%03d.%s" % (
+                    int(time.time() * 1000) % 1000, self._IMG_EXT.get(mime, "png"))
+                path = os.path.join(d, fn)
+                with open(path, "wb") as f:
+                    f.write(raw)
+            except Exception as e:
+                log("图片写盘失败：%r" % (e,))
+                continue
+            emit("\n\n（千问办公 回了张图，%s %d KB，已存到：%s）\n"
+                 % (dim, max(1, len(raw) // 1024), path))
+            log("图片落盘：%s（%d 字节）" % (path, len(raw)))
+        for f in cdp.answer_files():
+            emit("\n（附件：%s → %s）\n" % ((f.get("name") or "文件")[:60], f.get("url") or ""))
+
+    def _ask(self, question, first, emit, cancelled, rid, sess=None):
+        t0 = time.time()
+        log("ask(first=%s): %s" % (first, question[:80].replace("\n", " ")))
+        with _CDP_LOCK:
+            cdp = CDP()
+            if first:
+                r = cdp.new_task()
+                # 「按钮还没出现」多半是界面没加载完，等一等人再点；其他失败不重复点
+                for _ in range(3):
+                    if r != "no-btn":
+                        break
+                    time.sleep(3)
+                    _wait_ready(cdp, 10)
+                    r = cdp.new_task()
+                if r != "clicked":
+                    # 点「新建任务」没真的切走就发出去，消息会落进上一条旧对话
+                    # （12-06 踩过：发进了 18 小时前那个会话）。宁可这轮不发。
+                    log("new_task failed: %s" % r)
+                    emit("（千问办公 切不到新任务：%s，这轮没发。）" % r)
+                    self.reply(rid, {"stopReason": "end_turn"})
+                    return
+                time.sleep(1.2)
+            # 按「这句话对应的那条用户消息」定位本轮，不用条数：切换任务时上一个
+            # 对话的页面不会立刻撤掉，条数会一会儿多一会儿少（12-06 实测因此等到超时）。
+            before = 0
+            before_ans = ""
+            before_imgs = set()
+            if not cdp.send(question):
+                self.reply(rid, {"stopReason": "end_turn"})
+                emit("（千问办公 没发出去：%s）" % (getattr(cdp, "last_error", "") or "未知原因"))
+                return
+            log("sent in %.1fs" % (time.time() - t0))
+
+            sent_text = ""
+            last_change = time.time()
+            deadline = time.time() + ASK_TIMEOUT
+            started = False
+            while time.time() < deadline:
+                if cancelled.is_set():
+                    self.reply(rid, {"stopReason": "cancelled"})
+                    return
+                loc = cdp._locate(question) or {}
+                now_cnt = 1 if loc.get("found") else 0
+                if now_cnt > before:
+                    started = True
+                cur = loc.get("answer") or ""
+                # 生成中的「千问办公 / 已处理 Ns / 思考中」这类外壳不算正文，
+                # 只累计真正的 markdown 文本；答完再一次性分片发出去。
+                if cur != sent_text:
+                    sent_text = cur
+                    last_change = time.time()
+                # 「这一轮有了新内容」有两种表现：多出一条 .cr-agent（常见），
+                # 或者还是同一个气泡但正文变了（消息续在原轮里）。早先只看条数，
+                # 第二种情况会一直 started=False，硬等满 ASK_TIMEOUT —— 表现就是
+                # 在 Orca 里暂停/停止一次之后，千问办公 再也不回话。
+                fresh = started or (sent_text.strip() and sent_text != before_ans)
+                # 纯图片/纯附件回复：正文是空的，下面的 fresh 永远不成立，
+                # 会硬等到 ASK_TIMEOUT。没有文字但有图，就按答完处理。
+                _media_new = False
+                if (not sent_text.strip()) and time.time() - last_change >= 3.0:
+                    try:
+                        _media_new = any(
+                            _im_sig(im) not in before_imgs
+                            for im in cdp.answer_images())
+                    except Exception:
+                        _media_new = False
+                if _media_new:
+                    log("done in %.1fs（只有图片，没有文字）" % (time.time() - t0))
+                    try:
+                        self._emit_media(cdp, emit, sess)
+                    except Exception as e:
+                        log("media failed: %r" % (e,))
+                    self.reply(rid, {"stopReason": "end_turn"})
+                    return
+                idle_ok = (time.time() - last_change >= 1.0 and not cdp.busy()) or (time.time() - last_change >= 20)
+                if idle_ok and fresh and sent_text.strip():
+                    log("done in %.1fs, %d chars" % (time.time() - t0, len(sent_text)))
+                    step = 400
+                    for i in range(0, len(sent_text), step):
+                        if cancelled.is_set():
+                            self.reply(rid, {"stopReason": "cancelled"})
+                            return
+                        emit(sent_text[i:i + step])
+                        time.sleep(0.02)
+                    try:
+                        self._emit_media(cdp, emit, sess)
+                    except Exception as e:
+                        log("media failed: %r" % (e,))
+                    self.reply(rid, {"stopReason": "end_turn"})
+                    return
+                time.sleep(0.5)
+        log("timeout after %.0fs" % (time.time() - t0))
+        # 超时也要说话：空 turn 在 Orca 里只是"没内容"，用户完全不知道发生了什么。
+        emit("（千问办公 %.0f 秒没给完答案，这轮先停在这里。）" % (time.time() - t0))
+        self.reply(rid, {"stopReason": "end_turn"})
+
+    def serve(self):
+        rotate_logs()
+        log("local serve start argv=%r" % (sys.argv,))
+        while True:
+            try:
+                raw = sys.stdin.buffer.readline()
+            except Exception as e:
+                log("stdin 读失败：%r" % (e,))
+                return
+            if not raw:
+                log("stdin EOF -> exit（在跑 %d 轮）" % self.active)
+                if self.active > 0:
+                    # Orca 关掉桥时 千问办公 不会自己停，走之前先按停
+                    self._stop_generation()
+                return
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            log("recv: %s" % line[:160])
+            try:
+                msg = json.loads(line)
+            except Exception:
+                log("bad json: %s" % line[:200])
+                continue
+            try:
+                self.handle(msg)
+            except Exception as e:
+                log("handler 出错：%r" % (e,))
+                if msg.get("id") is not None:
+                    self.reply(msg["id"], error={"code": -32603, "message": repr(e)[:300]})
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if "--version" in argv or "-v" in argv:
+        print(VERSION)
+        return 0
+    if "--help" in argv or "-h" in argv:
+        print(__doc__)
+        return 0
+    if "--acp" not in argv and "--acp-transport" not in argv:
+        sys.stderr.write("qwenwork.exe（Orca 桥）只支持 --acp / --version\n")
+        return 2
+    LocalAcp().serve()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
