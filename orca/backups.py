@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""backups.py — Orca 备份的登记、自动清理和复原。给桌面工具「orca智能体增加」用。
+r"""backups.py — Orca 备份的登记、自动清理和复原。给桌面工具「orca智能体增加」用。
 
 每次「加入」「修复」之前，脚本都会把 Orca 当时的状态存成一个备份目录：
 
@@ -16,15 +16,22 @@
                         打包工作副本、登记表），然后重启 Orca。
 
 命令行：
-    python backups.py --list                列出可用来复原的备份
-    python backups.py --rotate              清理旧备份
-    python backups.py --restore <备份目录>   复原
+    python backups.py --list                 列出可用来复原的备份
+    python backups.py --rotate               清理旧备份
+    python backups.py --restore <备份目录>    复原到某次操作之前
+    python backups.py --restore-original     回到原版 Orca（去掉所有后加的智能体）
+    python backups.py --make-original        重建原版基准（一般用不到，缺失时会自动重建）
+
+「原版 Orca」存在 D:\Tools\orca\original-backup 里，永久保留。第一次从最早的主程序包备份重建；
+以后每次给「还没有豆包的 Orca」恢复豆包时，会顺手把当时的 Orca 记为新的原版（Orca 升级后文件会变）。
 """
 import glob
+import hashlib
 import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -165,6 +172,171 @@ def rotate_async():
         pass
 
 
+# ---------------------------------------------------------------- 原版
+
+ORIGINAL = os.path.join(HERE, "original-backup")     # 永久保留，不参与自动清理
+BAK_RE_STAMP = re.compile(r"(\d{8})_(\d{6})")
+
+
+def _sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _asar_unpacked(path):
+    """从主程序包的头部读出「解包到磁盘」的文件清单：{相对路径: sha256}。"""
+    with open(path, "rb") as fh:
+        head = fh.read(16)
+        n = struct.unpack("<I", head[12:16])[0]
+        tree = json.loads(fh.read(n).decode("utf-8"))
+    out = {}
+
+    def walk(node, rel):
+        for name, child in node.get("files", {}).items():
+            p = rel + "/" + name if rel else name
+            if "files" in child:
+                walk(child, p)
+            elif child.get("unpacked"):
+                out[p] = ((child.get("integrity") or {}).get("hash") or "").lower()
+
+    walk(tree, "")
+    return out
+
+
+def _write_original_meta():
+    with open(os.path.join(ORIGINAL, "info.json"), "w", encoding="utf-8") as fh:
+        json.dump({"kind": "original", "label": "原版 Orca（没有任何后加的智能体）",
+                   "agent": "", "time": time.strftime("%Y-%m-%d %H:%M:%S")}, fh, ensure_ascii=False, indent=1)
+    with open(os.path.join(ORIGINAL, "custom-agents.json"), "w", encoding="utf-8") as fh:
+        json.dump({"agents": {}}, fh, ensure_ascii=False, indent=1)
+
+
+def _swap_in(tmp):
+    if os.path.isdir(ORIGINAL):
+        _rmtree(ORIGINAL)
+    os.replace(tmp, ORIGINAL)
+    _write_original_meta()
+
+
+def _bak_key(path):
+    m = BAK_RE_STAMP.search(os.path.basename(path))
+    return "".join(m.groups()) if m else "0"
+
+
+def make_original(asar_path=None):
+    """重建「原版 Orca」的完整状态，存在 original-backup 里。
+
+    原版主程序包还在（Orca 目录下最早的那份 app.asar.bak-doubao-*）。它头部记着每个外部
+    文件的校验值：磁盘上的文件和它一致的直接用；被改过的，到同目录的 .bak-* 副本里找
+    校验值一致的那一份。返回 (是否成功, 说明)。"""
+    if not asar_path:
+        cands = sorted(glob.glob(os.path.join(RES, ASAR_BAK)), key=_bak_key)
+        with open(cands[0], "rb") as fh:
+            asar_path = cands[0] if b"DoubaoAgentSpecOrca" not in fh.read() else None
+        if not asar_path:
+            return False, "Orca 目录下最早的主程序包备份里已经有豆包条目，找不到原版"
+    with open(asar_path, "rb") as fh:
+        if b"DoubaoAgentSpecOrca" in fh.read():
+            return False, "%s 里已经有豆包条目，不是原版" % os.path.basename(asar_path)
+    want = _asar_unpacked(asar_path)
+    tmp = ORIGINAL + ".tmp"
+    if os.path.isdir(tmp):
+        _rmtree(tmp)
+    os.makedirs(os.path.join(tmp, "unpacked_out"))
+    shutil.copy2(asar_path, os.path.join(tmp, "app.asar"))
+    same = found = 0
+    missing = []
+    absent = 0     # 清单里有、但安装时本来就不会写到磁盘上的条目
+    for rel, h in want.items():
+        # 清单里的路径自带 out/ 前缀
+        cur = os.path.join(os.path.dirname(UNP_OUT), rel.replace("/", os.sep))
+        dst = os.path.join(tmp, "unpacked_out", rel[len("out/"):].replace("/", os.sep))
+        src = cur if (h and os.path.exists(cur) and _sha(cur) == h) else None
+        if src:
+            same += 1
+        else:
+            for cand in glob.glob(cur + ".bak-*"):
+                if h and _sha(cand) == h:
+                    src = cand
+                    found += 1
+                    break
+        if not src:
+            if os.path.exists(cur) or glob.glob(cur + ".bak-*"):
+                missing.append(rel)      # 磁盘上有这个文件，却找不到原版的那一份
+            else:
+                absent += 1
+            continue
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst)
+    if missing or same < 1000:
+        _rmtree(tmp)
+        return False, ("有 %d 个原版文件找不到（例如 %s），没有生成原版备份" % (len(missing), missing[:3])
+                       if missing else "磁盘上的文件和原版对不上（一致的只有 %d 个）" % same)
+    _swap_in(tmp)
+    return True, ("原版 Orca 已保存到 %s（磁盘上的外部文件 %d 个：现在就是原样的 %d 个，从旁边的副本找回 %d 个；"
+                  "另有 %d 个条目安装时本来就不落盘，不用管）"
+                  % (ORIGINAL, same + found, same, found, absent))
+
+
+def keep_original(back):
+    """给「还没有豆包的 Orca」打补丁之前调用：那时的 Orca 就是原版，留一份永久的。
+    Orca 升级后它的文件会变，所以和已有的原版不一样时替换掉。"""
+    src_asar = os.path.join(back, "app.asar")
+    try:
+        with open(src_asar, "rb") as fh:
+            if b"DoubaoAgentSpecOrca" in fh.read():
+                return
+        cur = os.path.join(ORIGINAL, "app.asar")
+        if os.path.exists(cur) and _sha(cur) == _sha(src_asar):
+            return
+        tmp = ORIGINAL + ".tmp"
+        if os.path.isdir(tmp):
+            _rmtree(tmp)
+        # 备份目录里的文件以后不会再被改写，用硬链接即可：不占空间，也不用再复制几千个文件
+        shutil.copytree(back, tmp, copy_function=os.link,
+                        ignore=shutil.ignore_patterns("info.json", "custom-agents.json", "packed"))
+        _swap_in(tmp)
+        say("原版", "已把这次的原版 Orca 记为还原基准：" + ORIGINAL)
+    except OSError as e:
+        say("原版", "记录原版失败（不影响本次操作）：%r" % (e,))
+
+
+def snapshot(label, agent=""):
+    """把 Orca 现在的状态存成一个备份（主程序包、解包目录、打包工作副本、登记表）。"""
+    back = os.path.join(HERE, "agent-backup-" + time.strftime("%Y%m%d-%H%M%S"))
+    os.makedirs(back)
+    shutil.copy2(ASAR, os.path.join(back, "app.asar"))
+    shutil.copytree(UNP_OUT, os.path.join(back, "unpacked_out"))
+    rels = {"out/preload/index.js"}
+    for pat in ("main-startup-*.js", "main-lazy-misc-*.js"):
+        rels |= {os.path.relpath(p, PACKED).replace("\\", "/")
+                 for p in glob.glob(os.path.join(PACKED, "out", "main", "chunks", pat))
+                 if ".bak-" not in os.path.basename(p)}
+    for rel in rels:
+        dst = os.path.join(back, "packed", rel.replace("/", os.sep))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(os.path.join(PACKED, rel.replace("/", os.sep)), dst)
+    note(back, "snapshot", label, agent)
+    say("备份", "当前状态已备份 -> %s" % back)
+    return back
+
+
+def restore_original(with_snapshot=True):
+    """回到原版 Orca：去掉所有后加的智能体。先给现在的状态留一份备份
+    （调用方已经留过时传 with_snapshot=False，避免留两份一样的）。"""
+    if not os.path.exists(os.path.join(ORIGINAL, "app.asar")):
+        ok, msg = make_original()
+        say("原版", msg)
+        if not ok:
+            return 2
+    if with_snapshot:
+        snapshot("回到原版之前")
+    return restore(ORIGINAL)
+
+
 # ---------------------------------------------------------------- 复原
 
 def _mirror(src, dst):
@@ -302,9 +474,16 @@ def main():
             say("备份", "%s  %s%s" % (r["when"], r["label"] or "（旧备份，没记录是哪次操作）", "" if r["label"] else "  " + r["path"]))
         return 0
     if a[0] == "--rotate":
-        return 0 if rotate() else 0
+        rotate()
+        return 0
     if a[0] == "--restore" and len(a) > 1:
         return restore(a[1])
+    if a[0] == "--restore-original":
+        return restore_original()
+    if a[0] == "--make-original":
+        ok, msg = make_original()
+        say("原版", msg)
+        return 0 if ok else 2
     print(__doc__)
     return 2
 

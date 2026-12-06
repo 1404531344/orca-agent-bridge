@@ -141,6 +141,8 @@ shutil.copytree(UNP_OUT, os.path.join(BACK, "unpacked_out"))
 say("1", "已备份 app.asar 与 app.asar.unpacked\\out -> %s" % BACK)
 import backups
 backups.note(BACK, "restore-doubao", "恢复豆包之前")
+# 这时的 Orca 还没有豆包，就是原版：记为「回到原版」的还原基准（Orca 升级后会自动更新）
+backups.keep_original(BACK)
 
 # ---------------------------------------------------------------- 2 关 Orca
 subprocess.run([PWSH, "-NoProfile", "-Command",

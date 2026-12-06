@@ -10,7 +10,8 @@
   * 别的程序：试一下它是否支持 ACP 协议（Orca 和智能体对话用的协议）。
     支持的话可以一键加入 Orca 的智能体下拉框（会先备份，Orca 自动重启；出问题自动还原）。
   * 「复原…」：每次加入、修复之前都会自动留一份备份（每类只保留最近 2 份，旧的后台自动清理）。
-    选中一份，Orca 就还原成那次操作之前的状态。
+    选中一份，Orca 就还原成那次操作之前的状态；「回到原版 Orca」则一次去掉所有后加的智能体。
+  * 选中一个已经在 Orca 里的后加智能体（豆包、千问办公等），可以把它单独卸载，其余的自动重新加入。
 
 命令行（不开窗口）：
     python agent_adder.py --scan              扫描全部
@@ -112,7 +113,7 @@ def scan_doubao():
                     "需要重新注入到 Orca（会自动备份并重启 Orca）", action="repair")
     if not os.path.exists(shim):
         return _row("doubao", "豆包", "缺少桥接", "运行仓库里的 install.cmd 重新安装桥接")
-    return _row("doubao", "豆包", "已就绪", shim)
+    return _row("doubao", "豆包", "已就绪", shim, action="uninstall")
 
 
 def scan_workbuddy():
@@ -134,7 +135,7 @@ def scan_qwenwork():
     if not all(os.path.exists(p) for p in shims):
         return _row("qwenwork", "千问办公", "缺少桥接",
                     "缺少 %s；按仓库 qwenwork 目录里的 qwenwork_shim.cs 重新编译垫片" % shims[0])
-    return _row("qwenwork", "千问办公", "已就绪", shims[0])
+    return _row("qwenwork", "千问办公", "已就绪", shims[0], action="uninstall")
 
 
 def agent_id_from(path):
@@ -208,7 +209,7 @@ def scan_custom(path, args, label=""):
         return _row("custom", os.path.basename(path), "无法识别", note)
     shown = label or agent_name or os.path.splitext(os.path.basename(path))[0]
     if in_orca(aid):
-        return _row(aid, shown, "已加入 Orca", note)
+        return _row(aid, shown, "已加入 Orca", note, action="uninstall")
     if not re.match(r"^[a-z][a-z0-9_]{1,31}$", aid):
         return _row(aid, shown, "支持 ACP", note + "；文件名推不出可用的 id（需要小写字母开头的英文文件名），请改个文件名再扫描")
     return _row(aid, shown, "支持 ACP，未加入 Orca", note + "；可以加入 Orca 的智能体下拉框",
@@ -296,11 +297,17 @@ def add_to_orca(agent_id, label, command, args, home="", icon=""):
     return run_orca_tool("把「%s」加入 Orca" % label, script, more)
 
 
+def uninstall(agent_id, name):
+    return run_orca_tool("卸载「%s」" % name, "uninstall_agent.py", ["--id", json.dumps(agent_id)])
+
+
 def do_action(row):
     if row["action"] == "install":
         return install(row["pkg"])
     if row["action"] == "repair":
         return repair_doubao()
+    if row["action"] == "uninstall":
+        return uninstall(row["id"], row["name"])
     if row["action"] == "add":
         agent = row.get("agent")
         if agent in BRIDGED:  # 桥接接入的：参数是固定的
@@ -409,8 +416,20 @@ def run_gui():
             ok, msg = run_orca_tool("复原 Orca", "restore_backup.py", ['"%s"' % r["path"]])
             status.set(msg or "已在新的命令行窗口中开始复原，完成后点「重新扫描」。")
 
+        def back_to_original():
+            if not messagebox.askyesno(
+                    "确认回到原版",
+                    "将把 Orca 还原成原版：所有后加的智能体（豆包、千问办公等）都会从下拉框里消失。\n\n"
+                    "Orca 会自动关闭并重启。回退之前的状态会留一份备份，\n想找回时回到这个列表选最上面那份即可。\n\n是否继续？",
+                    parent=win):
+                return
+            win.destroy()
+            ok, msg = run_orca_tool("回到原版 Orca", "backups.py", ["--restore-original"])
+            status.set(msg or "已在新的命令行窗口中开始，完成后点「重新扫描」。")
+
         bar = ttk.Frame(win, padding=(12, 6, 12, 12))
         bar.pack(fill="x")
+        ttk.Button(bar, text="回到原版 Orca（全部去掉）", command=back_to_original).pack(side="left")
         ttk.Button(bar, text="复原到选中的状态", command=go).pack(side="right")
         ttk.Button(bar, text="关闭", command=win.destroy).pack(side="right", padx=8)
 
@@ -430,16 +449,29 @@ def run_gui():
                                        "将重新把豆包注入 Orca。\n\n会先备份原版，过程中 Orca 会自动重启。是否继续？",
                                        parent=root):
                 return
+        elif row["action"] == "uninstall":
+            more = ""
+            if row["id"] == "doubao" and in_orca("qwenwork"):
+                more = "\n\n注意：千问办公是接在豆包后面的，会提示不能单独卸载豆包。\n要全部去掉请用「复原…」里的「回到原版 Orca」。"
+            if not messagebox.askyesno("确认卸载",
+                                       "将把「%s」从 Orca 的智能体下拉框里去掉，其余的智能体会自动重新加入。\n\n"
+                                       "Orca 会自动关闭并重启几次，需要几分钟，期间请不要关 Orca。\n"
+                                       "卸载前的状态会留一份备份，反悔时可在「复原…」里找回。%s\n\n是否继续？"
+                                       % (row["name"], more), parent=root):
+                return
         elif row["action"] == "add":
             extra = "" if in_orca("doubao") else "\n\nOrca 里还没有豆包，会先自动加入豆包再加入它，Orca 会重启两次。"
+            how = ""
+            if row.get("command"):
+                how = "\n\nOrca 以后会用这条命令启动它：\n%s %s" % (row["command"], " ".join(row["args"]))
             if not messagebox.askyesno("确认加入 Orca",
                                        "将把「%s」加入 Orca 的智能体下拉框。\n\n会先备份，过程中 Orca 会自动重启；"
-                                       "任何一步出错都会自动还原。%s\n\n是否继续？" % (row["name"], extra), parent=root):
+                                       "任何一步出错都会自动还原。%s%s\n\n是否继续？" % (row["name"], extra, how), parent=root):
                 return
         ok, msg = do_action(row)
         status.set(msg or "已在新的命令行窗口中开始，完成后点「重新扫描」。")
 
-    action_btn = ttk.Button(bottom, text="安装 / 修复 / 加入 Orca", command=act, state="disabled")
+    action_btn = ttk.Button(bottom, text="安装 / 修复 / 加入 / 卸载", command=act, state="disabled")
     action_btn.pack(side="right")
     ttk.Button(bottom, text="复原…", command=open_restore).pack(side="left", padx=(12, 0))
 

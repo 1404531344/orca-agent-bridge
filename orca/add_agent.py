@@ -331,7 +331,8 @@ def main():
         rollback("Orca 启动后没有进程或出现新的启动错误")
 
     save_registry(load_registry(), a.id, {"label": a.label, "home": a.home, "command": a.command,
-                                          "args": json.loads(a.args), "added": time.strftime("%Y-%m-%d %H:%M")})
+                                          "args": json.loads(a.args), "icon": a.icon or "",
+                                          "added": time.strftime("%Y-%m-%d %H:%M")})
     say("完成", "「%s」已加入 Orca 下拉框。想撤销时在桌面工具「orca智能体增加」里点「复原」。添加前的备份：%s" % (a.label, back))
     backups.rotate_async()
     return 0
