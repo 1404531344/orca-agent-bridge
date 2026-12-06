@@ -20,7 +20,8 @@ Orca  ──stdio ndJSON(ACP)──▶  *_acp.py  ──CDP(127.0.0.1)──▶ 
 | `workbuddy/` | WorkBuddy 桥：ACP 服务（本地 CDP 模式 + 旧 HTTP 网关模式）、CDP 问答器、模型切换器 |
 | `qwenwork/` | 千问办公桥：ACP 服务、CDP 问答器、C# stdio 垫片、给快捷方式加调试端口的脚本 |
 | `orca/` | Orca 侧的一组脚本。`agent_adder.py` 是桌面工具「orca智能体增加」（扫描、安装、加入、复原），`backups.py` 管备份的自动清理和复原，`restore_chain.py` / `add_agent.py` / `inject_agent.py` 负责把智能体加进 Orca，其余是解包、打补丁、重打包 |
-| `docs/` | 架构说明、踩坑记录，以及给新应用写桥的 `接入新应用指南.md` |
+| `tools/` | 冒烟与校验（`smoke_bridge.py`、`verify_inject_doubao.py`），以及运行期工具：`inbox-post.ps1`（任务落盘 + 群消息模板）、`bridge-doctor.ps1`（三个桥一键体检） |
+| `docs/` | 架构说明、踩坑记录、`群聊投递口径.md`（多 bot 协作怎么派活），以及给新应用写桥的 `接入新应用指南.md` |
 
 ## 三个桥的能力对照
 
@@ -29,6 +30,8 @@ Orca  ──stdio ndJSON(ACP)──▶  *_acp.py  ──CDP(127.0.0.1)──▶ 
 | 传输 | stdio ACP | stdio ACP | stdio ACP |
 | 驱动方式 | CDP 9222 | CDP 9223 | CDP 9224 |
 | 模型下拉 | 18 个 | 19 个（含「快速/均衡/极致」三档） | 15 个（标准、高级 + 13 个指定模型，名字后带积分消耗） |
+
+> 模型数量以**应用界面实际显示**为准：12-06 实测豆包 18、WorkBuddy 22、千问 15，应用更新后会变；桥每次都现读界面，不写死。
 | 推理强度 | 5 档（低/中/高/极高/最高） | 无（该应用没有这个维度） | 无（该应用没有这个维度） |
 | 切模型是否真的生效 | 是（写回应用） | 是（写回应用） | 是（在应用的模型菜单里点选） |
 | 权限模式 | 每次询问 / 完全访问 | 每次询问 / 完全访问 | 每次询问 / 完全访问 |
@@ -156,6 +159,26 @@ powershell -ExecutionPolicy Bypass -File .\orca\make_desktop_shortcut.ps1
 打开 Orca → 新建 bot → 智能体下拉选「豆包」「WorkBuddy」或「千问办公」。模型下拉会跟着应用里真实显示的模型走。
 
 两个应用必须先各启动一次并且已登录；豆包用 `start_doubao_cdp.bat` 启动（带 9222），WorkBuddy 直接启动即可（环境变量已固化 9223）。
+
+### 跑起来以后：稳定跑群聊的三条前提
+
+装好只是第一步。多个 bot 在同一个 Orca 群里协作时，真正决定稳定的是下面三条（全文见 `docs/群聊投递口径.md`）：
+
+1. **一个应用只开一个 bot。** 同一个桌面应用只有一个窗口，桥用 `window.lock` 跨进程互斥，同应用两个 bot 是严格排队，不是并行。多开只是把队列拉长；要并行只能跨应用（豆包 9222 / WorkBuddy 9223 / 千问办公 9224 三个窗口）。
+2. **群只传「路径 + md5 + 下一步」，正文 ≤200 字；长活走文件信箱。** 已经排队的桥会往群里发「（…窗口正被另一个机器人占用，这条排队等它跑完…）」——看到这句是排队，不是故障。
+3. **结论只认磁盘。** `cave2`、`reports` 的 mtime / md5 与 `stdout.*` 才算数；聊天框和 Orca 的 `state=working/done` 只代表消息送达。
+
+运行期有两个工具，在仓库 `tools/` 下（也放了副本在 `D:\doubaoWork\bin`，不进部署目录）：
+
+```powershell
+.\bridge-doctor.ps1        # 三个桥：进程、CDP 端口、窗口锁、首轮/续用标记、最近 10 分钟日志异常
+.\inbox-post.ps1 -To 手 -Subject 走位复测 -BodyFile D:\tmp\单.md
+```
+
+- `bridge-doctor.ps1` 只读。桥进程由 Orca 按需拉起、空闲就退出，所以「未拉起（空闲）」不是故障；**端口不通才是**。
+- `inbox-post.ps1` 按 `reports\inbox\<收件人>\NNNN-<主题>.md` 编号落盘，收件人处理完写 `NNNN.ack`，原件不删；同主题未 ack 会拒绝重投（`-Force` 可强制）。
+
+> 改桥接代码或文档后，记得同步更新本 README（工具、口径、路径变了这里要跟着变）。
 
 ---
 
