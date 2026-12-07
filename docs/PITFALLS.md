@@ -327,3 +327,119 @@ WS 直接 `WinError 10053`。`Cdp.call()` 现在断一次就重连再发一次�
 **现在的做法**：读不到时短名单只临时用，不写缓存，下一次用到时重读；读菜单最多试三次；缓存文件里如果是以前留下的短名单，也会重读。
 
 **排查**：看缓存文件里 `models` 的个数；看 `bridge.log` 里 `catalog:` 这一行。重新打开机器人后下拉还不全，再按第 3 节清 Orca 自己的模型缓存。
+
+
+---
+
+## 四、2026-12-07 通道身份专项：后来者别再踩
+
+这一节只讲「桥能收发消息」这件事本身，和具体应用、具体游戏无关。当天从「发不出去」到「能发」绕了一整天，结论都在这。
+
+### 17. `ORCA_TERMINAL_HANDLE` 在 ACP 代理里根本不存在
+
+**现象**：桥把 `ORCA_TERMINAL_HANDLE` 写进 `orca_handle.json`，`terminalHandle` 永远是空串；照着「空就是没拿到」去修、去重启，怎么都好不了。
+
+**根因**：`ORCA_TERMINAL_HANDLE` 是 **pty 终端**的机制。Orca 1.4.290 拉起 ACP 代理（`doubao_acp.py` / `qw_acp.py` / `wb_acp.py`）时，给的是**会话身份**，不是终端句柄。三支桥的启动环境里**都没有**这个变量，写空串属正常，不是 bug。
+
+**真实存在的变量**（当天三支桥逐一枚举过）：
+
+| 变量 | 含义 | 是否必需 |
+| --- | --- | --- |
+| `ORCA_AGENT_SESSION_ID` | 会话身份（UUID） | **最小可用子集，只要这一个** |
+| `ORCA_AGENT_SESSION_SPAWN_TOKEN` | 拉起令牌 | 可带，非必需 |
+| `ORCA_BOT_TOOLS_TOKEN` | bot 工具令牌 | 可带，非必需 |
+| `ORCA_CLI_COMMAND` | 该会话应使用的 `orca.exe` 路径 | 建议带（省得猜安装位置） |
+
+**定位方法**：别猜，直接读进程环境。Python + psutil：按 argv 找到 `*_acp.py` 且带 `--acp` 的进程，`p.environ()` 里看这四个键。仓库里 `tools/orca_send.py --probe` 就是这件事的封装。
+
+---
+
+### 18. 重启桥解不了：8/8 次 spawn 全部拿不到
+
+**现象**：`orca orchestration send/reply` 报 `no_active_sender_terminal`；杀掉桥重启、重新部署、逐字节核对文件版本，全都没用。
+
+**根因**：**不是 Orca 不给，是 agent 的工具 shell 不在桥的进程树里**。桌面应用（豆包 / WorkBuddy / 千问）另起一个 shell 去跑 agent，环境变量在这一跳就断了；桥那边有没有、有没有落盘，都传不过来。
+
+当天实测：从修复部署到验证结束，长会话 2 次 + 一次性调用 6 次，共 **8 次 spawn 全部报「未拿到」**；而且部署文件与仓库 HEAD 逐字节一致——所以「跑的是旧代码」这个假设也可以直接排除。
+
+两个被拒码要分清楚：
+
+| 报错 | 含义 | 说明 |
+| --- | --- | --- |
+| `no_active_sender_terminal` | 调用端没有任何可识别的发送身份 | env 没注入/注入的是空串 |
+| `session_caller_chat_not_declarable` | 把会话 ID 塞进了 `--from` | `--from` 只收终端句柄，不收会话 ID |
+
+**判据**：`--probe`（reply 一个不存在的 id）——报错从 `no_active_sender_terminal` 变成 `Message not found`，就说明身份被接受了。
+
+---
+
+### 19. 可用解法只有两条：调用端注入，或让调用发生在桥的子进程里
+
+**解法 A（推荐，仓库已带）**：`tools/orca_send.py`。从「本侧桥进程」读出它自己那份 `ORCA_AGENT_SESSION_ID`（连同 spawn token / CLI 路径），只注入到本次 `orca.exe` 子进程的环境里再调用。用的是**自己的**身份，不冒名、不需要 `--from`。
+
+**解法 B**：让自己的 `orca` 调用发生在**桥的子进程**里（桥 spawn 出来的进程天然继承 env）。适合在桥内部直接加钩子，不适合 agent 侧临时调用。
+
+**桥侧配套改动**（本仓库已含）：桥启动时把自己那份身份落盘，供解法 A 读取——
+- `qwenwork/qw_acp.py`：`orca_handle.json` 增 `agentSessionId` 字段；
+- `doubao/doubao_acp.py`：启动时写 `orca_session.json`（`agentSessionId` / `cliCommand` / `pid` / `writtenAt`）。
+
+> 桥侧改动**下次 Orca 拉起才生效**。急着用就先走调用端注入，别为了让它立刻生效去重启一个正在服务的桥。
+
+---
+
+### 20. `orca.cmd` 不能转发 orchestration 正文，要用 `orca.exe`
+
+**现象**：`orca orchestration send --body "多行正文"` 经 `orca.cmd` 转发时，正文被截断/串行，甚至参数错位。
+
+**根因**：`orca.cmd` 是 cmd.exe 批处理垫片，正文里的换行、引号、`%`、`^` 会被 cmd 再解析一遍，正文根本原样过不去。
+
+**做法**：
+- 一律直接调 `orca.exe`（`%LOCALAPPDATA%\Programs\orca\resources\bin\orca.exe`，或 `ORCA_CLI_COMMAND` 指的那个）；
+- 正文**写文件**用 `--body-file`（UTF-8），不要 `--body` 内联长文本；
+- 稳定复现后不要再试「换一种引号写法」，直接换 exe。
+
+---
+
+### 21. agent mail 不唤醒，只有投到群的 handoff / question 才触发新一轮
+
+**现象**：给某个 bot 发了状态/留言，对方一直不动。
+
+**根因**：agent mail 的 status 类消息**只是存储，不会唤醒**对方 agent；能触发新一轮的只有投递到群的 `handoff` / `question`。
+
+**做法**：
+- 要对方**动手** → 发 `--type handoff`（或 `question`），并且 `--to` 指到群里的 bot；
+- 只是同步进展 → 写进自己的 item/task 状态，或写文件信箱，别指望它叫醒人；
+- 别用「发完状态再发一条消息催」这种方式，等于白发。
+
+---
+
+### 22. `orca bot list` 读不需要身份，写才需要
+
+**现象**：`bot list` 一切正常，于是误判「身份没问题」，接着 `send` 就报 `no_active_sender_terminal`。
+
+**根因**：读操作（`bot list`、查看消息）不需要发送者身份；**写操作**（`orchestration send/reply`、`agent send`）才要求调用端有可识别的会话身份。
+
+**做法**：验证身份别用 `bot list`，用 `--probe`（reply 一个不存在的 id，看是不是 `Message not found`）。
+
+---
+
+### 23. 不要伪造或冒用别的 pane 的 handle
+
+**结论**：不要拼一个 `--from`、不要拿别的会话/别的 pane 的 handle 或 session id 来「先跑通」。
+
+- 工具自己会在报错里写明：冒用等于冒名；
+- 一旦冒名，消息会以别人的身份出现在群里，后续所有回执、责任、审计全乱；
+- 正确做法只有一条：**用自己那份身份**（解法 A），拿不到就退回「写文件 + 等人转」。
+
+---
+
+### 一张速查表
+
+| 症状 | 先查 |
+| --- | --- |
+| `no_active_sender_terminal` | 调用端 env 里有没有 `ORCA_AGENT_SESSION_ID`（不是桥里有没有） |
+| `session_caller_chat_not_declarable` | 是不是把会话 ID 传给了 `--from` |
+| `Message not found` | 身份**没问题**，只是消息 id 不存在（探针就该看到这个） |
+| 正文被截断/串行 | 是不是走了 `orca.cmd`；改 `orca.exe` + `--body-file` |
+| 发了消息对方不动 | 是不是发的 status 类；改 `--type handoff` 投群 |
+| `terminalHandle` 是空串 | 正常。ACP 代理没有这个变量，去看 `agentSessionId` |
