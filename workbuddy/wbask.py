@@ -250,6 +250,99 @@ class Cdp:
             time.sleep(1.0)
         return False
 
+    MAX_COST = float(os.environ.get("WB_MAX_COST", "0.5"))
+    PREFER = [x.strip().lower() for x in (os.environ.get(
+        "WB_CHEAP_PREF", "deepseek") or "").split(",") if x.strip()]
+
+    def _model_chip(self):
+        """底部模型选择器（当前模型名）的位置。真实 DOM：.cr-model-selector__trigger 包着 __trigger-label"""
+        try:
+            return self.js("""(()=>{const vis=e=>e&&e.offsetParent!==null;
+              const lab=document.querySelector('.cr-model-selector__trigger-label');
+              const el=document.querySelector('.cr-model-selector__trigger')||(lab&&lab.parentElement)||lab;
+              if(!el||!vis(el))return null;
+              const r=el.getBoundingClientRect();
+              return {x:r.left+r.width/2,y:r.top+r.height/2,
+                      t:((lab?lab.innerText:el.innerText)||'').replace(/\\s+/g,' ').trim()};})()""")
+        except Exception:
+            return None
+
+    def _open_model_menu(self):
+        r = self._model_chip()
+        if not r:
+            return (False, "找不到模型选择器")
+        for t in ("mousePressed", "mouseReleased"):
+            self.call("Input.dispatchMouseEvent",
+                      {"type": t, "x": r["x"], "y": r["y"], "button": "left", "clickCount": 1})
+        time.sleep(0.7)
+        return (True, r.get("t") or "")
+
+    def _close_menu(self):
+        for t in ("keyDown", "keyUp"):
+            try:
+                self.call("Input.dispatchKeyEvent",
+                          {"type": t, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+            except Exception:
+                pass
+        time.sleep(0.3)
+
+    def list_models(self):
+        """菜单档位：文字、倍率、坐标、是否在视口内。
+
+        真实条目形如「GLM-5.3-Flash 订阅优先 0.08x」「Hy4 flash 限时免费 0.00x」，
+        倍率是官方标注的用量系数——按它选最省，比按名字猜可靠。
+        """
+        try:
+            return self.js("""(()=>{const vh=window.innerHeight||0;const out=[];
+              for(const el of document.querySelectorAll('.cr-model-selector__item')){
+                const t=((el.innerText||el.textContent||'')+'').replace(/\\s+/g,' ').trim();
+                if(!t)continue;
+                const m=t.match(/(\\d+(?:\\.\\d+)?)\\s*x/i);
+                const r=el.getBoundingClientRect();
+                out.push({t:t,cost:(m?parseFloat(m[1]):null),
+                          x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),
+                          vis:(r.top>0&&r.bottom<vh)});
+              }return out;})()""") or []
+        except Exception:
+            return []
+
+    def switch_to_cheap_model(self, dry=False):
+        """按倍率挑一个便宜档；不点 Auto、不选 max/pro 这类贵档。
+
+        规则：只考虑视口内、倍率 <= WB_MAX_COST（默认 0.5x）的档；
+        其中优先名字含 WB_CHEAP_PREF（默认 deepseek）的，其次取倍率最小。
+        """
+        ok, cur = self._open_model_menu()
+        if not ok:
+            return (False, cur, [])
+        opts = [o for o in self.list_models() if o.get('vis') and o.get('cost') is not None]
+        pool = [o for o in opts if o['cost'] <= self.MAX_COST]
+        names = ["%s(%.2fx)" % (o['t'][:16], o['cost']) for o in opts]
+        if not pool:
+            self._close_menu()
+            return (False, "没有 <= %.2fx 的档（看到：%s）" % (self.MAX_COST, "、".join(names[:6])), names)
+        floor = min(o['cost'] for o in pool)
+        near = [o for o in pool if o['cost'] <= floor + 0.15]
+        pick = None
+        for key in self.PREFER:
+            for o in near:
+                if key in o['t'].lower():
+                    pick = o
+                    break
+            if pick:
+                break
+        if not pick:
+            pick = min(near, key=lambda o: o['cost'])
+        if dry:
+            self._close_menu()
+            return (True, "会选：%s（%.2fx，最低 %.2fx）" % (pick['t'], pick['cost'], floor), names)
+        for tp in ("mousePressed", "mouseReleased"):
+            self.call("Input.dispatchMouseEvent",
+                      {"type": tp, "x": pick["x"], "y": pick["y"], "button": "left", "clickCount": 1})
+        time.sleep(1.0)
+        now = (self._model_chip() or {}).get("t", "")
+        return (True, "%s -> %s（%.2fx）" % (cur, now or "?", pick['cost']), names)
+
     def new_task(self):
         try:
             before = self.js("document.querySelectorAll('.cr-markdown').length") or 0
