@@ -108,6 +108,9 @@ def _dump_long_answer(sess, text):
 WINDOW_LOCK = os.environ.get(
     "QW_WINDOW_LOCK", os.path.join(HERE, "window.lock"))
 
+# 等窗口锁的上限（秒）。超时就明确回一句「这条没处理」，不让消息悄悄消失。
+BUSY_MAX_WAIT = int(os.environ.get("QW_BUSY_MAX_WAIT", "180"))
+
 
 class WindowLock:
     """跨进程独占 千问办公 窗口。拿不到就等，等的时候回调一次提示。"""
@@ -116,9 +119,18 @@ class WindowLock:
         self.path = path
         self.fh = None
 
-    def acquire(self, on_wait=None, poll=2.0):
+    def acquire(self, on_wait=None, poll=2.0, max_wait=None):
+        """拿窗口锁。
+
+        max_wait 给一个上限：不加上限的话，等锁的线程会一直挂着——Orca 把这一轮
+        收走时进程一停，等待就白等，消息只剩那句「排队」，等于丢了
+        （12-07 晚群消息就是这样卡了 9 小时）。超时返回 False，让上层明确回一句
+        「这条没处理」。
+        """
         import msvcrt
         said = False
+        t0 = time.time()
+        last_log = 0.0
         while True:
             try:
                 fh = open(self.path, "a+", encoding="utf-8")
@@ -141,6 +153,13 @@ class WindowLock:
                         on_wait()
                     except Exception:
                         pass
+                waited = time.time() - t0
+                if waited - last_log >= 60:
+                    last_log = waited
+                    log("窗口锁被占用，已等 %.0fs" % waited)
+                if max_wait is not None and waited >= max_wait:
+                    log("窗口锁等待超时 %.0fs，本轮放弃（消息未处理）" % waited)
+                    return False
                 time.sleep(poll)
                 continue
             self.fh = fh
@@ -1143,7 +1162,16 @@ class LocalAcp:
         def worker():
             # 同一个应用加两个机器人时，窗口只能一轮一轮来（跨进程锁）
             wl = WindowLock()
-            got = wl.acquire(on_wait=lambda: emit("（千问办公窗口正被另一个机器人占用，这条排队等它跑完…）\n\n"))
+            got = wl.acquire(
+                on_wait=lambda: emit("（千问办公窗口正被另一个机器人占用，这条排队等它跑完…）\n\n"),
+                max_wait=BUSY_MAX_WAIT)
+            if not got:
+                # 等不到锁：宁可明说没处理，也不要让消息悄悄消失
+                emit("（千问办公窗口被另一个会话占用超过 %d 分钟，**这条没有处理**，请稍后再发一次。）\n"
+                     % max(1, BUSY_MAX_WAIT // 60))
+                self.reply(rid, {"stopReason": "end_turn"})
+                log("等锁超时，已回执未处理 rid=%s" % rid)
+                return
             self.active += 1
             try:
                 try:
