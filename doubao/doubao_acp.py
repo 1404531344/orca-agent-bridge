@@ -17,6 +17,10 @@ import json
 import os
 import re
 import subprocess
+
+# 12-08：子进程一律无窗口启动。dbask / dbmodel 是控制台程序，不加这个会自己
+# 创建一个控制台窗口并弹到前台（用户看到「python.exe 黑框一直弹」）。
+NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 import sys
 import threading
 import time
@@ -599,7 +603,7 @@ def _utf8_env():
 def _run_dbmodel(args, timeout=45):
     py = PYTHON if os.path.exists(PYTHON) else "python"
     try:
-        proc = subprocess.run([py, DBMODEL] + args, stdin=subprocess.DEVNULL,
+        proc = subprocess.run([py, DBMODEL] + args, stdin=subprocess.DEVNULL, creationflags=NO_WIN,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               env=_utf8_env(),
                               text=True, encoding="utf-8", errors="replace",
@@ -784,6 +788,7 @@ def run_dbask(question: str, new_task: bool, on_chunk=None, cancel_flag=None):
         proc = subprocess.Popen(
             args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=_utf8_env(),
+            creationflags=NO_WIN,
             text=True, encoding="utf-8", errors="replace", bufsize=1)
     except Exception as e:
         return False, "", "启动 dbask 失败：%r" % (e,)
@@ -863,6 +868,7 @@ def run_dbask_stream(question: str, new_task: bool, want_model=None, want_effort
         proc = subprocess.Popen(
             args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=_utf8_env(),
+            creationflags=NO_WIN,
             text=True, encoding="utf-8", errors="replace", bufsize=1)
     except Exception as e:
         return False, "", "启动 dbask 失败：%r" % (e,)

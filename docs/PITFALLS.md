@@ -808,3 +808,10 @@ if want and cur and cur != want:
 日志里有 `apply model=... ok=True`）。`应用 → Orca` 依赖 Orca 是否认
 `session/update` 的 `config_option_update` 通知；桥这边只保证发出、且不再抢。
 豆包的 `effort`（推理强度）目前仍跟随 Orca 的记录值，未做同样的时间窗。
+
+**第四个来源：python 子进程没加 CREATE_NO_WINDOW**（12-08 实测）：豆包桥每次提问都会
+`subprocess.Popen([python, dbask.py, ...])`，没带 `creationflags`。子进程是控制台程序，
+自己会创建一个控制台窗口并**抢到前台**，标题就是 `...\python.exe`，表现为「黑框一直弹」。
+修法：所有起 python 的地方统一 `creationflags=subprocess.CREATE_NO_WINDOW`
+（`dbask`、`dbmodel` 三处调用都已加；`qw_acp` 是 in-process import qwask，不需要）。
+同理，自己手动起 `server.py` 时也别用带窗口的 `start python server.py`。
