@@ -5,21 +5,18 @@ r"""orca_send.py — 用「本侧桥进程自己那份 Orca 会话身份」调�
   Orca 1.4.290 对 ACP 代理发的是 *agent session* 身份（ORCA_AGENT_SESSION_ID 等），
   不是 pty 终端的 ORCA_TERMINAL_HANDLE（后者在 ACP 代理里根本没有，桥写空串是正常的）。
   而 agent 的工具 shell 是桌面应用另起的（不在桥的进程树里），env 不继承，
-  所以直接跑 orca.exe orchestration send 会报 no_active_sender_terminal。
+  所以直接跑 ocra.exe orchestration send 会报 no_active_sender_terminal。
   本脚本从「本侧桥进程」读出那份身份，只注入调用端这一个子进程——用的仍是自己的会话，不冒名。
 
 用法：
-  python tools\orca_send.py --bridge doubao \
-      --to bot:<对方 bot 名> --type handoff --subject "…" --body-file <正文 UTF-8 文件> --json
+  python D:\Tools\orca-env\orca_send.py --bridge doubao \
+      --to bot:千问-大脑 --type handoff --subject "…" --body-file D:\tmp\body.txt --json
 
-  --bridge   doubao | qwen | wb     选哪一支桥的身份（默认 doubao）
-  --body-file 正文从文件读（含中文必用）；短句可用 --body 内联
+  --bridge   doubao | qwen | wb     选哪一支桥的身份（默认 doubao，即 db-手 自己）
+  --from-file 先按 --body-file 读正文；不传则用 --body 内联（短句用）
 
   --probe    不发消息：只做身份探针（reply 一个不存在的 id，看是否被识别）
   --fallback-agent <session_id>  身份被拒时回退 orca agent send <session_id> "正文"
-
-找 orca.exe 的顺序：环境变量 ORCA_EXE → 环境变量 ORCA_CLI_COMMAND → %LOCALAPPDATA%\
-Programs\orca\resources\bin\orca.exe → PATH 里的 orca。要覆盖就设 ORCA_EXE，不必改本文件。
 
 退出码：0 成功；1 CLI 失败；2 参数/环境问题。
 """
@@ -41,21 +38,7 @@ NEEDLES = {
     "qwen": "qw_acp.py",
     "wb": "wb_acp.py",
 }
-def default_orca() -> str:
-    """orca.exe 的位置：先看覆盖变量，再按 LOCALAPPDATA 拼默认安装路径，最后交给 PATH。"""
-    for key in ("ORCA_EXE", "ORCA_CLI_COMMAND"):
-        p = os.environ.get(key)
-        if p and os.path.exists(p):
-            return p
-    base = os.environ.get("LOCALAPPDATA")
-    if base:
-        cand = os.path.join(base, "Programs", "orca", "resources", "bin", "orca.exe")
-        if os.path.exists(cand):
-            return cand
-    return "orca.exe"
-
-
-DEFAULT_ORCA = default_orca()
+DEFAULT_ORCA = r"C:\Users\fz\AppData\Local\Programs\orca\resources\bin\orca.exe"
 IDENTITY_KEYS = (
     "ORCA_AGENT_SESSION_ID",
     "ORCA_AGENT_SESSION_SPAWN_TOKEN",
@@ -103,6 +86,20 @@ def main() -> int:
     ap.add_argument("--probe", action="store_true", help="不发消息，只验身份")
     ap.add_argument("--fallback-agent", default="", help="身份被拒时回退 orca agent send <session_id>")
     a = ap.parse_args()
+
+    # 防呆（2026-12-07 20:1x 实测踩过）：正文里混入 NUL(\x00) 会让下游桥
+    # （dbask 等）在 subprocess 参数处抛 ValueError('embedded null character')，
+    # 整轮直接失败且不会自动重试。构造正文时 PowerShell 双引号里的 `0 就是 NUL，
+    # 所以这里先拦住，别把坏正文发出去。
+    _probe_text = a.body or ""
+    if a.body_file and os.path.exists(a.body_file):
+        with open(a.body_file, encoding="utf-8", errors="replace") as _f:
+            _probe_text = _f.read()
+    if "\x00" in _probe_text:
+        sys.stderr.write("[orca_send] 拒绝发送：正文含 NUL(\\x00)，下游桥会报 "
+                         "ValueError('embedded null character')。"
+                         "请用单引号 here-string（@'...'@）重写正文。\n")
+        return 2
 
     found = find_bridge(a.bridge)
     if not found:
