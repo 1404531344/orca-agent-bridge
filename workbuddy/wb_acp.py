@@ -642,6 +642,7 @@ class LocalAcp:
         """真的去 WorkBuddy 的模型菜单里切。"""
         value = str(value)
         self.intended["model"] = value
+        self.model_ack_at = time.time()
         try:
             ok, info = wbmodel.set_model(CDP(), value)
         except Exception as e:
@@ -665,10 +666,18 @@ class LocalAcp:
             reset_cdp()
             return
         want = self.intended.get("model")
+        # 12-08 修正：原来只要不一致就强制切回 Orca 的记录值，导致「用户在桌面版换了模型、
+        # 下一轮又被桥切回去」。现在分两种：Orca 刚下发（10 秒内）才以 Orca 为准；
+        # 否则以用户在应用里选的为准，并把 intended 改成它。
+        fresh = (time.time() - float(getattr(self, "model_ack_at", 0) or 0)) <= 10
         if want and cur and cur != want:
-            log("sync: 应用当前 %r，Orca 要 %r → 重新切" % (cur, want))
-            self.apply_model(want)
-            cur = live_current() or want
+            if fresh:
+                log("sync: Orca 刚下发 %r，应用是 %r -> 切回去" % (want, cur))
+                self.apply_model(want)
+                cur = live_current() or want
+            else:
+                log("sync: 应用侧 %r 与 Orca 记录 %r 不同 -> 以应用为准" % (cur, want))
+                self.intended["model"] = cur
         if cur and cur != self.reported.get("model"):
             log("sync: 应用侧已变成 %r，回推给 Orca" % (cur,))
             cat = self.get_catalog()
@@ -681,6 +690,7 @@ class LocalAcp:
                     "configOptions": self.config_options(refresh=False),
                 },
             })
+            self.reported["model"] = cur   # 记下已回推，避免每轮重复通知
 
     # ---------------- 传输 ----------------
     def send(self, obj):
