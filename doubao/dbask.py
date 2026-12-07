@@ -710,6 +710,13 @@ def wait_answer(cdp: Cdp, before: str, timeout: int, idle: int, watch_quiet: boo
             # 外面看就是「卡住」。每 30 秒报一次字数，别再静默。
             _hb_next = time.time() + 30.0
             log("等待回答中：已等 %.0fs，当前 %d 字" % (time.time() - t0, len(last or "")))
+        _ft = float(os.environ.get("DOUBAO_FIRST_TOKEN_TIMEOUT", "900"))
+        if not (last or "").strip() and time.time() - t0 >= _ft:
+            # 9012 场景：额度/限流/页面阻塞时对方一个字都不出，只靠总超时会空等一小时。
+            # 首字超过阈值就按「无响应」结束，让上层看到原因而不是一直转。
+            log("已等 %.0fs 仍 0 字，按无响应结束（可能额度/限流）" % (time.time() - t0))
+            return {"text": "", "chars": 0, "seconds": round(time.time() - t0, 1),
+                    "stopped": False, "error": "no-first-token"}
         if expect_chat and chat_now(cdp) != expect_chat:
             # 取答案期间被切到别的对话。不处理的话，下一次采样会把别人会话
             # 的最后一条回答当成这一轮的产出（实测读到过 538 字的外会话回答）。
