@@ -261,6 +261,196 @@ def do_action(row):
     return False, "这一项没有可执行的操作"
 
 
+# ---------------------------------------------------------------- 体检（只读）
+# 「加入 / 卸载」之后自动跑一遍，窗口里就能看到结果，用户不用再去敲 bridge-doctor.ps1
+# 或 orca_send.py --probe。这里只读：不启停任何进程、不改任何文件。
+# 身份这一项只能「验证 + 告知」——agent 自己的 shell 不在桥的进程树里（WO-49 已证），
+# 环境变量不继承，所以发消息必须由 bot 在调用时注入（orca_send.py），工具替不了。
+
+HEALTH_MINUTES = 10
+# (orca_send 的 --bridge 取值, 显示名, 脚本名, 调试端口, 部署目录候选名)
+BRIDGES = (
+    ("doubao", "豆包", "doubao_acp.py", 9222, ("doubao-agent", "doubao")),
+    ("qwen", "千问办公", "qw_acp.py", 9224, ("qw-office", "qwenwork")),
+    ("wb", "WorkBuddy", "wb_acp.py", 9223, ("wb-agent", "workbuddy")),
+)
+LOG_BAD = re.compile(r"Traceback|ERROR|FAILED|异常|失败|not found")
+LOG_TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
+
+
+def _deploy_root():
+    return os.environ.get("ORCA_BRIDGE_DEPLOY_ROOT") or os.path.dirname(HERE)
+
+
+def _bridge_proc(script):
+    """带 --acp 跑着的桥进程。返回 (pid, 起始时间, 脚本完整路径, env) 或 None。"""
+    try:
+        import psutil
+    except ImportError:
+        return None
+    best = None
+    for p in psutil.process_iter(["pid", "cmdline", "create_time"]):
+        try:
+            argv = p.info.get("cmdline") or []
+            hit = [a for a in argv if os.path.basename(a) == script]
+            if not hit:
+                continue
+            cand = (p.info["create_time"], p.pid, os.path.abspath(hit[0]), p)
+            if best is None or cand[0] > best[0]:
+                best = cand
+        except Exception:
+            continue
+    if not best:
+        return None
+    env = {}
+    try:
+        env = best[3].environ()
+    except Exception:
+        pass
+    return best[1], best[0], best[2], env
+
+
+def _bridge_dir(spec):
+    """这支桥的部署目录（window.lock / bridge.log 所在）。优先问运行中的进程。"""
+    found = _bridge_proc(spec[2])
+    if found:
+        return os.path.dirname(found[2])
+    root = _deploy_root()
+    for name in spec[4]:
+        p = os.path.join(root, name)
+        if os.path.isdir(p):
+            return p
+    return os.path.join(root, spec[4][0])
+
+
+def _port_open(port, timeout=0.4):
+    import socket
+    s = socket.socket()
+    s.settimeout(timeout)
+    try:
+        s.connect(("127.0.0.1", int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def _orca_send():
+    for p in (os.environ.get("ORCA_SEND"),
+              os.path.join(HERE, "..", "tools", "orca_send.py"),
+              os.path.join(HERE, "..", "orca-env", "orca_send.py")):
+        if p and os.path.exists(p):
+            return os.path.abspath(p)
+    return None
+
+
+def probe_identity(key):
+    """用 orca_send.py --probe 验本侧身份（只 reply 一个不存在的 id，不发消息）。
+    返回 (True / False / None, 一句说明)；None 表示没法验。"""
+    script = _orca_send()
+    if not script:
+        return None, "找不到 orca_send.py，跳过身份探针（仓库 tools/ 或部署目录 orca-env/）"
+    py = sys.executable.replace("pythonw.exe", "python.exe")
+    try:
+        r = subprocess.run([py, script, "--bridge", key, "--probe"], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=60)
+    except Exception as e:
+        return None, "探针跑不起来：%s" % e
+    text = (r.stdout or "") + (r.stderr or "")
+    if "recognized=True" in text:
+        return True, "本侧桥的会话身份被 Orca 认了（orca_send.py --probe）"
+    if "recognized=False" in text:
+        return False, ("身份未识别：agent 的 shell 不在桥进程树里、环境变量不继承；"
+                       "发消息要在调用时由 bot 注入（orca_send.py --bridge %s），工具只负责验证" % key)
+    if "找不到带 ORCA_AGENT_SESSION_ID" in text:
+        return None, "桥进程里没有 ORCA_AGENT_SESSION_ID（多不是 Orca 拉起的那一份）"
+    tail = text.strip().splitlines()[-1][:80] if text.strip() else "无输出"
+    return False, "探针没给出结论：%s" % tail
+
+
+def log_bad_lines(d, minutes=HEALTH_MINUTES):
+    """最近 N 分钟 bridge.log 里的异常行。返回 (命中行列表 或 None, 说明)。"""
+    log_path = os.path.join(d, "bridge.log")
+    if not os.path.exists(log_path):
+        return None, "没有 bridge.log"
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()[-800:]
+    except OSError as e:
+        return None, "读不了 bridge.log：%s" % e
+    since = time.time() - minutes * 60
+    hits = []
+    for line in lines:
+        if not LOG_BAD.search(line):
+            continue
+        m = LOG_TS.match(line)
+        if m:
+            try:
+                if time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")) < since:
+                    continue
+            except ValueError:
+                pass
+        hits.append(line.rstrip())
+    return hits, ""
+
+
+def health_rows(minutes=HEALTH_MINUTES):
+    """体检结果：每项一行 {level, item, state, why}，level = ok / warn / bad。只读。"""
+    rows = []
+
+    def add(level, item, state, why=""):
+        rows.append({"level": level, "item": item, "state": state, "why": why})
+
+    for key, name, script, port, _dirs in BRIDGES:
+        spec = (key, name, script, port, _dirs)
+        found = _bridge_proc(script)
+        where = _bridge_dir(spec)
+        if found:
+            pid, started, path, _env = found
+            add("ok", "%s · 桥进程" % name,
+                "pid=%s %s" % (pid, time.strftime("%H:%M:%S", time.localtime(started))), path)
+        else:
+            add("warn", "%s · 桥进程" % name, "未拉起（空闲）",
+                "Orca 空闲时桥会自己退出，下次对话会自动拉起，不算故障")
+        up = _port_open(port)
+        add("ok" if up else "bad", "%s · 端口" % name, "%d %s" % (port, "通" if up else "不通"),
+            "" if up else "端口 %d 不通：这个应用不是带 --remote-debugging-port 启动的，Orca 建会话会失败" % port)
+        lock = os.path.join(where, "window.lock")
+        if os.path.exists(lock):
+            add("ok", "%s · 窗口锁" % name,
+                "lock %s" % time.strftime("%H:%M:%S", time.localtime(os.path.getmtime(lock))), lock)
+        else:
+            add("ok", "%s · 窗口锁" % name, "无 lock", "应用第一次打开时会自动建")
+        if not found:
+            add("warn", "%s · 身份" % name, "没法验证",
+                "桥没拉起，验不了身份；发消息仍需 bot 调用时注入（orca_send.py）")
+        else:
+            ok, why = probe_identity(key)
+            if ok:
+                add("ok", "%s · 身份" % name, "recognized=True", why)
+            elif ok is False:
+                add("bad", "%s · 身份" % name, "recognized=False", why)
+            else:
+                add("warn", "%s · 身份" % name, "没法验证", why)
+        hits, why = log_bad_lines(where, minutes)
+        if hits is None:
+            add("warn", "%s · 最近 %d 分钟日志" % (name, minutes), why)
+        elif hits:
+            add("bad", "%s · 最近 %d 分钟日志" % (name, minutes), "%d 行异常" % len(hits), hits[-1])
+        else:
+            add("ok", "%s · 最近 %d 分钟日志" % (name, minutes), "无异常")
+
+    bad = sum(1 for r in rows if r["level"] == "bad")
+    add("ok" if bad == 0 else "bad", "结论",
+        "全部正常" if bad == 0 else "%d 项需要处理" % bad,
+        "" if bad == 0 else "红色的项按说明处理；体检只读，不会卸载或回滚已经加好的智能体")
+    return rows
+
+
 # ---------------------------------------------------------------- 窗口
 
 def run_gui():
@@ -279,7 +469,7 @@ def run_gui():
         backups.rotate_async()
     except Exception:
         pass
-    root.geometry("1060x620")
+    root.geometry("1060x680")
     root.option_add("*Font", ("Microsoft YaHei UI", 10))
 
     top = ttk.Frame(root, padding=12)
@@ -301,16 +491,92 @@ def run_gui():
     ttk.Button(top, text="浏览…", command=browse).grid(row=0, column=3, padx=(8, 0), columnspan=2, sticky="w")
 
     columns = ("name", "state", "note")
-    table = ttk.Treeview(root, columns=columns, show="headings", selectmode="browse")
+    table = ttk.Treeview(root, columns=columns, show="headings", selectmode="browse", height=4)
     for col, text, width in (("name", "智能体", 230), ("state", "状态", 120), ("note", "说明", 640)):
         table.heading(col, text=text)
         table.column(col, width=width, anchor="w")
     table.pack(fill="both", expand=True, padx=12)
 
+    # 体检面板：加入 / 卸载之后自动填，也可以随时点「体检」重跑（只读）
+    health_box = ttk.LabelFrame(root, text="体检（只读，不改任何状态）", padding=(8, 4, 8, 6))
+    health_box.pack(fill="x", padx=12, pady=(8, 0))
+    hbar = ttk.Frame(health_box)
+    hbar.pack(fill="x")
+    health_status = tk.StringVar(value="还没体检。")
+    ttk.Label(hbar, textvariable=health_status).pack(side="left")
+    hwrap = ttk.Frame(health_box)
+    hwrap.pack(fill="both", expand=True, pady=(4, 0))
+    hcols = ("item", "state", "why")
+    htable = ttk.Treeview(hwrap, columns=hcols, show="headings", height=6, selectmode="none")
+    for col, text, width in (("item", "项目", 180), ("state", "结果", 190), ("why", "说明", 620)):
+        htable.heading(col, text=text)
+        htable.column(col, width=width, anchor="w")
+    htable.tag_configure("bad", foreground="#c00000")
+    htable.tag_configure("warn", foreground="#a05a00")
+    hsb = ttk.Scrollbar(hwrap, orient="vertical", command=htable.yview)
+    htable.configure(yscrollcommand=hsb.set)
+    htable.pack(side="left", fill="both", expand=True)
+    hsb.pack(side="right", fill="y")
+
     bottom = ttk.Frame(root, padding=(12, 6, 12, 12))
     bottom.pack(fill="x")
     status = tk.StringVar(value="点「扫描」开始。")
     ttk.Label(bottom, textvariable=status).pack(side="left")
+
+    health_inbox = queue.Queue()
+
+    def health_work():
+        try:
+            health_inbox.put(("ok", health_rows()))
+        except Exception as e:
+            health_inbox.put(("err", repr(e)))
+
+    def run_health(note=None):
+        health_status.set(note or "正在体检…（只读，逐项查端口 / 窗口锁 / 桥进程 / 身份 / 日志）")
+        threading.Thread(target=health_work, daemon=True).start()
+
+    def health_pump():
+        try:
+            kind, payload = health_inbox.get_nowait()
+        except queue.Empty:
+            root.after(150, health_pump)
+            return
+        htable.delete(*htable.get_children())
+        if kind == "err":
+            htable.insert("", "end", values=("体检出错", "失败", payload), tags=("bad",))
+            health_status.set("体检出错：%s" % payload)
+        else:
+            bad = 0
+            for r in payload:
+                tags = ()
+                if r["level"] == "bad":
+                    tags = ("bad",)
+                    bad += 1
+                elif r["level"] == "warn":
+                    tags = ("warn",)
+                htable.insert("", "end", values=(r["item"], r["state"], r["why"]), tags=tags)
+            health_status.set("体检完成：全部正常。" if bad == 0 else "体检完成：%d 项需要处理（红色）。" % bad)
+        root.after(150, health_pump)
+
+    def health_after_action():
+        """加入 / 卸载之后 Orca 会重启，等它回来再自动体检；最多盯 3 分钟，可随时手动重跑。"""
+        run_health("操作已开始，Orca 重启期间先体检一次，之后自动复查…")
+
+        def loop():
+            end = time.time() + 180
+            while True:
+                try:
+                    rows = health_rows()
+                except Exception:
+                    return
+                health_inbox.put(("ok", rows))
+                if any(r["level"] == "bad" for r in rows) is False or time.time() >= end:
+                    return
+                time.sleep(8)
+
+        threading.Thread(target=loop, daemon=True).start()
+
+    health_pump()
 
     def open_restore():
         """列出每次操作之前留下的备份，选一个就把 Orca 还原成那时的状态。"""
@@ -397,6 +663,8 @@ def run_gui():
                 return
         ok, msg = do_action(row)
         status.set(msg or "已在新的命令行窗口中开始，完成后点「重新扫描」。")
+        if ok:
+            health_after_action()
 
     action_btn = ttk.Button(bottom, text="加入 / 卸载", command=act, state="disabled")
     action_btn.pack(side="right")
@@ -435,18 +703,31 @@ def run_gui():
         action_btn.configure(state="normal" if any(r["action"] for r in rows) else "disabled")
 
     ttk.Button(top, text="扫描", command=run_scan).grid(row=0, column=5, padx=(8, 0))
+    ttk.Button(bottom, text="体检（只读）", command=lambda: run_health()).pack(side="right", padx=8)
     ttk.Button(bottom, text="重新扫描", command=run_scan).pack(side="right", padx=8)
     entry.bind("<Return>", lambda e: run_scan())
     pump()
     run_scan()
+    run_health("打开工具先体检一次（只读）；「加入 / 卸载」之后会自动再体检。")
     root.mainloop()
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--scan", nargs="?", const="", help="不开窗口，只扫描")
+    ap.add_argument("--health", nargs="?", const=str(HEALTH_MINUTES), type=int,
+                    help="不开窗口，只体检（只读）；可跟分钟数，默认 10")
     ap.add_argument("--gui", action="store_true", help="打开窗口（默认）")
     a = ap.parse_args()
+    if a.health is not None:
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+        rows = health_rows(a.health or HEALTH_MINUTES)
+        for r in rows:
+            log("%-4s %-22s %-16s %s" % (r["level"].upper(), r["item"], r["state"], r["why"]))
+        return 0 if all(r["level"] != "bad" for r in rows) else 1
     if a.scan is None:
         try:
             sys.stdout.reconfigure(encoding="utf-8")
