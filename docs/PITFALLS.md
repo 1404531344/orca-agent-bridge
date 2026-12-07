@@ -350,6 +350,26 @@ WS 直接 `WinError 10053`。`Cdp.call()` 现在断一次就重连再发一次�
 **纪律含义**：投给 bot 的正文本来就该 ≤200 字、长内容落文件。这条闸门不是限制，
 是把「写长了会静默丢消息」变成「当场报错」。
 
+### 15.2 清空输入框别用 execCommand：会把 Slate 弄死，只能刷新页面
+
+**现象**：清空过一次之后，输入框彻底不接收输入——`Input.insertText`、真鼠标点、
+`Ctrl+A` + `Backspace` 全部无效，`[data-slate-leaf]` 恒为 0、发送按钮恒 `disabled`；
+但 `contenteditable` 仍是 `true`、元素在视口内、`document.elementFromPoint`
+点到的就是它，就是打不进字。
+
+**根因**：`document.execCommand('delete')` 只改 DOM、不碰 Slate 的 model。
+删完 model 与 DOM 脱节，Slate 的 beforeinput 处理链失效，之后一切输入都被吞。
+
+**修法**（`wbask.py`）：
+
+1. `clear_editor()` 只用真键盘：真鼠标点编辑器 → `Ctrl+A`（`Input.dispatchKeyEvent`，
+   `modifiers=2`）→ `Backspace`。**一步 DOM API 都不碰**。
+2. `_insert()` 加最后兜底：还是写不进去就 `Page.reload()`（刷新页面，不重启进程），
+   刷新后编辑器是空的，重写一次。
+3. 判据始终是「字数对得上 + 有 `[data-slate-leaf]`」，不看按钮。
+
+**实测**：改后 清空 0 → 插入 9 字成功 → 再清空 0；已卡死的状态只有 `Page.reload()` 能恢复。
+
 ### 16. 模型下拉里只剩下几个模型（读菜单失败被缓存了 6 小时）
 
 **现象**：Orca 里机器人能选的模型只有 5 个以内，而应用窗口里的模型菜单是全的。`bridge.log` 里能看到某一刻 `catalog: 5 models`（WorkBuddy）或「模型菜单没读到」。
@@ -484,6 +504,25 @@ python <部署目录>\orca-env\orca_send.py --bridge doubao --to bot:<目标> --
 
 ---
 
+### 25. 同一个应用加第二个 bot：等锁不能无限期，否则消息会悄悄消失
+
+**现象**：群里发的消息几小时没有回复，群里最后一条停在
+「（千问办公窗口正被另一个机器人占用，这条排队等它跑完…）」。
+
+**根因**：一个应用只有一个窗口，Orca 里加两个 bot = 两个桥进程抢同一扇窗，
+用 `window.lock` 第 0 字节的 `msvcrt.locking` 串行。旧实现里 `acquire()` **无限期等**，
+`on_wait` 只提示一次；等 Orca 把这一轮收走、进程被停，等待就白费了 ——
+消息只剩那句提示，**等于丢了，而且没有任何重试**。12-07 晚实测：18:18 发出提示，
+22:34 之后桥一行日志都没有，直到 03:18 群里有新消息把 bot 拉起来才补送。
+
+**修法**（`qw_acp.py`）：`acquire(max_wait=BUSY_MAX_WAIT)`，默认 180 秒；超时返回
+`False`，上层回一句「这条**没有处理**，请稍后再发一次」再结束本轮；等待期间每 60 秒
+记一条日志，事后能看出等了多久。
+
+**推论**：同一应用要多 bot，必须多实例（不同数据目录 + 不同调试端口）。应用强制
+单实例时（千问办公 2.4.4 实测：`--user-data-dir` 不生效，新目录 0 文件、进程数不变），
+只能串行 —— 那就必须让「排不上」这件事对用户可见，不能静默排队。
+
 ### 一张速查表
 
 | 症状 | 先查 |
@@ -495,3 +534,5 @@ python <部署目录>\orca-env\orca_send.py --bridge doubao --to bot:<目标> --
 | 发了消息对方不动 | 是不是发的 status 类；改 `--type handoff` 投群 |
 | `terminalHandle` 是空串 | 正常。ACP 代理没有这个变量，去看 `agentSessionId` |
 | 桌面工具加入后「身份 recognized=False」 | agent 的 shell 不在桥进程树里；工具只验证不注入，发消息走 `orca_send.py` |
+| 群里几小时没回、只留一句「排队」 | 同应用是否两个 bot 抢一扇窗；等锁的进程是否被收回（§25） |
+| 输入框能看见字但发不出去、叶子恒为 0 | 是不是用 execCommand 清过输入框；只能刷新页面（§15.2） |

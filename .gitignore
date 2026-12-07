@@ -11,6 +11,7 @@ qwmodels.json
 shortcut-backup/
 prompts/
 exe-invocations.log
+last_typed.txt
 *.bak
 *.bak-*
 *.orig
