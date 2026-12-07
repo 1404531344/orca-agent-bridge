@@ -584,9 +584,87 @@ python -c "import socket;s=socket.socket();s.bind(('127.0.0.1',9224))"
 注意后两个**环境变量名不一样**，只设一个会连不上。改完 `py_compile` 一下；
 桥进程要等下次被 Orca 拉起才用新端口。
 
+#### 27.1 为什么「我明明重启了，却还是旧端口」
+
+这是最坑的一层，也是实际踩到的：**旧桥进程会把应用拉回旧端口**。
+
+桥的代码是进程启动时读进内存的。新代码写到磁盘上，正在跑的那个桥进程用的还是旧代码
+里的旧端口常量。于是你重启应用的瞬间，它会判定「应用没带调试端口」，**强制结束再带旧端口
+重新启动**——你看到的窗口确实是新窗口，端口却还是旧的。
+
+现场日志长这样（时间上紧挨着，就是这一段骗过了所有人）：
+
+```
+04:22:53  千问办公已经开着，但没带调试端口
+04:22:53  关闭结果：强制结束
+04:22:54  带调试端口启动千问办公：Launcher.exe --remote-debugging-port=9224 ...
+```
+
+**正确顺序是：先杀掉旧桥，再重启应用。** 顺序颠倒，重启一百次都没用。
+
+#### 27.2 批量 kill 会静默失败
+
+`Get-Process QwenWorkCN | Stop-Process -Force` 这种写法**可能一个进程都没结束，
+而且不报错**。实测：13 个进程、脚本跑完、日志里「剩余 = 12」，原因被
+`-ErrorAction SilentlyContinue` 吞掉了。
+
+可靠写法是**逐个 PID** 并**回读确认清零**：
+
+```powershell
+$ids = @(Get-CimInstance Win32_Process -Filter "Name='QwenWorkCN.exe'" |
+         Select-Object -ExpandProperty ProcessId)
+foreach ($one in $ids) {
+    try { Stop-Process -Id $one -Force -ErrorAction Stop } catch { <记录失败原因> }
+}
+# 循环最多 20 秒，直到 (Get-... ).Count -eq 0；仍不为 0 再退到 taskkill /F /T
+```
+
+不要用 `| Stop-Process` 的管道写法，也不要吞掉异常。
+
+#### 27.3 自己写的脚本会「自杀」
+
+如果脚本是在应用里跑的（比如从聊天窗口里执行），它就是这个应用的子进程：
+**杀应用 = 杀自己**，后面的「重新启动」永远执行不到，结果应用被关掉、端口没换。
+实测第一次就是这么失败的——日志停在「kill stale bridge」那一行。
+
+修法有两种，任选：
+
+- **用计划任务脱离**：`schtasks /create ... /sc once /st 23:59` 再 `/run`。
+  任务由调度器拉起，不在应用进程树里，且默认是「仅当用户登录时运行」，
+  会落在你的交互桌面，窗口正常出现。注意 `/rl HIGHEST` 需要管理员才能创建，
+  而结束同用户的进程**不需要**提权，普通任务就够。
+- **让脚本自检并自我脱离**：沿 `ParentProcessId` 往上找几层，发现祖先是
+  `QwenWorkCN.exe` 就改用计划任务重跑自己。
+
+#### 27.4 一键脚本
+
+`qwenwork/switch_cdp_port.ps1` 把上面四步都做完了，带干跑：
+
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -File qwenwork\switch_cdp_port.ps1 -Port 9225 -Plan
+powershell -NoProfile -ExecutionPolicy Bypass -File qwenwork\switch_cdp_port.ps1 -Port 9225
+```
+
+它做四件事：杀旧桥 → 逐 PID 杀应用并确认清零（失败退 `taskkill /F /T`）→
+用新端口启动 → 轮询 `/json/version` 直到应答。日志在 `%TEMP%\qw-switch-port.log`。
+`-Plan` 只打印「会杀哪些 PID、目标端口通不通」，不动任何东西。
+
+#### 27.5 怎么确认这次真的成了
+
+两条都要满足：
+
+```bat
+netstat -ano | findstr :9225        :: LISTENING 的 pid 必须等于应用自己的 pid
+curl http://127.0.0.1:9225/json/version
+                                    :: 应返回 {"Browser":"Chrome/xxx", ...}
+```
+
+第一条尤其重要：如果 LISTENING 的 pid 和 `tasklist` 里应用主进程的 pid **不一致**，
+说明你又撞上了幽灵监听（或者根本没换端口），端口仍然是坏的。
+
 **推论**：「端口连不上」先分清两种：进程没带参数（可自动重开）和进程带了参数
 却绑不上（多半是端口被占，重开无效）。判据就是 §26 的 `_has_port_arg()` ——
-带对了还连不上，就别再重试，换端口。
+带对了还连不上，就别再重试，换端口；**换端口时先杀桥再重启应用**，否则前功尽弃。
 
 ### 一张速查表
 
@@ -603,3 +681,6 @@ python -c "import socket;s=socket.socket();s.bind(('127.0.0.1',9224))"
 | 输入框能看见字但发不出去、叶子恒为 0 | 是不是用 execCommand 清过输入框；只能刷新页面（§15.2） |
 | 窗口被反复关掉重开、端口仍连不上 | 进程是否已带 `--remote-debugging-port`；带对了就别自动重启（§26） |
 | 参数正确、端口仍被拒绝、重启应用无效 | netstat 有 LISTENING 但 tasklist 查不到该 pid；换端口（§27） |
+| 换了端口，重启后应用又被拉回旧端口 | 旧桥进程还握着旧代码，先杀桥再重启（§27.1） |
+| 清理脚本跑到一半就没了、应用被关掉没重开 | 脚本在应用进程树里被自己杀掉了，改用计划任务脱离（§27.3） |
+| 批量 `Stop-Process` 跑完进程还在 | 管道写法静默失败，改逐 PID + 回读确认（§27.2） |
