@@ -200,6 +200,28 @@ def log(msg: str) -> None:
         pass
 
 
+# Orca 只把「调用方终端句柄」发给自己拉起的进程（环境变量 ORCA_TERMINAL_HANDLE）。
+# 千问办公是被桥用 CDP 驱动的另一个进程，它里面的 shell 拿不到这个变量，
+# 于是 agent 侧跑 `orca orchestration send/reply` 会报 no_active_sender_terminal。
+# 这里把句柄落到文件，agent 需要时读出来设成同名环境变量再调用（只读自己的句柄，不冒名）。
+HANDLE_FILE = os.environ.get("QW_ORCA_HANDLE_FILE") or os.path.join(HERE, "orca_handle.json")
+
+
+def dump_orca_handle(extra=None):
+    """把本进程拿到的 Orca 终端句柄写进 HANDLE_FILE；返回句柄（没有则空串）。"""
+    h = os.environ.get("ORCA_TERMINAL_HANDLE") or ""
+    data = {"terminalHandle": h, "pid": os.getpid(),
+            "writtenAt": time.strftime("%Y-%m-%d %H:%M:%S")}
+    if extra:
+        data.update(extra)
+    try:
+        with open(HANDLE_FILE, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+    except Exception as e:
+        log("写 %s 失败：%r" % (HANDLE_FILE, e))
+    return h
+
+
 def rotate_logs(max_bytes=2 * 1024 * 1024):
     """日志轮转：超过 2MB 改名成 *.log.1，只留一份旧的（serve 启动时做）。"""
     d = os.path.dirname(LOG_FILE) or HERE
@@ -1189,6 +1211,7 @@ class LocalAcp:
     def _ask(self, question, first, emit, cancelled, rid, sess=None):
         t0 = time.time()
         log("ask(first=%s): %s" % (first, question[:80].replace("\n", " ")))
+        dump_orca_handle()
         with _CDP_LOCK:
             cdp = CDP()
             if first:
@@ -1337,6 +1360,8 @@ def main() -> int:
     if "--acp" not in argv and "--acp-transport" not in argv:
         sys.stderr.write("qwenwork.exe（Orca 桥）只支持 --acp / --version\n")
         return 2
+    _h = dump_orca_handle()
+    log("orca 终端句柄：%s" % ("已写入 " + HANDLE_FILE if _h else "未拿到（ORCA_TERMINAL_HANDLE 为空）"))
     LocalAcp().serve()
     return 0
 
