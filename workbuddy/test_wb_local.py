@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """test_wb_local.py — 像 Orca 一样用 stdio 驱动 wb_acp.py 的本地 CDP 模式。"""
 import json
+import os
 import subprocess
 import sys
 import threading
 import time
 
-PY = r"C:\Users\fz\AppData\Local\Programs\Python\Python312\python.exe"
+PY = os.environ.get("WB_PY") or sys.executable
 BRIDGE = r"D:\Tools\wb-agent\wb_acp.py"
 
 sid_holder = {"sid": None}

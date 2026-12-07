@@ -325,7 +325,7 @@ python D:\Tools\orca\restore_doubao.py
 
 | 项 | 值 |
 | --- | --- |
-| Python | `C:\Users\fz\AppData\Local\Programs\Python\Python312\python.exe` |
+| Python | `%LOCALAPPDATA%\Programs\Python\Python312\python.exe` |
 | 豆包 CDP | `http://127.0.0.1:9222`，目标页 `doubao://doubao-chat/chat/<id>` |
 | WorkBuddy CDP | `http://127.0.0.1:9223` |
 | 桥版本 | `doubao_acp.py` VERSION `0.2.0` |
@@ -334,9 +334,9 @@ python D:\Tools\orca\restore_doubao.py
 | 最多补「继续」 | `DOUBAO_ASK_MAX_CONTINUE` 默认 3 次 |
 | 停止标记有效期 | `STOP_FLAG_TTL` 15 秒 |
 | 模型缓存 TTL | 6 小时（`models.json`） |
-| Orca | `C:\Users\fz\AppData\Local\Programs\orca\Orca.exe`，1.4.290 |
-| Orca 数据 | `C:\Users\fz\AppData\Roaming\orca` |
-| bot 工作区 | `C:\Users\fz\.orca\bots\bot-N` |
+| Orca | `%LOCALAPPDATA%\Programs\orca\Orca.exe`，1.4.290 |
+| Orca 数据 | `%APPDATA%\orca` |
+| bot 工作区 | `<你的用户目录>\.orca\bots\bot-N` |
 
 可用环境变量覆盖：`DOUBAO_CDP`、`DOUBAO_EXE`、`DOUBAO_CDP_PORT`、`DOUBAO_DBASK`、`DOUBAO_PYTHON`、`DOUBAO_DBMODEL`、`DOUBAO_BRIDGE_LOG`、`DOUBAO_NO_AUTOLAUNCH`。
 
@@ -696,7 +696,7 @@ Orca 的群聊可以让两个 bot 真正配合：一个当监工、一个当执�
 - 工具窗口：用桌面快捷方式指向的程序启动，6 秒后仍在运行，没有报错。**「复原…」的窗口本身没有人眼看过**（桌面控制暂停），列表内容和按钮没有实际点过。
 
 **踩坑**
-- `make_desktop_shortcut.ps1` 第一次运行时，把快捷方式指到了豆包自带的 Python 运行时（在助手的运行环境里，「python」先找到的是它）。已改成只选「自带 tkinter、且不在 `sandbox_runtime`、`WindowsApps` 目录下」的 Python，并重新生成快捷方式，确认指回 `C:\Users\fz\AppData\Local\Programs\Python\Python312\pythonw.exe`，用它启动工具正常。
+- `make_desktop_shortcut.ps1` 第一次运行时，把快捷方式指到了豆包自带的 Python 运行时（在助手的运行环境里，「python」先找到的是它）。已改成只选「自带 tkinter、且不在 `sandbox_runtime`、`WindowsApps` 目录下」的 Python，并重新生成快捷方式，确认指回 `%LOCALAPPDATA%\Programs\Python\Python312\pythonw.exe`，用它启动工具正常。
 - Windows 自带的 PowerShell 5.1 读不带 BOM 的 UTF-8 脚本会按 GBK 解析，中文一多就语法错。`.ps1` 文件要存成带 BOM 的 UTF-8。
 
 **留下的东西**

@@ -4,11 +4,12 @@
 不发消息到豆包对话里，只开/关模型浮层。
 """
 import json
+import os
 import subprocess
 import sys
 import time
 
-PY = r"C:\Users\fz\AppData\Local\Programs\Python\Python312\python.exe"
+PY = os.environ.get("DOUBAO_PY") or sys.executable
 BRIDGE = r"D:\Tools\doubao-agent\doubao_acp.py"
 
 

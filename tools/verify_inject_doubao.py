@@ -14,7 +14,10 @@ BACK = r"D:\Tools\orca\restore-backup-20261206-081138"
 LIVE_UNP = os.path.expandvars(r"%LOCALAPPDATA%\Programs\orca\resources\app.asar.unpacked")
 LIVE_PAK = os.path.join(ORCA, "asar_packed")
 T = tempfile.mkdtemp(prefix="inject-verify-")
-env = dict(os.environ, PYTHONIOENCODING="utf-8", NODE_EXE=r"C:\Users\fz\.workbuddy\binaries\node\versions\22.23.4-6\node.exe")
+NODE_EXE = os.environ.get("NODE_EXE") or os.path.join(
+    os.path.expanduser("~"), ".workbuddy", "binaries", "node", "versions",
+    "22.23.4-6", "node.exe")
+env = dict(os.environ, PYTHONIOENCODING="utf-8", NODE_EXE=NODE_EXE)
 
 
 def run(*args):

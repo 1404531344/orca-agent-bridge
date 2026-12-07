@@ -1,12 +1,14 @@
 # -*- coding: utf-8 -*-
 """自测：像 Orca 那样用 stdio 驱动 codebuddy.exe（wb_acp.py）。"""
 import json
+import os
 import subprocess
 import sys
 import threading
 import time
 
-EXE = r"C:\Users\fz\AppData\Roaming\npm\codebuddy.exe"
+EXE = os.environ.get("CODEBUDDY_EXE") or os.path.join(
+    os.path.expanduser("~"), "AppData", "Roaming", "npm", "codebuddy.exe")
 
 
 def main():
