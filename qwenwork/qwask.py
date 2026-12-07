@@ -235,6 +235,26 @@ class Cdp:
             self.call("Input.dispatchMouseEvent",
                       {"type": t, "x": r["x"], "y": r["y"], "button": "left", "clickCount": 1})
         self.js("""(()=>{const e=[...document.querySelectorAll(%r)].find(x=>x.offsetParent!==null);
+          if(!e)return;e.focus();})()""" % SEL_EDITOR)
+        if not self.editor_text():
+            return
+        # 2026-12-08：先真键盘。execCommand('delete') 只改 DOM、不碰前端 model，
+        # 删完会留下「看得见但打不进字」的死状态（WorkBuddy 已实测，只能刷新页面）。
+        for t in ("keyDown", "keyUp"):
+            self.call("Input.dispatchKeyEvent",
+                      {"type": t, "modifiers": 2, "key": "a", "code": "KeyA",
+                       "windowsVirtualKeyCode": 65})
+            time.sleep(0.05)
+        for t in ("keyDown", "keyUp"):
+            self.call("Input.dispatchKeyEvent",
+                      {"type": t, "key": "Backspace", "code": "Backspace",
+                       "windowsVirtualKeyCode": 8, "nativeVirtualKeyCode": 8})
+            time.sleep(0.05)
+        time.sleep(0.1)
+        if not self.editor_text():
+            return
+        # 兜底：真键盘没清掉才碰 DOM
+        self.js("""(()=>{const e=[...document.querySelectorAll(%r)].find(x=>x.offsetParent!==null);
           if(!e)return;e.focus();const s=getSelection(),r=document.createRange();
           r.selectNodeContents(e);s.removeAllRanges();s.addRange(r);document.execCommand('delete');})()""" % SEL_EDITOR)
 

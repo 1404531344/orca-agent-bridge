@@ -588,6 +588,29 @@ class Cdp:
     def clear_editor(self):
         # 2026-12-05 串消息防线：页面里同时挂着多条会话的 DOM，querySelector 取到的
         # 「第一个编辑器」可能是隐藏会话的，文字会被写进别人那条对话里。
+        #
+        # 2026-12-08：**先真键盘，兜底才碰 DOM**。execCommand('delete') 只改 DOM、
+        # 不碰前端框架的 model，删完编辑器会进入「看得见但打不进字」的死状态
+        # （WorkBuddy 已实测：之后 insertText / 真鼠标 / 真键盘全失效，只能刷新页面）。
+        if not self.draft():
+            return
+        self.js(
+            "(()=>{const es=[...document.querySelectorAll(%r)].filter(e=>e.offsetParent!==null);"
+            "const e=es.length?es[es.length-1]:null;if(!e)return 0;e.focus();return 1})()"
+            % SEL_EDITOR)
+        for t in ("keyDown", "keyUp"):
+            self.call("Input.dispatchKeyEvent",
+                      {"type": t, "modifiers": 2, "key": "a", "code": "KeyA",
+                       "windowsVirtualKeyCode": 65})
+            time.sleep(0.05)
+        for t in ("keyDown", "keyUp"):
+            self.call("Input.dispatchKeyEvent",
+                      {"type": t, "key": "Backspace", "code": "Backspace",
+                       "windowsVirtualKeyCode": 8, "nativeVirtualKeyCode": 8})
+            time.sleep(0.05)
+        time.sleep(0.1)
+        if not self.draft():
+            return
         self.js(
             "(()=>{const es=[...document.querySelectorAll(%r)].filter(e=>e.offsetParent!==null);"
             "const e=es.length?es[es.length-1]:null;if(!e)return 0;e.focus();"
