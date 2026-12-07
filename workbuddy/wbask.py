@@ -202,6 +202,19 @@ class Cdp:
                       {"type": t, "x": r["x"], "y": r["y"], "button": "left", "clickCount": 1})
         return True
 
+    def quota_blocked(self):
+        """页面是否弹了「用量已超出频率限制」。命中说明这一轮永远不会出答案。
+
+        12-08 实测：WorkBuddy 额度用尽后，消息能发进去、界面无报错气泡，
+        但助手永远不回；桥会一直等到 ASK_TIMEOUT（默认 1 小时），
+        Orca 里还显示 state=working —— 看起来在干活，其实什么都没发生。
+        """
+        try:
+            t = self.js("document.body.innerText") or ""
+        except Exception:
+            return False
+        return ("超出频率限制" in t) or ("用量已超出" in t)
+
     def new_task(self):
         try:
             before = self.js("document.querySelectorAll('.cr-markdown').length") or 0

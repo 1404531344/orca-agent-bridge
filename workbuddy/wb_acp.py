@@ -990,10 +990,24 @@ class LocalAcp:
             deadline = time.time() + ASK_TIMEOUT
             started = False
             held = False
+            _q_next = time.time() + 4          # 额度检测：每 ~4 秒查一次页面文案
             while time.time() < deadline:
                 if cancelled.is_set():
                     self.reply(rid, {"stopReason": "cancelled"})
                     return
+                # 额度用尽时页面会弹「用量已超出频率限制」，这一轮永远不会出答案。
+                # 不识别就只能硬等 ASK_TIMEOUT（默认 1 小时），Orca 里还显示在「工作」。
+                if time.time() >= _q_next:
+                    _q_next = time.time() + 4
+                    try:
+                        if cdp.quota_blocked():
+                            log("quota exhausted -> abort")
+                            emit("（WorkBuddy 模型额度已用尽：页面提示「用量已超出频率限制」。"
+                                 "到重置时间后重发，或先在 WorkBuddy 里切换模型。）")
+                            self.reply(rid, {"stopReason": "end_turn"})
+                            return
+                    except Exception:
+                        pass
                 now_cnt = cdp.assistant_count()
                 if now_cnt > before:
                     started = True
