@@ -403,14 +403,36 @@ def _running():
         return False
 
 
+def _cmdlines():
+    """拿千问办公主进程的命令行（排除 --type= 的子进程）。拿不到就返回空列表。"""
+    ps = ("Get-CimInstance Win32_Process -Filter \"Name='%s'\" | "
+          "Where-Object { $_.CommandLine -notmatch '--type=' } | "
+          "ForEach-Object { $_.CommandLine }" % APP_EXE)
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=25)
+    except Exception:
+        return []
+    return [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+
+
+def _has_port_arg():
+    """已经在跑的主进程是否本来就带着调试端口参数。"""
+    want = "--remote-debugging-port=%d" % CDP_PORT
+    return any(want in ln for ln in _cmdlines())
+
+
 def _close_app():
-    """先正常关闭，关不掉再强制结束（Electron 应用点关闭常常只是缩到托盘）。"""
-    subprocess.run(["taskkill", "/IM", APP_EXE], capture_output=True, timeout=20)
+    """先正常关闭，关不掉再强制结束（Electron 应用点关闭常常只是缩到托盘）。
+    强制结束必须连进程树一起杀（/T）并清掉崩溃上报进程：只杀主进程会留下子进程占着
+    单实例锁，新起的实例因此不肯绑调试端口，于是陷入「杀掉→重开→还是连不上」的循环。"""
+    subprocess.run(["taskkill", "/IM", APP_EXE, "/T"], capture_output=True, timeout=20)
     for _ in range(5):
         if not _running():
             return "正常关闭"
         time.sleep(1)
-    subprocess.run(["taskkill", "/IM", APP_EXE, "/F"], capture_output=True, timeout=20)
+    subprocess.run(["taskkill", "/IM", APP_EXE, "/T", "/F"], capture_output=True, timeout=20)
+    subprocess.run(["taskkill", "/IM", "qwenworkhelper.exe", "/T", "/F"], capture_output=True, timeout=20)
     for _ in range(5):
         if not _running():
             return "强制结束"
@@ -475,6 +497,11 @@ def _connect_cdp():
             return qwask.Cdp(port=CDP_PORT)
         except RuntimeError:
             pass
+        if _has_port_arg():
+            # 参数已经带对了却连不上：再关窗口重开通常还是一样，而且会打断用户正在用的窗口。
+            raise RuntimeError(
+                "千问办公已带调试端口 %d 启动，但端口连不上（%s）。"
+                "再自动重启窗口通常无效，请手动完全退出千问办公后重新打开。" % (CDP_PORT, first))
         log("千问办公已经开着，但没带调试端口（%s）——关掉后带端口重新打开" % first)
         log("关闭结果：%s" % _close_app())
         time.sleep(1.5)
