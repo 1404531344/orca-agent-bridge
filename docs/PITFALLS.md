@@ -433,6 +433,25 @@ WS 直接 `WinError 10053`。`Cdp.call()` 现在断一次就重连再发一次�
 
 ---
 
+### 24. 身份注入别包装成「全自动」：桌面工具只验证 + 告知
+
+**现象**：把体检并进桌面工具「orca智能体增加」时，最容易顺手写成「双击加入 → 身份自动注入 → 完事」。办不到，也别假装办到。
+
+**根因**：第 17–19 条——agent 自己的 shell 不在桥进程树里，`ORCA_AGENT_SESSION_ID` 只有调用那一刻从桥的环境里拿到才有效。工具的进程树同样不在里面，它替不了。
+
+**做法**：工具负责**验证 + 告知**，不负责注入。
+
+- 加入 / 卸载成功后自动跑一次体检，窗口里每个桥五行：桥进程 / CDP 端口 / 窗口锁 / 身份 `recognized` / 最近 10 分钟日志异常；失败项标红并给一句人话原因（例：「身份未识别：agent 的 shell 不在桥进程树里，发消息需用 orca_send.py」）。
+- 「体检（只读）」按钮随时重跑；只读，不改任何状态；体检红了**不得**自动卸载或回滚已加入的智能体。
+- `recognized` 必须**如实**读探针结果，不许写死 `True`（负面路径：传一个不存在的桥名，应返回失败与时话原因）。
+- 发消息仍是固定一行，由 bot 在调用时注入：
+
+```powershell
+python <部署目录>\orca-env\orca_send.py --bridge doubao --to bot:<目标> --type handoff --subject "标题" --body-file <UTF8 正文文件> --json
+```
+
+---
+
 ### 一张速查表
 
 | 症状 | 先查 |
@@ -443,3 +462,4 @@ WS 直接 `WinError 10053`。`Cdp.call()` 现在断一次就重连再发一次�
 | 正文被截断/串行 | 是不是走了 `orca.cmd`；改 `orca.exe` + `--body-file` |
 | 发了消息对方不动 | 是不是发的 status 类；改 `--type handoff` 投群 |
 | `terminalHandle` 是空串 | 正常。ACP 代理没有这个变量，去看 `agentSessionId` |
+| 桌面工具加入后「身份 recognized=False」 | agent 的 shell 不在桥进程树里；工具只验证不注入，发消息走 `orca_send.py` |

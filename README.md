@@ -160,6 +160,18 @@ powershell -ExecutionPolicy Bypass -File .\orca\make_desktop_shortcut.ps1
 
 两个应用必须先各启动一次并且已登录；豆包用 `start_doubao_cdp.bat` 启动（带 9222），WorkBuddy 直接启动即可（环境变量已固化 9223）。
 
+### 桌面工具「orca智能体增加」：加入即体检
+
+双击桌面「orca智能体增加」→ 选中一项 → 加入 / 卸载，工具会**自动跑一次体检**，结果直接列在窗口里：每个桥五行（桥进程 / CDP 端口 / 窗口锁 / 身份 `recognized` / 最近 10 分钟日志异常），失败项标红并给一句人话原因。底部「体检（只读）」按钮可以随时重跑，只读、不改任何状态；**体检红了也不会动已加入的智能体**（不自动卸载、不回滚）。
+
+体检里的「身份 recognized」是这一侧**能不能发消息**的判据。工具只验证、不代发——agent 自己的 shell 不在桥进程树里（见 `docs/PITFALLS.md` 四·17–19），身份必须由 bot 在调用时注入，固定一行用法：
+
+```powershell
+python <部署目录>\orca-env\orca_send.py --bridge doubao --to bot:<目标> --type handoff --subject "标题" --body-file <UTF8 正文文件> --json
+```
+
+命令行等价物：`python <部署目录>\orca\agent_adder.py --health`（逐行 `LEVEL 项目 结果 说明`，全 ok 退出 0，否则 1；可选参数是回看日志的分钟数，默认 10）。
+
 ### 跑起来以后：稳定跑群聊的三条前提
 
 装好只是第一步。多个 bot 在同一个 Orca 群里协作时，真正决定稳定的是下面三条（全文见 `docs/群聊投递口径.md`）：
@@ -176,6 +188,7 @@ powershell -ExecutionPolicy Bypass -File .\orca\make_desktop_shortcut.ps1
 ```
 
 - `bridge-doctor.ps1` 只读。桥进程由 Orca 按需拉起、空闲就退出，所以「未拉起（空闲）」不是故障；**端口不通才是**。
+- 桌面工具「orca智能体增加」的体检和它同源（同样只读），区别是不用敲命令：加入 / 卸载后自动跑，窗口里逐项显示，失败标红给一句人话原因。
 - `inbox-post.ps1` 按 `<Inbox>\<收件人>\NNNN-<主题>.md` 编号落盘（不给 `-Inbox` 时自动找当前目录下的 `reports\inbox`，再没有就报错，不猜），收件人处理完写 `NNNN.ack`，原件不删；同主题未 ack 会拒绝重投（`-Force` 可强制）。
 - `bridge-doctor.ps1` 换过部署位置的机器加 `-DeployRoot <部署目录>`；默认与 `install.cmd` 的 `D:\Tools` 一致。
 
