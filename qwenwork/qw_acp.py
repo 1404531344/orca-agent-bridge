@@ -1309,8 +1309,8 @@ class LocalAcp:
                 if cancelled.is_set():
                     self.reply(rid, {"stopReason": "cancelled"})
                     return
-                _ft = int(os.environ.get("QW_FIRST_TOKEN_TIMEOUT", "900"))
-                if (not started) and (not sent_text.strip()) and (time.time() - t0 >= _ft):
+                _ft = int(os.environ.get("QW_FIRST_TOKEN_TIMEOUT", "1800"))
+                if (not started) and (not sent_text.strip()) and (time.time() - t0 >= _ft) and (not cdp.busy()):
                     log("first token timeout %.0fs -> abort" % (time.time() - t0))
                     emit("（千问办公 %.0f 秒没有任何回应，按无响应结束；可能是额度/限流或页面阻塞。）"
                          % (time.time() - t0))
