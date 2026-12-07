@@ -176,7 +176,7 @@ if WBDIR not in sys.path:
 CATALOG_CACHE = os.path.join(HERE, "wbmodels.json")
 CATALOG_TTL = 6 * 3600
 ASK_TIMEOUT = int(os.environ.get("WB_ASK_TIMEOUT", "3600"))
-STALL_TIMEOUT = int(os.environ.get("WB_STALL_TIMEOUT", "90"))
+STALL_TIMEOUT = int(os.environ.get("WB_STALL_TIMEOUT", "300"))   # 5 分钟无进展才按停
 CDP_PORT = int(os.environ.get("WB_CDP_PORT", "9223"))
 # 额度用尽时自动点「切换 Auto」继续（WB_AUTO_SWITCH=0 关掉）；一轮最多切几次
 WB_AUTO_SWITCH = os.environ.get("WB_AUTO_SWITCH", "1") != "0"
@@ -1008,6 +1008,8 @@ class LocalAcp:
             held = False
             _q_next = time.time() + 4          # 额度检测：每 ~4 秒查一次页面文案
             _switches = 0
+            _pg_next = time.time() + 2         # 进展检测：看界面计时器有没有在走
+            _pg_last = ""
             while time.time() < deadline:
                 if cancelled.is_set():
                     self.reply(rid, {"stopReason": "cancelled"})
@@ -1086,6 +1088,17 @@ class LocalAcp:
                     self.reply(rid, {"stopReason": "end_turn"})
                     return
                 _busy = cdp.busy()
+                # 12-08 修正：长任务几十秒不出正文是常态，光看「多久没变」会误杀。
+                # 改看界面计时器（已处理 Ns / 生成中）有没有在走——它变就说明还活着。
+                if time.time() >= _pg_next:
+                    _pg_next = time.time() + 2
+                    try:
+                        _pg = cdp.progress_text()
+                    except Exception:
+                        _pg = ""
+                    if _pg and _pg != _pg_last:
+                        _pg_last = _pg
+                        last_change = time.time()
                 idle_ok = (time.time() - last_change >= 1.0 and not _busy)
                 # 12-08 实测：应用会卡在「生成中」但一个字都不出（界面一直转，Orca 显示 done）。
                 # 以前用「20 秒没变化就算完成」兜底，把卡死当成了答完。现在改成：仍在生成 +

@@ -202,6 +202,19 @@ class Cdp:
                       {"type": t, "x": r["x"], "y": r["y"], "button": "left", "clickCount": 1})
         return True
 
+
+    def progress_text(self):
+        """页面上的「已处理 Ns / 生成中 / 思考中」计时文本。
+
+        12-08：长任务经常会几十秒不出正文，但界面的计时器一直在走。
+        用「计时文本有没有变化」判断它是否还活着，比固定秒数可靠。
+        """
+        try:
+            t = self.js("document.body.innerText") or ""
+        except Exception:
+            return ""
+        m = re.findall(r"(已处理\\s*[0-9.]+\\s*s|已处理\\s*[0-9]+\\s*m\\s*[0-9.]+\\s*s|已工作\\s*[0-9ms\\s]+|生成中|思考中|深度思考中)", t)
+        return "|".join(m[-3:]) if m else ""
     def quota_blocked(self):
         """页面是否弹了「用量已超出频率限制」。命中说明这一轮永远不会出答案。
 
