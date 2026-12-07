@@ -195,7 +195,7 @@ if WBDIR not in sys.path:
 CATALOG_CACHE = os.path.join(HERE, "qwmodels.json")
 CATALOG_TTL = 6 * 3600
 ASK_TIMEOUT = int(os.environ.get("QW_ASK_TIMEOUT", "3600"))
-STALL_TIMEOUT = int(os.environ.get("QW_STALL_TIMEOUT", "90"))
+STALL_TIMEOUT = int(os.environ.get("QW_STALL_TIMEOUT", "300"))   # 5 分钟无进展才按停
 CDP_PORT = int(os.environ.get("QW_CDP_PORT", "9224"))
 
 # 读不到应用里的模型菜单时先用这份名单（2026-12-06 从千问办公 2.4.4 的菜单里抄下来的）
@@ -1311,6 +1311,8 @@ class LocalAcp:
 
             sent_text = ""
             last_change = time.time()
+            _pg_next = time.time() + 2
+            _pg_last = ""
             deadline = time.time() + ASK_TIMEOUT
             started = False
             held = False
@@ -1359,6 +1361,17 @@ class LocalAcp:
                     self.reply(rid, {"stopReason": "end_turn"})
                     return
                 _busy = cdp.busy()
+                # 12-08：长任务几十秒不出正文是常态。先看界面计时器（已处理 Ns）有没有在走，
+                # 在走就说明还活着，刷新 last_change；只有计时器也不动 300 秒才按停。
+                if time.time() >= _pg_next:
+                    _pg_next = time.time() + 2
+                    try:
+                        _pg = cdp.progress_text()
+                    except Exception:
+                        _pg = ""
+                    if _pg and _pg != _pg_last:
+                        _pg_last = _pg
+                        last_change = time.time()
                 idle_ok = (time.time() - last_change >= 1.0 and not _busy)
                 # 12-08 实测：应用会卡在「生成中」但一个字都不出（界面一直转，Orca 显示 done）。
                 # 以前用「20 秒没变化就算完成」兜底，把卡死当成了答完。现在改成：仍在生成 +

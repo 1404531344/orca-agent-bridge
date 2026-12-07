@@ -132,6 +132,16 @@ class Cdp:
                 return True
         return False
 
+
+    def progress_text(self):
+        """界面上的「已处理 Ns / 生成中 / 任务进行中」计时文本；变了说明还在干活。"""
+        try:
+            t = self.js("document.body.innerText") or ""
+        except Exception:
+            return ""
+        # 只认带数字的计时行：纯「生成中」会命中对话正文里的同名字，误判成在干活。
+        m = re.findall(r"((?:已处理|已工作|共用时|用时|耗时)\s*[0-9][0-9.]*\s*(?:s|秒|m|分)?(?:\s*[0-9]+\s*(?:秒|s))?)", t)
+        return "|".join(m[-3:]) if m else ""
     def new_task(self):
         return self.js("""(()=>{const b=[...document.querySelectorAll('button')]
           .find(x=>x.offsetParent!==null&&x.getAttribute('aria-label')===%r);

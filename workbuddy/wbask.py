@@ -213,7 +213,8 @@ class Cdp:
             t = self.js("document.body.innerText") or ""
         except Exception:
             return ""
-        m = re.findall(r"(已处理\\s*[0-9.]+\\s*s|已处理\\s*[0-9]+\\s*m\\s*[0-9.]+\\s*s|已工作\\s*[0-9ms\\s]+|生成中|思考中|深度思考中)", t)
+        # 只认带数字的计时行：纯「生成中」会命中对话正文里的同名字，误判成在干活。
+        m = re.findall(r"((?:已处理|已工作|共用时|用时|耗时)\s*[0-9][0-9.]*\s*(?:s|秒|m|分)?(?:\s*[0-9]+\s*(?:秒|s))?)", t)
         return "|".join(m[-3:]) if m else ""
     def quota_blocked(self):
         """页面是否弹了「用量已超出频率限制」。命中说明这一轮永远不会出答案。
