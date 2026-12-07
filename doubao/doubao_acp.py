@@ -32,7 +32,9 @@ _REAL_STDOUT = sys.stdout
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DBASK = os.environ.get("DOUBAO_DBASK", r"D:\Tools\db\v2\dbask.py")
-PYTHON = os.environ.get("DOUBAO_PYTHON", r"C:\Users\fz\AppData\Local\Programs\Python\Python312\python.exe")
+PYTHON = os.environ.get("DOUBAO_PYTHON") or os.path.join(
+    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+    "Programs", "Python", "Python312", "python.exe")
 
 # 「停止」标记文件：桥收到 cancel 时先 touch 它（1 毫秒，写完就算桥被连锅端也无所谓），
 # 正在生成的那个 dbask 会自己轮询到、自己点停止。
@@ -208,7 +210,7 @@ def _norm_prompt(s: str) -> str:
     """抹掉每轮都会变的路径，只留真正的设定内容。
 
     Orca 把当前工作目录写进了 system prompt（如
-    `...\\orca\\acp-tool-free\\run-PvkbNH`、`C:\\Users\\fz\\.orca\\bots\\bot-17`），
+    `...\\orca\\acp-tool-free\\run-PvkbNH`、`<用户目录>\\.orca\\bots\\bot-17`），
     每次 run 的目录都不一样；直接对整个文本取 hash 会导致「设定每轮都变」，
     永远判成首轮、每轮都重发 3000 字设定。归一化后同一 bot 才稳定命中。
     """
@@ -1739,6 +1741,28 @@ class AcpServer:
                     self.reply(msg["id"], error={"code": -32603, "message": repr(e)[:300]})
 
 
+# WO-49：Orca 1.4.290 给 ACP 代理发的是「会话 ID」（ORCA_AGENT_SESSION_ID），不是终端句柄。
+# agent 侧的 shell 不在本桥进程树里（Doubao 应用另起），拿不到这个变量，于是
+# `orca orchestration send/reply` 报 no_active_sender_terminal。这里把会话 ID 落盘，
+# 调用端读出来设进同名环境变量即可被识别（实测单这一个变量就够，无需 --from、不冒名）。
+SESSION_FILE = os.environ.get("DOUBAO_ORCA_SESSION_FILE") or os.path.join(HERE, "orca_session.json")
+
+
+def dump_agent_session() -> str:
+    sid = os.environ.get("ORCA_AGENT_SESSION_ID") or ""
+    try:
+        with open(SESSION_FILE, "w", encoding="utf-8") as fh:
+            json.dump({"agentSessionId": sid,
+                       "cliCommand": os.environ.get("ORCA_CLI_COMMAND") or "",
+                       "pid": os.getpid(),
+                       "writtenAt": time.strftime("%Y-%m-%d %H:%M:%S")},
+                      fh, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+    log("orca agentSessionId：%s" % ((sid[:8] + "…") if sid else "空"))
+    return sid
+
+
 def main() -> int:
     argv = sys.argv[1:]
     if "--version" in argv or "-v" in argv:
@@ -1748,6 +1772,7 @@ def main() -> int:
         print(__doc__)
         return 0
     if "--acp" in argv or "--acp-transport" in argv:
+        dump_agent_session()
         AcpServer().serve()
         return 0
     # 一次性问一句
