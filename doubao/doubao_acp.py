@@ -586,6 +586,11 @@ def _utf8_env():
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
+    # 12-07 09:36 实测：桥被杀掉时，子进程 dbask 变成孤儿，还握着 dbask.lock，
+    # 之后每一轮新提问都要白等 10 分钟才放弃。把父进程 pid 告诉 dbask，
+    # 父进程一死它就自己收手并释放锁（见 dbask.py 的 _parent_gone）。
+    env["DBASK_DIE_WITH_PARENT"] = "1"
+    env["DBASK_PARENT_PID"] = str(os.getpid())
     return env
 
 

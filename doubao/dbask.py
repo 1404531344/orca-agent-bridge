@@ -674,7 +674,19 @@ def wait_answer(cdp: Cdp, before: str, timeout: int, idle: int, watch_quiet: boo
     _media_next = 0.0
     elapsed_seen = ""
     held = said_fb = gave_up = False     # 等过后续内容 / 说过兜底 / 说过放弃，各只记一次日志
+    _hb_next = t0 + 30.0
     while time.time() - t0 < timeout:
+        if _parent_gone():
+            # 桥没了：再等下去没人收答案，还白占着 dbask.lock。
+            log("父进程（桥）已退出，放弃等待并释放锁")
+            return {"text": last or "", "chars": len(last or ""),
+                    "seconds": round(time.time() - t0, 1),
+                    "stopped": False, "error": "parent-gone"}
+        if time.time() >= _hb_next:
+            # 12-07 09:14 实测：等了 1285 秒拿到 0 字，中间一行日志都没有，
+            # 外面看就是「卡住」。每 30 秒报一次字数，别再静默。
+            _hb_next = time.time() + 30.0
+            log("等待回答中：已等 %.0fs，当前 %d 字" % (time.time() - t0, len(last or "")))
         if expect_chat and chat_now(cdp) != expect_chat:
             # 取答案期间被切到别的对话。不处理的话，下一次采样会把别人会话
             # 的最后一条回答当成这一轮的产出（实测读到过 538 字的外会话回答）。
@@ -1074,6 +1086,27 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+# 桥进程被杀时 dbask 会变成孤儿：它还握着 dbask.lock，之后每一轮新提问都要白等
+# 10 分钟才放弃（12-07 09:36 实测）。父进程一死就自己收手，锁随 finally 释放。
+_DIE_WITH_PARENT = os.environ.get("DBASK_DIE_WITH_PARENT", "").strip().lower() not in (
+    "", "0", "off", "false", "no")
+_PARENT_PID = 0
+try:
+    _PARENT_PID = int(os.environ.get("DBASK_PARENT_PID") or 0)
+except Exception:
+    _PARENT_PID = 0
+
+
+def _parent_gone() -> bool:
+    """父进程（桥）是否已经不在了；只在桥拉起我们时才算。"""
+    if not _DIE_WITH_PARENT or _PARENT_PID <= 0:
+        return False
+    try:
+        return not _pid_alive(_PARENT_PID)
+    except Exception:
+        return False
+
+
 LOCK = os.path.join(DIR, "dbask.lock")
 
 def with_lock(fn):
@@ -1112,9 +1145,19 @@ def with_lock(fn):
                         continue
                 except OSError:
                     pass
-                if time.time() - t0 > 600:
-                    log("等锁超过 10 分钟，放弃")
+                if _parent_gone():
+                    log("父进程（桥）已退出，本轮不等锁，直接放弃")
                     return 3
+                waited = time.time() - t0
+                if waited > 600:
+                    try:
+                        age = time.time() - os.path.getmtime(LOCK)
+                    except OSError:
+                        age = -1
+                    log("等锁超过 10 分钟，放弃（持有者 pid=%s，锁已存在 %.0fs）" % (pid, age))
+                    return 3
+                if waited >= 30 and int(waited) % 30 < 2:
+                    log("等锁中：已等 %.0fs，持有者 pid=%s" % (waited, pid))
                 time.sleep(2)
         try:
             return fn(args)
@@ -1247,6 +1290,16 @@ def ask(args) -> int:
     before = cdp.last_answer()
     before_count = cdp.answer_count()
     st = cdp.send(q)
+    for _retry in range(2):
+        if st == "clicked":
+            break
+        # 12-07 10:03 实测：窗口被最小化或被别的窗口挡住时 send 返回非 clicked，
+        # 桥直接报「没找到发送按钮」，整轮白丢。这里还原窗口后再试两次。
+        log("发送键没点上（%s），还原窗口后重试" % st)
+        for _t in restore_doubao_window():
+            log("窗口原先最小化，已还原：%s" % _t)
+        time.sleep(2.0)
+        st = cdp.send(q)
     log("已发送（%s）：%s" % (st, q[:60]))
     if st != "clicked":
         # 没点上发送键就收手：继续往下会在 wait_answer 里白等到超时（实测 240 秒）。
