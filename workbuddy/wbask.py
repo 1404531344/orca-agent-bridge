@@ -435,11 +435,12 @@ class Cdp:
         3) 失败原因放在 self.last_error 里，别让上层只会说「按钮点不动」。
         """
         self.last_error = ""
-        if len(text) > 1000:
-            # 12-07 实测 1,365 字被应用静默吞掉（输入框不清空、也没报错）。
-            # 与其把超长正文打进输入框再卡死，不如直接拒发，让上层改发短消息 + 文件。
-            self.last_error = ("正文 %d 字过长（实测 1,365 字会被应用吞掉），"
-                               "改发短消息 + 文件" % len(text))
+        if len(text) > 4000:
+            # 只是防手滑（例如把整份文件当正文）。真正的截断由 _insert_ok 的字数核对
+            # 兜住：应用会静默吞掉超长正文，那时会当场报「期望 N 字、实际 0 字」。
+            # len(text) 含 Orca 的投递信封（From / Subject / 说明），正文 200 字实际
+            # 能量到 1,400 字上下 —— 阈值压到 1,000 会把正常消息全部拦死（12-08 踩过）。
+            self.last_error = "正文 %d 字，超过安全上限 4000，请改发短消息 + 文件" % len(text)
             return False
         draft = self.editor_text()
         if (draft and not self._draft_is_ours(draft)
