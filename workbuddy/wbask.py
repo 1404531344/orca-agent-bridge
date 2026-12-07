@@ -215,6 +215,41 @@ class Cdp:
             return False
         return ("超出频率限制" in t) or ("用量已超出" in t)
 
+    def find_switch_button(self):
+        """额度横幅上的「切换 Auto」按钮；找不到返回 None。"""
+        try:
+            return self.js("""(()=>{const vis=e=>e&&e.offsetParent!==null;
+              const bs=[...document.querySelectorAll('button,[role=button],a')].filter(vis);
+              const txt=b=>((b.innerText||b.textContent||'')+'').trim();
+              const hit=bs.find(b=>/切换/.test(txt(b)) && /(Auto|自动|模型)/i.test(txt(b)))
+                     || bs.find(b=>/^(切换|Switch)/i.test(txt(b)));
+              if(!hit)return null; const r=hit.getBoundingClientRect();
+              return {x:r.left+r.width/2,y:r.top+r.height/2,t:txt(hit)};})()""")
+        except Exception:
+            return None
+
+    def click_switch_model(self):
+        """点掉额度横幅上的切换按钮。返回 (ok, 说明)。"""
+        r = self.find_switch_button()
+        if not r:
+            return (False, "没找到切换按钮")
+        try:
+            for t in ("mousePressed", "mouseReleased"):
+                self.call("Input.dispatchMouseEvent",
+                          {"type": t, "x": r["x"], "y": r["y"], "button": "left", "clickCount": 1})
+            return (True, r.get("t") or "")
+        except Exception as e:
+            return (False, "点击异常 %r" % (e,))
+
+    def wait_quota_cleared(self, seconds=20):
+        """等横幅消失（说明模型真的换了）。"""
+        end = time.time() + seconds
+        while time.time() < end:
+            if not self.quota_blocked():
+                return True
+            time.sleep(1.0)
+        return False
+
     def new_task(self):
         try:
             before = self.js("document.querySelectorAll('.cr-markdown').length") or 0

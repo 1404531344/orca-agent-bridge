@@ -177,6 +177,9 @@ CATALOG_CACHE = os.path.join(HERE, "wbmodels.json")
 CATALOG_TTL = 6 * 3600
 ASK_TIMEOUT = int(os.environ.get("WB_ASK_TIMEOUT", "3600"))
 CDP_PORT = int(os.environ.get("WB_CDP_PORT", "9223"))
+# 额度用尽时自动点「切换 Auto」继续（WB_AUTO_SWITCH=0 关掉）；一轮最多切几次
+WB_AUTO_SWITCH = os.environ.get("WB_AUTO_SWITCH", "1") != "0"
+WB_MAX_SWITCH = int(os.environ.get("WB_MAX_SWITCH", "2"))
 
 FALLBACK_MODELS = ["快速", "均衡", "极致", "Hy4", "Hy4 flash"]
 
@@ -991,23 +994,48 @@ class LocalAcp:
             started = False
             held = False
             _q_next = time.time() + 4          # 额度检测：每 ~4 秒查一次页面文案
+            _switches = 0
             while time.time() < deadline:
                 if cancelled.is_set():
                     self.reply(rid, {"stopReason": "cancelled"})
                     return
                 # 额度用尽时页面会弹「用量已超出频率限制」，这一轮永远不会出答案。
-                # 不识别就只能硬等 ASK_TIMEOUT（默认 1 小时），Orca 里还显示在「工作」。
+                # 先尝试自动切模型（默认开），切失败或切够次数才收工报错。
                 if time.time() >= _q_next:
                     _q_next = time.time() + 4
                     try:
                         if cdp.quota_blocked():
-                            log("quota exhausted -> abort")
-                            emit("（WorkBuddy 模型额度已用尽：页面提示「用量已超出频率限制」。"
-                                 "到重置时间后重发，或先在 WorkBuddy 里切换模型。）")
-                            self.reply(rid, {"stopReason": "end_turn"})
-                            return
-                    except Exception:
-                        pass
+                            switched = False
+                            if WB_AUTO_SWITCH and _switches < WB_MAX_SWITCH:
+                                _switches += 1
+                                ok, detail = cdp.click_switch_model()
+                                log("quota exhausted -> auto switch (%s) ok=%s 第%d次"
+                                    % (detail, ok, _switches))
+                                if ok and cdp.wait_quota_cleared(20):
+                                    emit("（WorkBuddy 额度用尽，已自动切到 Auto 继续。）\n\n")
+                                    sent_text = ""
+                                    last_change = time.time()
+                                    started = False
+                                    held = False
+                                    deadline = time.time() + ASK_TIMEOUT
+                                    if not cdp.send(question):
+                                        log("resend after switch failed: %s"
+                                            % (getattr(cdp, "last_error", "") or "?"))
+                                        emit("（切了模型，但重发失败：%s）"
+                                             % (getattr(cdp, "last_error", "") or "未知原因"))
+                                        self.reply(rid, {"stopReason": "end_turn"})
+                                        return
+                                    log("resent after switch: %d chars" % len(question))
+                                    switched = True
+                            if not switched:
+                                log("quota exhausted -> abort")
+                                emit("（WorkBuddy 模型额度已用尽：页面提示「用量已超出频率限制」。"
+                                     "自动切换未成功；到重置时间后重发，或手动切模型"
+                                     "（WB_AUTO_SWITCH=0 可关闭自动切）。）")
+                                self.reply(rid, {"stopReason": "end_turn"})
+                                return
+                    except Exception as e:
+                        log("quota check failed: %r" % (e,))
                 now_cnt = cdp.assistant_count()
                 if now_cnt > before:
                     started = True
