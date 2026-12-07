@@ -210,8 +210,11 @@ HANDLE_FILE = os.environ.get("QW_ORCA_HANDLE_FILE") or os.path.join(HERE, "orca_
 def dump_orca_handle(extra=None):
     """把本进程拿到的 Orca 终端句柄写进 HANDLE_FILE；返回句柄（没有则空串）。"""
     h = os.environ.get("ORCA_TERMINAL_HANDLE") or ""
+    # WO-49：Orca 1.4.290 对 ACP 代理发的是「会话 ID」而不是终端句柄（--from 不收会话 ID）。
+    # 调用端把它设进 ORCA_AGENT_SESSION_ID 即可被识别（实测 ID 单独就够），无需 --from、不冒名。
     data = {"terminalHandle": h, "pid": os.getpid(),
-            "writtenAt": time.strftime("%Y-%m-%d %H:%M:%S")}
+            "writtenAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "agentSessionId": os.environ.get("ORCA_AGENT_SESSION_ID") or ""}
     if extra:
         data.update(extra)
     try:
@@ -1361,7 +1364,9 @@ def main() -> int:
         sys.stderr.write("qwenwork.exe（Orca 桥）只支持 --acp / --version\n")
         return 2
     _h = dump_orca_handle()
-    log("orca 终端句柄：%s" % ("已写入 " + HANDLE_FILE if _h else "未拿到（ORCA_TERMINAL_HANDLE 为空）"))
+    log("orca 终端句柄：%s ｜ agentSessionId：%s" % (
+        "已写入 " + HANDLE_FILE if _h else "未拿到（ORCA_TERMINAL_HANDLE 为空）",
+        (os.environ.get("ORCA_AGENT_SESSION_ID") or "空")[:8]))
     LocalAcp().serve()
     return 0
 

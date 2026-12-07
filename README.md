@@ -20,7 +20,7 @@ Orca  ──stdio ndJSON(ACP)──▶  *_acp.py  ──CDP(127.0.0.1)──▶ 
 | `workbuddy/` | WorkBuddy 桥：ACP 服务（本地 CDP 模式 + 旧 HTTP 网关模式）、CDP 问答器、模型切换器 |
 | `qwenwork/` | 千问办公桥：ACP 服务、CDP 问答器、C# stdio 垫片、给快捷方式加调试端口的脚本 |
 | `orca/` | Orca 侧的一组脚本。`agent_adder.py` 是桌面工具「orca智能体增加」（扫描、安装、加入、复原），`backups.py` 管备份的自动清理和复原，`restore_chain.py` / `add_agent.py` / `inject_agent.py` 负责把智能体加进 Orca，其余是解包、打补丁、重打包 |
-| `tools/` | 冒烟与校验（`smoke_bridge.py`、`verify_inject_doubao.py`），以及运行期工具：`inbox-post.ps1`（任务落盘 + 群消息模板）、`bridge-doctor.ps1`（三个桥一键体检） |
+| `tools/` | 冒烟与校验（`smoke_bridge.py`、`verify_inject_doubao.py`），运行期工具：`inbox-post.ps1`（任务落盘 + 群消息模板）、`bridge-doctor.ps1`（三个桥一键体检）、`orca_send.py`（用本侧桥的会话身份发/回 orchestration 消息） |
 | `docs/` | 架构说明、踩坑记录、`群聊投递口径.md`（多 bot 协作怎么派活），以及给新应用写桥的 `接入新应用指南.md` |
 
 ## 三个桥的能力对照
@@ -285,12 +285,57 @@ Orca 的越界判定用 `child.options.reportedPermissionMode → select(categor
 
 更多细节见 `docs/ARCHITECTURE.md` 与 `docs/PITFALLS.md`。
 
-## 安全说明
+**为什么 `orca_handle.json` 有了文件却没解决 `no_active_sender_terminal`（2026-12-07 实测）**
+
+`5acbf93` 在 `serve` 启动时把环境变量 `ORCA_TERMINAL_HANDLE` 落到 `<桥目录>\orca_handle.json`（`terminalHandle` / `pid` / `writtenAt`）。但**它照抄的是本进程的 env**：如果拉起桥的那一端没有把句柄传进来，文件照样会生成，`terminalHandle` 却是空串。
+
+诊断只看 `bridge.log` 里的这一行，不必猜：
+
+```
+orca 终端句柄：未拿到（ORCA_TERMINAL_HANDLE 为空）      ← 句柄没传进来
+orca 终端句柄：已写入 D:\Tools\qw-office\orca_handle.json ← 正常
+```
+
+`orca_handle.json` 每次 `serve` 启动都会重写（长会话 + 每个一次性的 `qwenwork --acp` 调用都会写），所以它的 `pid`/`writtenAt` 只代表**最后一次写入者**，不代表当前在服务的那一支。
+
+**重启解不了这一类**：本项目 2026-12-07 的实例里，从 09:22 部署修复到 14:23，长会话（12:30、13:51）和一次性调用（14:05/14:15/14:16/14:17/14:19/14:23）共 8 次 spawn **全部**报「未拿到」，因为句柄在启动上下文里就不存在；部署文件与仓库 HEAD 逐字节一致，杀掉重启也只会再写一份空句柄。要么让 Orca 以带句柄的方式拉起终端，要么由拿到句柄的一方显式传给桥——桥不自己猜、也不冒用别人的句柄。
+
+
 
 - 仓库里**不含**任何 API key、token、cookie、账号信息。
 - 桥不使用、不存储、不转发应用的登录凭证；它只操作已经登录好的窗口界面。
 - CDP 端口只监听 `127.0.0.1`。
 
-## 免责
+## WO-49 更正（2026-12-07）：身份是 agent session，不是终端句柄
 
+上一节的前提（"Orca 没给 `ORCA_TERMINAL_HANDLE`，所以发不出去"）只是**一半**对。实测结论：
+
+- `ORCA_TERMINAL_HANDLE` 在 Orca 1.4.290 的 **ACP 代理**里根本不存在——它是 pty 终端的机制。桥拿不到它写空串，属正常。
+- Orca 给 ACP 代理的是**会话身份**三件套：`ORCA_AGENT_SESSION_ID`、`ORCA_AGENT_SESSION_SPAWN_TOKEN`、`ORCA_BOT_TOOLS_TOKEN`（外加 `ORCA_CLI_COMMAND` 等）。三支桥（工作流的 codebuddy、豆包、千问）启动环境里**都有**。
+- **最小可用子集只要 `ORCA_AGENT_SESSION_ID`**：把它注入调用端 shell 后，`orca orchestration reply --id <不存在的 id>` 的报错从 `no_active_sender_terminal` 变成 `Message not found`，即"身份被接受"；`send` 直接成功（实测拿到 `messageId`）。
+- 因此"重启桥解不了"这句仍然成立，但原因要改写：**不是 Orca 不给，而是 agent 的 shell 不在桥的进程树里**（桌面应用另起 shell），env 在这一跳断掉；`orca.cmd` / 开关那个垫片是干净的，改垫片没用。
+- 修法（本仓库已含）：桥把自己那份 `ORCA_AGENT_SESSION_ID` 落盘（`qwenwork/qw_acp.py` 写进 `orca_handle.json` 的 `agentSessionId` 字段），调用端读出来设成同名环境变量再调 `orca.exe`。**不要**把别的 pane 的 id 或 `--from` 硬塞——那等于冒名。
+- 注意：`--from` 只收终端句柄；把会话 ID 传给 `--from` 会被拒 `session_caller_chat_not_declarable`。
+
+### 怎么用：`tools/orca_send.py`
+
+桥把身份落盘只是「有了那份东西」，**调用端还得把它注入自己这一跳**，否则仍然发不出去。仓库里的 `tools/orca_send.py` 就是这一步：
+
+```powershell
+# 1) 先探针，确认本侧桥的身份能被 Orca 认出来（不发消息）
+python tools\orca_send.py --bridge doubao --probe
+
+# 2) 正式发：正文含中文时用 --body-file（UTF-8），别用 --body 内联
+python tools\orca_send.py --bridge doubao --to bot:<对方 bot 名> `
+    --type handoff --subject "…" --body-file D:\tmp\body.txt --json
+```
+
+- **依赖**：Python 3.12 + `psutil`（`pip install psutil`）。`orca.exe` 的定位顺序：`ORCA_EXE` → `ORCA_CLI_COMMAND` → `%LOCALAPPDATA%\Programs\orca\resources\bin\orca.exe` → `PATH`。
+- **`--bridge doubao|qwen|wb`**：选哪一支桥的身份（它按 argv 精确匹配 `doubao_acp.py` / `qw_acp.py` / `wb_acp.py` 且必须带 `--acp`，还会在多个进程里挑 `create_time` 最新的、且真的带 `ORCA_AGENT_SESSION_ID` 的那个）。
+- **`--probe`**：只 reply 一个不存在的 id，看报错是不是从 `no_active_sender_terminal` 变成 `Message not found`——是就说明身份被接受。三支桥都该是 `recognized=True`。
+- **`--fallback-agent <session_id>`**：身份仍被拒时才回退 `orca agent send`。两者语义不同（前者进群、后者只是塞进某个会话），默认不启用。
+- **它解决什么问题**：把「Orca 的识别单位是 agent session」这件事落到可执行的一步上——只注入调用端子进程，用的是**自己那份**身份，不伪造、不借别人的 pane。
+- 只读不需要身份（`orca bot list`），**写才需要**（`send` / `reply`）。详见 `docs/PITFALLS.md` 的「四、通道身份专项」。
+
+## 免责
 这是对闭源桌面应用的界面自动化，属于非官方集成。应用更新可能改动 DOM 结构或内部实现，届时需要按 `docs/PITFALLS.md` 里的方法重新定位选择器。请自行确认符合相关软件的使用条款。
