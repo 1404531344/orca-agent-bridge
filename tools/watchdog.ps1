@@ -1,0 +1,196 @@
+﻿<#
+独立停摆看门狗 —— 不依赖任何 bot 或桥进程。
+
+为什么要它
+  监工（workBuddy）本身就是看门狗，但它挂在应用和桥上：应用被杀、桥没起来、或者
+  监工自己这一轮崩了，它就报不出「大家都不干活」。2026-12-07 22:xx 到 12-08 03:xx
+  五个多小时没人动，就是这个空档。
+  这个脚本由 Windows 计划任务每 5 分钟跑一次，只读磁盘 + 读进程/端口，谁挂了都能发现：
+    · 三个桌面应用（千问办公 / WorkBuddy / 豆包）是否还在
+    · 三个 CDP 端口是否还应答
+    · 项目目录最后一次落盘是多久以前
+
+它做什么
+  判定「停摆」= 静默超过阈值，且没有被 -Pause 标记挂起。
+  然后按顺序：
+    1) 尝试叫醒：orca agent send <session> "..." --now（不需要身份注入，桥死了也照发）
+    2) 桌面弹窗 + 消息 + 追加到告警文件（不依赖任何聊天通道）
+    3) 冷却期内不重复告警（默认 15 分钟）
+  默认**不重启应用**（重启千问办公会掐断正在对话的那一轮）。要它自动重启加 -AutoRestart。
+
+用法
+  powershell -NoProfile -ExecutionPolicy Bypass -File watchdog.ps1 -DryRun
+  powershell -NoProfile -ExecutionPolicy Bypass -File watchdog.ps1
+  # 手动挂起（例如主人今天不看）：
+  New-Item -ItemType File -Force "$Root\reports\.watchdog\paused"
+
+退出码：0 正常/无告警；1 本轮发出了告警；2 参数或环境错误
+#>
+param(
+    [string]$Root = 'D:\WorkBuddy\2026-12-04-03-20-16',
+    [int]$SilenceMinutes = 20,
+    [int]$CooldownMinutes = 15,
+    [string[]]$Sessions = @(
+        'cded23ec-d667-4f46-9d33-c71732dc767a',   # db-手
+        'a5283a59-9cf6-4fc5-ba5b-0f1fb2195072'    # workBuddy-监工
+    ),
+    [int[]]$Ports = @(9225, 9223, 9222),
+    [switch]$AutoRestart,
+    [switch]$DryRun
+)
+
+$ErrorActionPreference = 'Continue'
+$wdDir = Join-Path $Root 'reports\.watchdog'
+$logPath = Join-Path $wdDir 'watchdog.log'
+$statePath = Join-Path $wdDir 'state.json'
+$alertPath = Join-Path $Root 'reports\告警-停摆.md'
+$pauseFlag = Join-Path $wdDir 'paused'
+
+if (-not (Test-Path -LiteralPath $wdDir)) { New-Item -ItemType Directory -Force -Path $wdDir | Out-Null }
+
+function L($m) {
+    $line = '{0}  {1}' -f (Get-Date -Format 'MM-dd HH:mm:ss'), $m
+    if (-not $DryRun) {
+        $line | Out-File -LiteralPath $logPath -Append -Encoding utf8
+    }
+    Write-Host $line
+}
+
+if (-not (Test-Path -LiteralPath $Root)) { L ("ERROR 项目根不存在: $Root"); exit 2 }
+
+# ---------- 挂起标记 ----------
+if (Test-Path -LiteralPath $pauseFlag) {
+    L ('PAUSED 存在挂起标记 ' + $pauseFlag + '，本轮不判定')
+    exit 0
+}
+
+# ---------- 最后一次落盘 ----------
+$patterns = @(
+    (Join-Path $Root 'cave2\server.log'),
+    (Join-Path $Root 'cave2\stdout.*.log'),
+    (Join-Path $Root 'cave2\state\*.json'),
+    (Join-Path $Root 'reports\*.md'),
+    (Join-Path $Root 'reports\inbox\*\*.md')
+)
+$last = $null
+foreach ($pat in $patterns) {
+    Get-ChildItem -Path $pat -File -ErrorAction SilentlyContinue | ForEach-Object {
+        if (-not $last -or $_.LastWriteTime -gt $last) { $last = $_.LastWriteTime }
+    }
+}
+if (-not $last) { L 'ERROR 找不到任何落盘文件（路径配错了？）'; exit 2 }
+
+$silent = [math]::Round(((Get-Date) - $last).TotalMinutes, 1)
+
+# ---------- 应用与端口 ----------
+$apps = [ordered]@{
+    '千问办公' = 'QwenWorkCN'
+    'WorkBuddy' = 'WorkBuddy-app'
+    '豆包' = 'Doubao'
+}
+$appState = foreach ($k in $apps.Keys) {
+    $n = ((Get-Process -Name $apps[$k] -ErrorAction SilentlyContinue) | Measure-Object).Count
+    '{0}={1}' -f $k, $(if ($n -gt 0) { "up($n)" } else { 'DOWN' })
+}
+$portState = foreach ($p in $Ports) {
+    $ok = $false
+    try { $null = Invoke-RestMethod ("http://127.0.0.1:{0}/json/version" -f $p) -TimeoutSec 3; $ok = $true } catch { }
+    '{0}={1}' -f $p, $(if ($ok) { 'ok' } else { 'no' })
+}
+
+L ('silent={0}min apps[{1}] ports[{2}]' -f $silent, ($appState -join ' '), ($portState -join ' '))
+
+if ($silent -lt $SilenceMinutes) {
+    L 'OK 还在动，不用管'
+    # 记录一次「动过」的时间，供人工核对
+    if (-not $DryRun) {
+        @{ lastSeen = $last.ToString('s'); silent = $silent; at = (Get-Date).ToString('s') } |
+            ConvertTo-Json | Set-Content -LiteralPath $statePath -Encoding utf8
+    }
+    exit 0
+}
+
+# ---------- 冷却 ----------
+$lastAlert = $null
+if (Test-Path -LiteralPath $statePath) {
+    try {
+        $st = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+        if ($st.lastAlertAt) { $lastAlert = [datetime]$st.lastAlertAt }
+    } catch { }
+}
+if ($lastAlert -and ((Get-Date) - $lastAlert).TotalMinutes -lt $CooldownMinutes) {
+    L ('COOLDOWN 上次告警 {0:HH:mm} 还在冷却期，本轮只记日志' -f $lastAlert)
+    exit 0
+}
+
+# ---------- 判定停摆 ----------
+$deadApps = @($apps.Keys | Where-Object { ((Get-Process -Name $apps[$_] -ErrorAction SilentlyContinue) | Measure-Object).Count -eq 0 })
+$reason = if ($deadApps.Count -gt 0) { '应用已退出：' + ($deadApps -join '、') } else { '应用都在，但没有任何落盘' }
+
+L ('ALERT 停摆 {0} 分钟（最后落盘 {1:HH:mm}）；{2}' -f $silent, $last, $reason)
+
+if ($DryRun) { L 'DryRun：不叫醒、不弹窗、不落告警文件'; exit 1 }
+
+# ---------- 1) 叫醒 bot（不需要身份，桥挂了也能发） ----------
+$orca = Join-Path $env:LOCALAPPDATA 'Programs\orca\resources\bin\orca.exe'
+if (-not (Test-Path -LiteralPath $orca)) { $orca = (Get-Command orca.exe -ErrorAction SilentlyContinue).Source }
+$wakeText = ('看门狗：项目 {0} 分钟没有新落盘（最后 {1:HH:mm}）。若你这一轮已经结束，请立刻说明卡在哪；若还有活，继续做完并落卡。' -f [int]$silent, $last)
+if ($orca) {
+    foreach ($sid in $Sessions) {
+        $r = & $orca agent send $sid $wakeText --now --json 2>&1
+        $ok = ($r | Out-String) -match '"ok"\s*:\s*true'
+        L ('  wake {0} -> {1}' -f $sid.Substring(0, 8), $(if ($ok) { 'ok' } else { 'failed: ' + (($r | Out-String).Trim() -replace "`r?`n", ' ').Substring(0, [Math]::Min(90, (($r | Out-String).Trim()).Length)) }))
+    }
+} else {
+    L '  wake 跳过：找不到 orca.exe'
+}
+
+# ---------- 2) 可选：重启挂掉的应用 ----------
+if ($AutoRestart -and $deadApps.Count -gt 0) {
+    foreach ($a in $deadApps) {
+        L ('  restart ' + $a + '（-AutoRestart 已开）')
+        switch ($a) {
+            '千问办公' { Start-Process (Join-Path $env:ProgramFiles 'QwenWorkCN\Launcher.exe') -ArgumentList '--remote-debugging-port=9225','--remote-allow-origins=*' }
+            'WorkBuddy' { $p = 'D:\App\WorkBuddy\WorkBuddy.exe'; if (Test-Path $p) { Start-Process $p } }
+            '豆包' { $bat = 'D:\Tools\doubao-agent\start_doubao_cdp.bat'; if (Test-Path $bat) { Start-Process $bat } }
+        }
+        Start-Sleep -Seconds 3
+    }
+}
+
+# ---------- 3) 告警（不依赖任何聊天通道） ----------
+$stamp = Get-Date -Format 'yyyy-MM-dd HH:mm'
+$body = @"
+## 停摆告警 $stamp
+
+- 静默 **$silent 分钟**（最后落盘 $($last.ToString('yyyy-MM-dd HH:mm:ss')))
+- 判定：$reason
+- 应用：$($appState -join '　')
+- 端口：$($portState -join '　')
+- 已尝试叫醒：$($Sessions.Count) 个会话（见 watchdog.log）
+- 自动重启：$(if ($AutoRestart) { '已开' } else { '未开（需手动）' })
+
+处理建议：先看 ``reports\.watchdog\watchdog.log``，再决定是重启对应应用，还是让 bot 继续。
+
+"@
+$body | Out-File -LiteralPath $alertPath -Append -Encoding utf8
+
+try {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    $ni = New-Object System.Windows.Forms.NotifyIcon
+    $ni.Icon = [System.Drawing.SystemIcons]::Warning
+    $ni.Visible = $true
+    $ni.ShowBalloonTip(20000, '项目停摆告警', ("$silent 分钟无落盘：$reason"), [System.Windows.Forms.ToolTipIcon]::Warning)
+    Start-Sleep -Seconds 6
+    $ni.Dispose()
+} catch { L ('  balloon 失败: ' + $_.Exception.Message) }
+
+try { & msg.exe $env:USERNAME ("[cave2] 停摆 $silent 分钟：$reason") 2>&1 | Out-Null } catch { }
+
+# ---------- 4) 冷却状态 ----------
+@{ lastAlertAt = (Get-Date).ToString('s'); silent = $silent; lastSeen = $last.ToString('s'); reason = $reason } |
+    ConvertTo-Json | Set-Content -LiteralPath $statePath -Encoding utf8
+
+L 'ALERT 已发出'
+exit 1
