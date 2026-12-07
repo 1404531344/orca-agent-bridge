@@ -45,6 +45,26 @@ class WbShim
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern IntPtr GetStdHandle(int which);
 
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GetConsoleWindow();
+
+    [DllImport("user32.dll")]
+    static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    // Orca 用 cmd /d /v:off /s /c 拉起垫片，控制台窗口会闪一下（每次探活都闪）。
+    // 立刻把共享控制台藏掉：stdio 是管道，隐藏窗口不影响 ACP 通信。
+    // 需要看控制台调试时设 ACP_SHOW_CONSOLE=1。
+    static void HideConsole()
+    {
+        try
+        {
+            if (Environment.GetEnvironmentVariable("ACP_SHOW_CONSOLE") == "1") return;
+            IntPtr h = GetConsoleWindow();
+            if (h != IntPtr.Zero) ShowWindow(h, 0);
+        }
+        catch { }
+    }
+
     static string Quote(string s)
     {
         if (s.Length > 0 && s.IndexOf(' ') < 0 && s.IndexOf('"') < 0) return s;
@@ -64,6 +84,7 @@ class WbShim
 
     static int Main(string[] args)
     {
+        HideConsole();
         string python = Environment.GetEnvironmentVariable("WB_PY");
         if (string.IsNullOrEmpty(python)) python = System.IO.Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),

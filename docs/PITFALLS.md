@@ -684,3 +684,40 @@ curl http://127.0.0.1:9225/json/version
 | 换了端口，重启后应用又被拉回旧端口 | 旧桥进程还握着旧代码，先杀桥再重启（§27.1） |
 | 清理脚本跑到一半就没了、应用被关掉没重开 | 脚本在应用进程树里被自己杀掉了，改用计划任务脱离（§27.3） |
 | 批量 `Stop-Process` 跑完进程还在 | 管道写法静默失败，改逐 PID + 回读确认（§27.2） |
+
+### 28. 屏幕上每隔一两分钟闪一个黑框 —— 是 Orca 探活拉起 cmd
+
+**症状**：什么都没干，屏幕每隔 1–2 分钟闪一下黑色控制台窗口；装了看门狗之后又多了「每 5 分钟一次」。
+
+**怎么确认**（采样 80 秒就够）：
+
+```powershell
+while ((Get-Date) -lt (Get-Date).AddSeconds(80)) {
+  Get-CimInstance Win32_Process -Filter "Name='cmd.exe' or Name='python.exe'" |
+    Where-Object { $_.CreationDate -gt (Get-Date).AddSeconds(-4) } |
+    ForEach-Object { '{0} {1} pid={2} 父={3}' -f $_.CreationDate.ToString('HH:mm:ss'), $_.Name, $_.ProcessId, $_.ParentProcessId }
+  Start-Sleep -Milliseconds 800
+}
+```
+
+实测能看到 `cmd.exe /d /v:off /s /c "<npm 垫片>" --acp`，**父进程是 `Orca.exe`**——
+Orca 每隔一两分钟探活一次，每次都用 cmd 拉起垫片，cmd 自己就是控制台程序，于是闪一下。
+
+**两个来源，分开治**
+
+1. **自己的计划任务**：`powershell -WindowStyle Hidden` 仍会先创建控制台再隐藏。
+   改成 `wscript.exe watchdog.vbs`，VBS 里 `sh.Run cmd, 0, False` 从一开始就请求隐藏窗口。
+2. **Orca 拉起的 cmd**：这个改不了 Orca，但可以**在垫片里把共享控制台藏掉**——
+   垫片是第一个跑起来的进程，`GetConsoleWindow()` + `ShowWindow(h, 0)` 一行就够；
+   stdio 是管道，隐藏窗口不影响 ACP 通信。三个垫片（doubao / codebuddy / qwenwork）都已加，
+   想看控制台调试时设 `ACP_SHOW_CONSOLE=1`。
+
+**垫片正在跑时编译会失败**（`CS0016: 未能写入输出文件…正由另一进程使用`）：
+先编到 `*.exe.pending`，等进程退出后改名替换；`tools/watchdog.ps1` 每次运行都会检查
+`%APPDATA%\npm\*.exe.pending`，一旦目标没在跑就自动换上。
+**不要为了换垫片去杀正在跑的桥**——那会把当前这一轮对话切断。
+
+**残留说明**：即使垫片立刻隐藏，窗口仍可能有几十毫秒的存在感；要彻底没有，只能让 Orca 用
+`windowsHide` 或 GUI 子系统程序拉起，那要改 Orca 的 asar，风险另算。
+| 屏幕每隔一两分钟闪黑框 | Orca 探活拉起 cmd（§28）；看门狗改用 wscript 启动 |
+| 编译垫片报 CS0016 文件被占用 | 桥在跑；编到 `.exe.pending`，等空闲由 watchdog 自动替换（§28） |

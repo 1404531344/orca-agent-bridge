@@ -100,6 +100,21 @@ $portState = foreach ($p in $Ports) {
 
 L ('silent={0}min apps[{1}] ports[{2}]' -f $silent, ($appState -join ' '), ($portState -join ' '))
 
+# ---------- 垫片热替换（编译时被占用 → 落 .pending，这里等它空下来自动换） ----------
+$npmDir = Join-Path $env:APPDATA 'npm'
+foreach ($pend in (Get-ChildItem -Path $npmDir -Filter '*.exe.pending' -File -ErrorAction SilentlyContinue)) {
+    $target = $pend.FullName -replace '\.pending$', ''
+    $leaf = Split-Path $target -Leaf
+    $busy = @(Get-CimInstance Win32_Process -Filter ("Name='$leaf'") -ErrorAction SilentlyContinue |
+        Where-Object { $_.ExecutablePath -eq $target })
+    if ($busy.Count -eq 0) {
+        try {
+            Move-Item -LiteralPath $pend.FullName -Destination $target -Force -ErrorAction Stop
+            L ('shim swaps in: ' + $leaf)
+        } catch { }
+    }
+}
+
 if ($silent -lt $SilenceMinutes) {
     L 'OK 还在动，不用管'
     # 记录一次「动过」的时间，供人工核对
