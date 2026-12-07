@@ -195,6 +195,7 @@ if WBDIR not in sys.path:
 CATALOG_CACHE = os.path.join(HERE, "qwmodels.json")
 CATALOG_TTL = 6 * 3600
 ASK_TIMEOUT = int(os.environ.get("QW_ASK_TIMEOUT", "3600"))
+STALL_TIMEOUT = int(os.environ.get("QW_STALL_TIMEOUT", "90"))
 CDP_PORT = int(os.environ.get("QW_CDP_PORT", "9224"))
 
 # 读不到应用里的模型菜单时先用这份名单（2026-12-06 从千问办公 2.4.4 的菜单里抄下来的）
@@ -1357,7 +1358,21 @@ class LocalAcp:
                         log("media failed: %r" % (e,))
                     self.reply(rid, {"stopReason": "end_turn"})
                     return
-                idle_ok = (time.time() - last_change >= 1.0 and not cdp.busy()) or (time.time() - last_change >= 20)
+                _busy = cdp.busy()
+                idle_ok = (time.time() - last_change >= 1.0 and not _busy)
+                # 12-08 实测：应用会卡在「生成中」但一个字都不出（界面一直转，Orca 显示 done）。
+                # 以前用「20 秒没变化就算完成」兜底，把卡死当成了答完。现在改成：仍在生成 +
+                # 超过 _stall 秒没输出 → 按停并报错，别再假装完成。
+                if _busy and (time.time() - last_change >= STALL_TIMEOUT):
+                    log("stall: busy 但 %.0fs 无输出 -> 按停" % (time.time() - last_change))
+                    try:
+                        self._stop_generation()
+                    except Exception:
+                        pass
+                    emit("（生成卡住：界面一直显示在写，但 %.0f 秒没有任何输出。已按停，请重发这条。）"
+                         % (time.time() - last_change))
+                    self.reply(rid, {"stopReason": "end_turn"})
+                    return
                 if idle_ok and fresh and sent_text.strip() and qwask.looks_cut(sent_text) \
                         and time.time() - last_change < qwask.CUT_WAIT:
                     # 结尾像没写完（冒号、半个词收尾）：应用可能分几段写，先不收工，
