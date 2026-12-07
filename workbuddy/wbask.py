@@ -280,13 +280,31 @@ class Cdp:
           const b=[...document.querySelectorAll('button')].find(x=>(x.getAttribute('aria-label')||'')==='发送');
           return !!(ed && ed.querySelectorAll('[data-slate-leaf]').length>0 && b && !b.disabled);})()"""))
 
+    def _insert_ok(self, text):
+        """文字真的按原样进了编辑器吗。
+
+        只看两件事：字数对得上（允许 0.9–1.2 倍，防写重复/写丢）、
+        Slate 有叶子节点。**不看发送按钮**——按钮在重绘瞬间会短暂 disabled，
+        拿它当判据会把「其实已经写好了」误判成失败，进而触发回退重写。
+        """
+        got = self.editor_text()
+        n = len(text)
+        if not n:
+            return not got
+        if len(got) < int(n * 0.9) - 2 or len(got) > int(n * 1.2) + 8:
+            return False
+        return bool(self.js("""(()=>{const vis=e=>e&&e.offsetParent!==null;
+          const eds=[...document.querySelectorAll('[data-slate-editor]')].filter(vis);
+          const ed=eds[eds.length-1]||null;
+          return ed?ed.querySelectorAll('[data-slate-leaf]').length:0;})()"""))
+
     def _insert(self, text):
         """把 text 写进 Slate 编辑器。
 
         **不要用 execCommand 打头**：它只改 DOM，Slate 的 model 收不到，文字看着
         进去了、发送按钮却一直 disabled（12-06 就是栽在这）。正确顺序是
         真鼠标点一下 → CDP Input.insertText（走浏览器输入管线，Slate 通过
-        beforeinput 能收到）→ 校验叶子节点与按钮状态；都不行才退回 execCommand。
+        beforeinput 能收到）→ 校验字数与叶子节点；都不行才退回 execCommand。
         """
         self.awake()
         self._click_editor()
@@ -295,9 +313,15 @@ class Cdp:
             self.call("Input.insertText", {"text": text})
         except Exception:
             pass
-        time.sleep(0.25)
-        if self._filled():
+        time.sleep(0.35)
+        # 12-07 实测：insertText 其实已经写进去了，但 _filled() 偶发返回 False，
+        # 旧代码接着走 execCommand 回退，把正文**又写了一遍**（127 字变 254 字）。
+        # 写重后正文变长，一超限应用就静默吞掉、输入框不清空，表现成
+        # 「点了发送但没反应」，残稿还会被当成真人草稿把后面每轮都卡死。
+        # 所以：先看长度对不对，重复了就当没进去、清掉重写一次。
+        if self._insert_ok(text):
             return True
+        self.clear_editor()
         # 回退：DOM 层插入（某些页面 insertText 不生效）
         self.js("""(()=>{const vis=e=>e&&e.offsetParent!==null;
           const eds=[...document.querySelectorAll('[data-slate-editor]')].filter(vis);
@@ -305,8 +329,11 @@ class Cdp:
           const r=document.createRange(); r.selectNodeContents(e); r.collapse(false);
           const s=window.getSelection(); s.removeAllRanges(); s.addRange(r);
           try{document.execCommand('insertText',false,%r);}catch(err){} return 1})()""" % text)
-        time.sleep(0.25)
-        return self._filled()
+        time.sleep(0.3)
+        if self._insert_ok(text):
+            return True
+        self.last_error = "输入写重或没进去（期望 %d 字，实际 %d 字）" % (len(text), len(self.editor_text()))
+        return False
 
     def _click_send(self, tries=25):
         for _ in range(tries):
@@ -323,6 +350,46 @@ class Cdp:
 
     OURS_MARKS = ("[Orca:", "[Your SOUL.md", "以下是你在这个对话里的常驻设定",
                   "You are wk, a bot that runs in Orca")
+
+    # 上一个桥进程自己打进去、没发出去的文字（跨进程记忆，用来认领残留草稿）。
+    # 只存我们自己打的最后一段，成功发出去后清空；不存任何用户输入。
+    _TYPED_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "last_typed.txt")
+
+    @staticmethod
+    def _norm_ws(s):
+        return "".join((s or "").split())
+
+    def _remember_typed(self, text):
+        try:
+            with open(self._TYPED_PATH, "w", encoding="utf-8") as f:
+                f.write(text or "")
+        except Exception:
+            pass
+
+    def _forget_typed(self):
+        try:
+            with open(self._TYPED_PATH, "w", encoding="utf-8"):
+                pass
+        except Exception:
+            pass
+
+    def _draft_is_previous_attempt(self, draft):
+        """输入框里的是不是我们自己上一次没发出去的残留。
+
+        12-07 踩过：一次「点了发送但没清空」后，残留文本被当成真人草稿，
+        后面每一轮都拒发，永久卡死。所以只要草稿开头和上次自己打的文字
+        （忽略空白）一致，就认作我们的、允许覆盖。
+        """
+        try:
+            with open(self._TYPED_PATH, "r", encoding="utf-8") as f:
+                last = f.read()
+        except Exception:
+            return False
+        a, b = self._norm_ws(draft), self._norm_ws(last)
+        if not a or not b:
+            return False
+        n = min(len(a), len(b), 80)
+        return a[:n] == b[:n]
 
     def _draft_is_ours(self, draft):
         d = (draft or "").strip()
@@ -342,14 +409,22 @@ class Cdp:
         3) 失败原因放在 self.last_error 里，别让上层只会说「按钮点不动」。
         """
         self.last_error = ""
+        if len(text) > 1000:
+            # 12-07 实测 1,365 字被应用静默吞掉（输入框不清空、也没报错）。
+            # 与其把超长正文打进输入框再卡死，不如直接拒发，让上层改发短消息 + 文件。
+            self.last_error = ("正文 %d 字过长（实测 1,365 字会被应用吞掉），"
+                               "改发短消息 + 文件" % len(text))
+            return False
         draft = self.editor_text()
         if (draft and not self._draft_is_ours(draft)
+                and not self._draft_is_previous_attempt(draft)
                 and text not in draft and draft[:40] not in text and len(draft) > 8):
             self.last_error = "输入框里有草稿：%s" % draft[:40]
             return False
         self.clear_editor()
+        self._remember_typed(text)
         if not self._insert(text):
-            self.last_error = "文字没进输入框（Slate 没收到输入）"
+            self.last_error = self.last_error or "文字没进输入框（Slate 没收到输入）"
             return False
         r = self._click_send()
         if r != "clicked":
@@ -363,6 +438,7 @@ class Cdp:
         for _ in range(12):
             time.sleep(0.3)
             if not self.editor_text():
+                self._forget_typed()
                 return True
         self.last_error = "点了发送但输入框没清空，八成没进对话"
         return False
