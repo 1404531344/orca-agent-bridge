@@ -225,26 +225,39 @@ class Cdp:
         return "no-switch"
 
     def clear_editor(self):
+        """清空输入框。
+
+        **只能用真键盘**。`document.execCommand('delete')` 只改 DOM、不碰 Slate 的
+        model：删完会留下「屏幕是空的、模型已经失效」的状态。12-07 实测——用
+        execCommand 清过一次之后，`Input.insertText`、真鼠标点、Ctrl+A + Backspace
+        **全部失效**，`[data-slate-leaf]` 恒为 0、发送按钮恒 disabled，
+        只能 `Page.reload()` 才恢复。所以这里一步都不碰 DOM API。
+        """
         self.awake()
         self._click_editor()
-        self.js("""(()=>{const vis=e=>e&&e.offsetParent!==null;
-          const eds=[...document.querySelectorAll('[data-slate-editor]')].filter(vis);
-          const e=eds[eds.length-1]; if(!e)return 0; e.focus();
-          const s=window.getSelection(),r=document.createRange();
-          r.selectNodeContents(e); s.removeAllRanges(); s.addRange(r);
-          document.execCommand('delete',false,null); return 1})()""")
         time.sleep(0.15)
-        if self.editor_text():
-            # 兜底：真键盘 Ctrl+A + Backspace（insertText 能进说明输入通道是通的）
-            for t, k, code, vk in (("keyDown", "a", "KeyA", 65), ("keyUp", "a", "KeyA", 65)):
-                self.call("Input.dispatchKeyEvent",
-                          {"type": t, "modifiers": 2, "key": k, "code": code,
-                           "windowsVirtualKeyCode": vk})
-            for t in ("keyDown", "keyUp"):
-                self.call("Input.dispatchKeyEvent",
-                          {"type": t, "key": "Backspace", "code": "Backspace",
-                           "windowsVirtualKeyCode": 8, "nativeVirtualKeyCode": 8})
-            time.sleep(0.2)
+        if not self.editor_text():
+            return
+        for t in ("keyDown", "keyUp"):
+            self.call("Input.dispatchKeyEvent",
+                      {"type": t, "modifiers": 2, "key": "a", "code": "KeyA",
+                       "windowsVirtualKeyCode": 65})
+            time.sleep(0.06)
+        for t in ("keyDown", "keyUp"):
+            self.call("Input.dispatchKeyEvent",
+                      {"type": t, "key": "Backspace", "code": "Backspace",
+                       "windowsVirtualKeyCode": 8, "nativeVirtualKeyCode": 8})
+            time.sleep(0.06)
+        time.sleep(0.2)
+
+    def _reload_page(self, wait=8.0):
+        """刷新页面（不重启进程）。输入管线卡死时是唯一的解法。"""
+        try:
+            self.call("Page.reload", {"ignoreCache": False})
+        except Exception:
+            return False
+        time.sleep(wait)
+        return True
 
     def editor_text(self):
         """输入框里现在的文字（草稿）。
@@ -332,6 +345,19 @@ class Cdp:
         time.sleep(0.3)
         if self._insert_ok(text):
             return True
+        # 最后手段：输入管线整条卡死时（12-07 实测：execCommand 污染后叶子恒为 0，
+        # insertText / 真鼠标 / 真键盘全失效），刷新页面重来一次——刷新后编辑器是空的。
+        if self._reload_page():
+            self.awake()
+            self._click_editor()
+            time.sleep(0.3)
+            try:
+                self.call("Input.insertText", {"text": text})
+            except Exception:
+                pass
+            time.sleep(0.6)
+            if self._insert_ok(text):
+                return True
         self.last_error = "输入写重或没进去（期望 %d 字，实际 %d 字）" % (len(text), len(self.editor_text()))
         return False
 
