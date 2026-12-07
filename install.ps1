@@ -162,6 +162,52 @@ if ($Doctor) {
     exit ([int]($script:Fail -gt 0))
 }
 
+# ---- 运行时依赖：psutil（orca_send.py 注入身份、bot 之间发消息要用）----
+if ($Python) {
+    & $Python -c "import psutil" 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        Ok 'psutil  已安装（bot 之间可发消息）'
+    } elseif ($DryRun) {
+        Warn 'psutil  未安装（bot 之间发消息会失败）；DryRun 不安装'
+    } else {
+        Warn 'psutil  未安装，尝试用 pip 装…'
+        $out = @(& $Python -m pip install --quiet --disable-pip-version-check psutil 2>&1)
+        & $Python -c "import psutil" 2>$null
+        if ($LASTEXITCODE -eq 0) { Ok 'psutil  安装成功' }
+        else { Warn ('psutil  安装失败：' + (($out | Select-Object -Last 1) -replace "`r?`n", ' ') + ' —— 可手动 pip install psutil') }
+    }
+}
+
+# ---- PATH：垫片目录必须在 PATH 里，否则 Orca 找不到 doubao.exe / qwenwork.exe ----
+$npmBin  = Join-Path $env:APPDATA 'npm'
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+if (($env:Path -split ';') -contains $npmBin) {
+    Ok "PATH    已包含 $npmBin"
+} elseif ($userPath -and (($userPath -split ';') -contains $npmBin)) {
+    Warn "PATH    用户变量已含 $npmBin，但当前进程没生效 —— 重开终端/重启 Orca 即可"
+} elseif ($DryRun) {
+    Warn "PATH    不含 $npmBin（DryRun 不改）"
+} else {
+    $newPath = if ([string]::IsNullOrWhiteSpace($userPath)) { $npmBin } else { ($userPath.TrimEnd(';') + ';' + $npmBin) }
+    [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+    $env:Path = $env:Path.TrimEnd(';') + ';' + $npmBin
+    Ok "PATH    已把 $npmBin 追加到用户 PATH（新开终端/重启 Orca 生效）"
+}
+
+# ---- 端口：被别的程序、或「幽灵监听」占着，现在就说，别等装完才发现 ----
+foreach ($p in 9222, 9223, 9224) {
+    $listen = (@(netstat -ano | Select-String (':' + $p + '\s.*LISTENING'))).Count -gt 0
+    $answers = $false
+    try { $null = Invoke-RestMethod "http://127.0.0.1:$p/json/version" -TimeoutSec 3; $answers = $true } catch { }
+    if ($answers) {
+        Ok "端口 $p   已有应用带调试端口在跑（正常）"
+    } elseif ($listen) {
+        Warn "端口 $p   被占用但不应答 CDP（可能是幽灵监听）—— 换端口：qwenwork\switch_cdp_port.ps1 -Port 9225"
+    } else {
+        Skip "端口 $p   空闲"
+    }
+}
+
 if ($script:Fail -gt 0) {
     Write-Host ""
     Write-Host '前置条件不满足，先解决上面标红项。' -ForegroundColor Red
