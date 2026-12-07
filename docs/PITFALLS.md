@@ -777,3 +777,34 @@ Orca 每隔一两分钟探活一次，每次都用 cmd 拉起垫片，cmd 自己
 修法：超时判定加 `and not cdp.busy()`（界面有「停止生成」/状态未完成即算在跑），
 并只在「不忙 + 无字 + 超时」三条同时成立时才结束；默认值也从 900 提到 1800 秒。
 判断「是不是真卡住」的优先级：**磁盘有没有落盘 > 界面是否 busy > 有没有出字**。
+
+### 30. 在桌面版换了模型，桥下一轮又给你切回去
+
+**症状**：在 WorkBuddy / 千问 / 豆包 里手动换了模型，发下一句话时又变回原来的；
+或者反过来，Orca 里换了下拉，应用没变。
+
+**根因**：三个桥在「发问前对齐」里都是同一套写法——
+
+```python
+want = self.intended.get("model")      # Orca 上次下发的值
+if want and cur and cur != want:       # 应用当前 != Orca 记的值
+    self.apply_model(want)             # 无条件切回 Orca 的值
+```
+
+于是用户的手动选择每轮都会被覆盖，看起来像「换模型不生效」。
+
+**修法（三个桥统一）**：分时间窗判断，别无条件抢——
+
+```python
+fresh = (time.time() - self.model_ack_at) <= 10   # Orca 刚下发的 10 秒内
+if want and cur and cur != want:
+    if fresh:  self.apply_model(want)             # 以 Orca 为准
+    else:      self.intended["model"] = cur       # 以用户桌面版的选择为准
+```
+
+并且在「回推给 Orca」之后把 `reported["model"]` 也更新掉，否则每轮都会重复通知一遍。
+
+**边界**：`Orca → 应用` 这条路三个应用都通（`session/set_config_option` + `configId=model`，
+日志里有 `apply model=... ok=True`）。`应用 → Orca` 依赖 Orca 是否认
+`session/update` 的 `config_option_update` 通知；桥这边只保证发出、且不再抢。
+豆包的 `effort`（推理强度）目前仍跟随 Orca 的记录值，未做同样的时间窗。

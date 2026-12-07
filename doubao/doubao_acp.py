@@ -1022,6 +1022,8 @@ class AcpServer:
             return True
         val = str(value)
         self.intended[cfg_id] = val
+        if cfg_id == "model":
+            self.model_ack_at = time.time()
         # 连点两次下拉时，旧结果不能盖掉新结果
         gen = self._cfg_gen = getattr(self, "_cfg_gen", 0) + 1
         threading.Thread(target=self._apply_config_worker,
@@ -1642,10 +1644,18 @@ class AcpServer:
             log("本轮还没有钉住的豆包会话，交给 dbask 认领当前会话")
         ok, answer, err = run_dbask_stream(
             question, new_task=first,
-            want_model=self.intended.get("model"),
+            want_model=(self.intended.get("model")
+                        if (time.time() - float(getattr(self, "model_ack_at", 0) or 0)) <= 10
+                        else None),
             want_effort=self.intended.get("effort"),
             on_event=on_event, cancel_flag=sess["cancelled"],
             chat_id=pin_chat)
+        # 用户在桌面版换过模型（超过 10 秒）→ 不强制切回，改为读真实值回推给 Orca
+        if (time.time() - float(getattr(self, "model_ack_at", 0) or 0)) > 10:
+            try:
+                self.refresh_async(sid)
+            except Exception:
+                pass
 
         # 首轮（带常驻设定的那条）如果没拿到答案，把它补回来：
         # 设定没送进去，后面每一轮豆包都不知道自己是谁，表现就是「串消息 / 答非所问」。
