@@ -2,7 +2,7 @@
 
 ## 它是什么
 
-把 **豆包（Doubao 桌面版）**、**WorkBuddy（CodeBuddy 桌面版）**、**千问办公（QwenWork 桌面版）** 接成 [Orca](https://github.com/) 里的原生聊天智能体。
+把 **豆包（Doubao 桌面版）**、**WorkBuddy（CodeBuddy 桌面版）**、**千问办公（QwenWork 桌面版）** 接成 Orca 里的原生聊天智能体。
 
 这几个应用都没有可用的本地 API，所以路线是 **不开 API、不碰 key、直接 CDP 驱动已经登录好的桌面窗口**，再用 ACP（Agent Client Protocol）包装成 Orca 认识的 agent。
 
