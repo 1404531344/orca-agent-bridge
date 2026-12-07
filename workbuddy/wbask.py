@@ -587,8 +587,19 @@ class Cdp:
         if (draft and not self._draft_is_ours(draft)
                 and not self._draft_is_previous_attempt(draft)
                 and text not in draft and draft[:40] not in text and len(draft) > 8):
-            self.last_error = "输入框里有草稿：%s" % draft[:40]
-            return False
+            # 12-08：草稿可能是用户正在写的那句。先等最多 20 秒（他可能正在按发送），
+            # 别一撞就拒；等不到再给可操作提示，**不要替用户清掉草稿**。
+            waited = 0
+            while waited < 20:
+                time.sleep(1.0)
+                waited += 1
+                draft = self.editor_text()
+                if not draft or len(draft) <= 8 or text[:40] in draft or (draft and draft[:40] in text):
+                    break
+            if draft and len(draft) > 8 and text[:40] not in draft and draft[:40] not in text:
+                self.last_error = ("输入框里有你写的草稿（%s）；请先在应用里发送或清空，再重试"
+                                   % draft[:40])
+                return False
         self.clear_editor()
         self._remember_typed(text)
         if not self._insert(text):
