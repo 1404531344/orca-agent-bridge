@@ -101,7 +101,7 @@ Step '环境探测'
 
 $Python = Find-First @(
     $env:DOUBAO_PYTHON,
-    'C:\Users\fz\AppData\Local\Programs\Python\Python312\python.exe',
+    (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\python.exe'),
     (Get-ChildItem "$env:LOCALAPPDATA\Programs\Python" -Directory -ErrorAction SilentlyContinue |
         Sort-Object Name -Descending |
         ForEach-Object { Join-Path $_.FullName 'python.exe' } | Select-Object -First 1),
@@ -230,9 +230,6 @@ function Rewrite-TextPaths {
     $orig = [IO.File]::ReadAllText($File, [Text.UTF8Encoding]::new($false))
     $t = $orig
     foreach ($k in $pathMap.Keys) { $t = $t.Replace($k, $pathMap[$k]) }
-    if ($Python) {
-        $t = $t.Replace('C:\Users\fz\AppData\Local\Programs\Python\Python312\python.exe', $Python)
-    }
     if ($DoubaoExe) {
         $t = $t.Replace('D:\doubao\app\Doubao.exe', $DoubaoExe)
         $t = $t.Replace('D:\doubao\app', (Split-Path $DoubaoExe))

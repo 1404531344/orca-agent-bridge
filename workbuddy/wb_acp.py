@@ -1092,8 +1092,9 @@ class LocalAcp:
 
 
 # ============================================================ 旧 HTTP 模式
-NODE = os.environ.get("WB_NODE",
-                      r"C:\Users\fz\.workbuddy\binaries\node\versions\22.23.4-6\node.exe")
+NODE = os.environ.get("WB_NODE") or os.path.join(
+    os.path.expanduser("~"), ".workbuddy", "binaries", "node", "versions",
+    "22.23.4-6", "node.exe")
 CLI_GLOB = os.environ.get(
     "WB_CLI_GLOB",
     r"D:\App\WorkBuddy\versions\*\resources\app.asar.unpacked\cli\dist\codebuddy-lite-wb.mjs")

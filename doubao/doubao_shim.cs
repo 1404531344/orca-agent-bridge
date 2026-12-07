@@ -69,7 +69,9 @@ class DoubaoShim
     static int Main(string[] args)
     {
         string python = Environment.GetEnvironmentVariable("DOUBAO_PY");
-        if (string.IsNullOrEmpty(python)) python = @"C:\Users\fz\AppData\Local\Programs\Python\Python312\python.exe";
+        if (string.IsNullOrEmpty(python)) python = System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            @"Programs\Python\Python312\python.exe");
         string script = Environment.GetEnvironmentVariable("DOUBAO_ACP");
         if (string.IsNullOrEmpty(script)) script = @"D:\Tools\doubao-agent\doubao_acp.py";
 

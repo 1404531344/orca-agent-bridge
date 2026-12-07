@@ -65,7 +65,9 @@ class WbShim
     static int Main(string[] args)
     {
         string python = Environment.GetEnvironmentVariable("WB_PY");
-        if (string.IsNullOrEmpty(python)) python = @"C:\Users\fz\AppData\Local\Programs\Python\Python312\python.exe";
+        if (string.IsNullOrEmpty(python)) python = System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            @"Programs\Python\Python312\python.exe");
         string script = Environment.GetEnvironmentVariable("WB_ACP");
         if (string.IsNullOrEmpty(script)) script = @"D:\Tools\wb-agent\wb_acp.py";
 
