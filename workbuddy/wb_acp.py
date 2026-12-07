@@ -180,6 +180,8 @@ CDP_PORT = int(os.environ.get("WB_CDP_PORT", "9223"))
 # 额度用尽时自动点「切换 Auto」继续（WB_AUTO_SWITCH=0 关掉）；一轮最多切几次
 WB_AUTO_SWITCH = os.environ.get("WB_AUTO_SWITCH", "1") != "0"
 WB_MAX_SWITCH = int(os.environ.get("WB_MAX_SWITCH", "2"))
+# 是否允许退而点横幅上的「切换 Auto」（默认不允许：Auto 可能被路由到贵的模型）
+WB_SWITCH_ALLOW_AUTO = os.environ.get("WB_SWITCH_ALLOW_AUTO", "0") == "1"
 
 FALLBACK_MODELS = ["快速", "均衡", "极致", "Hy4", "Hy4 flash"]
 
@@ -1008,8 +1010,12 @@ class LocalAcp:
                             switched = False
                             if WB_AUTO_SWITCH and _switches < WB_MAX_SWITCH:
                                 _switches += 1
-                                ok, detail = cdp.click_switch_model()
-                                log("quota exhausted -> auto switch (%s) ok=%s 第%d次"
+                                ok, detail = cdp.switch_to_cheap_model()
+                                if not ok and WB_SWITCH_ALLOW_AUTO:
+                                    ok2, detail2 = cdp.click_switch_model()
+                                    detail = "%s | 横幅Auto: %s" % (detail, detail2)
+                                    ok = ok2
+                                log("quota exhausted -> switch cheap (%s) ok=%s 第%d次"
                                     % (detail, ok, _switches))
                                 if ok and cdp.wait_quota_cleared(20):
                                     emit("（WorkBuddy 额度用尽，已自动切到 Auto 继续。）\n\n")
