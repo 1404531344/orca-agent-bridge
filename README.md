@@ -41,4 +41,4 @@ python <部署目录>\orca-env\orca_send.py --bridge doubao|qwen|wb --to bot:<�
 
 **7. 体检**：工具里点「体检（只读）」按钮；命令行等价 `python <部署目录>\orca\agent_adder.py --health`。
 
-详细说明见 `docs/`：[`ARCHITECTURE.md`](docs/ARCHITECTURE.md)（架构）、[`PITFALLS.md`](docs/PITFALLS.md)（踩坑记录）、[`协作守则.md`](docs/协作守则.md)（派单/心跳/停摆/队列，多机器人协作必读）、[`群聊投递口径.md`](docs/群聊投递口径.md)（多 bot 协作）、[`接入新应用指南.md`](docs/接入新应用指南.md)（给新应用写桥）、[`详细说明.md`](docs/详细说明.md)（手动安装分步版、备份与复原、关键设计、WO-49 身份更正、免责）。
+详细说明见 `docs/`：[`ARCHITECTURE.md`](docs/ARCHITECTURE.md)（架构）、[`PITFALLS.md`](docs/PITFALLS.md)（踩坑记录）、[`大脑守则.md`](docs/大脑守则.md)（**给指挥方 bot 的常驻设定，贴一次长期生效**）、[`协作守则.md`](docs/协作守则.md)（派单/心跳/停摆/队列，多机器人协作必读）、[`群聊投递口径.md`](docs/群聊投递口径.md)（多 bot 协作）、[`接入新应用指南.md`](docs/接入新应用指南.md)（给新应用写桥）、[`详细说明.md`](docs/详细说明.md)（手动安装分步版、备份与复原、关键设计、WO-49 身份更正、免责）。
