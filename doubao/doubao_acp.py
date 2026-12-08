@@ -35,7 +35,21 @@ PROTOCOL_VERSION = 1
 _REAL_STDOUT = sys.stdout
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DBASK = os.environ.get("DOUBAO_DBASK", r"D:\Tools\db\v2\dbask.py")
+
+def _pick(env_name, *candidates):
+    """环境变量优先，其次取第一个真实存在的候选，最后退回最后一个。"""
+    v = os.environ.get(env_name)
+    if v:
+        return v
+    for c in candidates:
+        if c and os.path.isfile(c):
+            return c
+    return candidates[-1] if candidates else ""
+
+
+DBASK = _pick("DOUBAO_DBASK", os.path.join(HERE, "dbask.py"),
+                os.path.join(os.path.dirname(HERE), "dbask.py"),
+                r"D:\Tools\db\v2\dbask.py")
 PYTHON = os.environ.get("DOUBAO_PYTHON") or os.path.join(
     os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
     "Programs", "Python", "Python312", "python.exe")
@@ -575,7 +589,9 @@ def _forget_bot_chat(key) -> None:
 
 
 # ---------------------------------------------------------------- 模型目录
-DBMODEL = os.environ.get("DOUBAO_DBMODEL", r"D:\Tools\db\v2\dbmodel.py")
+DBMODEL = _pick("DOUBAO_DBMODEL", os.path.join(HERE, "dbmodel.py"),
+                os.path.join(os.path.dirname(DBASK), "dbmodel.py"),
+                r"D:\Tools\db\v2\dbmodel.py")
 CATALOG_CACHE = os.path.join(HERE, "models.json")
 CATALOG_TTL = 6 * 3600
 

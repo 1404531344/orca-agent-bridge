@@ -97,3 +97,26 @@ python <部署目录>\orca-env\orca_send.py --bridge doubao|qwen|wb --to bot:<�
 新增踩坑记录：`PITFALLS.md` **第 33–41 条**——干完就空等 / 「空 2 分钟」误报停摆 / 关键词误判误杀长任务 / 额度用尽被当成回答 / 双开的两条硬限制 / 表格到 Orca 就没了 / 豆包新会话变成纯聊天（读不到文件）/ 重建同名 bot 会不会换会话 / 重启后看门狗连报停摆。
 
 详细说明见 `docs/`：[`ARCHITECTURE.md`](docs/ARCHITECTURE.md)（架构）、[`PITFALLS.md`](docs/PITFALLS.md)（踩坑记录）、[`大脑守则.md`](docs/大脑守则.md)（指挥方常驻设定）、[`协作守则.md`](docs/协作守则.md)（派单/心跳/停摆/队列）、[`群聊投递口径.md`](docs/群聊投递口径.md)（多 bot 协作）、[`多开与多会话.md`](docs/多开与多会话.md)（多会话 vs 应用分身）、[`接入新应用指南.md`](docs/接入新应用指南.md)（给新应用写桥）、[`详细说明.md`](docs/详细说明.md)（手动安装分步版、备份与复原、关键设计、WO-49 身份更正、免责）。
+
+## 换一台电脑 / 别人用
+
+仓库里不含账号、cookie，也没有写死谁的用户目录。桥启动时按顺序找依赖，找不到才退回开发机上的老路径：
+
+| 用途 | 环境变量 | 默认顺序 |
+|---|---|---|
+| `dbask.py` | `DOUBAO_DBASK` | 桥所在目录 → 上一级 → `D:\Tools\db\v2\dbask.py` |
+| `dbmodel.py` | `DOUBAO_DBMODEL` | 桥所在目录 → `dbask` 同目录 → `D:\Tools\db\v2\dbmodel.py` |
+| Python | `DOUBAO_PYTHON` | 当前解释器 `sys.executable` |
+| 应用调试端口 | `DOUBAO_CDP` | `http://127.0.0.1:9222` |
+| 桥日志 | `DOUBAO_BRIDGE_LOG` | `<桥目录>/bridge.log` |
+
+步骤：
+
+1. `install.cmd`（或 `install.ps1`）装桥、垫片和快捷方式
+2. 按 `docs/接入新应用指南.md` 把应用接到 Orca
+3. 在 Orca 里建 bot，让它先跑起来
+4. `python tools/bot_parity.py --list` 看它有没有带上模型/强度/人设
+5. `python tools/ensure_persona.py` 给人设还是默认模板的 bot 补一份；项目专属内容放 `tools/persona-project.md`，不用改代码
+
+和机器绑定的只有三样：bot 名字、项目路径、设备序列号。它们都在 `persona-project.md`、队列和交接卡里，不在代码里。
+

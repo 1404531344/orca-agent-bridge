@@ -27,19 +27,33 @@ import time
 BOTS = os.path.join(os.path.expanduser("~"), ".orca", "bots")
 DEFAULT_MARK = "until my owner says I can"
 
-COMMON_TAIL = """## 项目
+PROJECT_TAIL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "persona-project.md")
 
-- 根：`D:\\WorkBuddy\\2026-12-04-03-20-16`
-- 服务端 `cave2\\server.py`（127.0.0.1:8770）；客户端补丁 `cave2\\client\\m_bridge.lua`
-- 卡 `reports\\接力-XXXX.md`；队列 `reports\\待派队列.md`；台账 `reports\\已知差异表.md`
+COMMON_TAIL = """## 做事口径
+
+- **只认磁盘。** 进度以交接卡、队列、日志为准；在聊天里说「做完了」不算完成，落盘才算。
+- **每个数字给证据。** 日志行号、截图或 md5；没验证过的写「待验」，不要写成「已验」。
+- **一次一单。** 卡住就写「阻塞 + 原因 + 已排除什么」，然后跳下一项，不干等。
+- **收工必投 handoff。** 正文 ≤200 字：做了什么 + 证据 + 一句结论。
 
 ## Never
 
-- 改码前不先 `copy server.py server.py.<md5前8>.bak`。
-- 卸载/覆盖测试包、点沙之眼、改 `maxLevel`、删任何文件、`--force`。
-- 抢设备：手机 `5b81cb78` 独占；`adb devices` 为空就是阻塞，报给指挥方，别反复重试。
-- 拿「要不要做」去问人：行为与数值照官方还原，做完报结论；只有官方查不到、不可逆操作、真花钱这三种才停。
+- 不删文件、不 `--force`、不做不可逆操作；改配置前先备份。
+- 拿「要不要做」去问人：能自己验证的就做完报结论。
 """
+
+
+def project_tail(extra=None):
+    """项目专属的补充设定（路径、设备号、红线）。
+
+    不写死在模板里：换一台电脑、换一个项目，只要放一份
+    `persona-project.md`（或用 --tail 指定），人设就跟着项目走。
+    """
+    for cand in (extra, PROJECT_TAIL_FILE):
+        if cand and os.path.isfile(cand):
+            return "\n" + io.open(cand, encoding="utf-8").read().strip() + "\n"
+    return ""
+
 
 ROLES = {
     "hand": """# {name}
@@ -120,6 +134,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--bot", default=None, help="只处理某个 bot 目录名，如 2-8")
+    ap.add_argument("--tail", default=None, help="项目专属补充设定文件（默认 persona-project.md）")
     args = ap.parse_args()
 
     if not os.path.isdir(BOTS):
@@ -153,7 +168,7 @@ def main():
             continue
 
         role = pick_role(agent)
-        text = ROLES[role].format(name=name) + "\n" + COMMON_TAIL
+        text = ROLES[role].format(name=name) + "\n" + COMMON_TAIL + project_tail(args.tail)
         print("%s %-12s %-10s role=%-10s %d字 -> %d字" % (
             "[dry]" if args.dry_run else "[write]", folder, agent, role, len(cur), len(text)))
         if args.dry_run:
