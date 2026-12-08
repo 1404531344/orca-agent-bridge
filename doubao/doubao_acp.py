@@ -797,53 +797,93 @@ PROFILE_DB = os.path.join(os.environ.get("APPDATA", ""), "orca", "profiles",
                           "local-default", "profile-state.db")
 
 
-def _bot_record():
-    """认领「我是哪个 bot」：桥的 cwd 就是 bot 目录，里面 bot.json 有 id。
+FAMILY = {"doubao2": "doubao"}
 
-    不能用 ACP 的 sessionId（那是桥自己造的 doubao-xxxx），也不能指望
-    ORCA_AGENT_SESSION_ID（Orca 拉起桥时不给）。cwd 是最稳的。
-    """
+
+def _family(agent):
+    a = (agent or "").lower()
+    return FAMILY.get(a, a)
+
+
+def _all_bots():
+    import json as _json
+    import sqlite3
+    con = sqlite3.connect("file:%s?mode=ro" % PROFILE_DB.replace("\\", "/"), uri=True)
     try:
-        import json as _json
-        import sqlite3
-        me_id, me_folder = None, os.path.basename(os.getcwd())
-        bj = os.path.join(os.getcwd(), "bot.json")
-        if os.path.isfile(bj):
+        row = con.execute(
+            "select payload from profile_state_documents where domain='botsNewerAgents'"
+        ).fetchone()
+    finally:
+        con.close()
+    return _json.loads(row[0]) if row else []
+
+
+def _me(bots):
+    """认领「我是哪个 bot」：桥的 cwd 就是 bot 目录，里面 bot.json 有 id。"""
+    me_id, me_folder = None, os.path.basename(os.getcwd())
+    bj = os.path.join(os.getcwd(), "bot.json")
+    if os.path.isfile(bj):
+        try:
+            import json as _json
             with open(bj, encoding="utf-8") as fh:
                 me_id = (_json.load(fh) or {}).get("id")
-        con = sqlite3.connect("file:%s?mode=ro" % PROFILE_DB.replace("\\", "/"), uri=True)
-        try:
-            row = con.execute(
-                "select payload from profile_state_documents where domain='botsNewerAgents'"
-            ).fetchone()
-        finally:
-            con.close()
-        if not row:
-            return None
-        bots = _json.loads(row[0])
-        for b in bots:
-            if me_id and b.get("id") == me_id:
-                return b
-        for b in bots:
-            if b.get("folder") == me_folder:
-                return b
-    except Exception as e:
-        log("读 Orca 设置失败：%r" % (e,))
+        except Exception:
+            pass
+    for b in bots:
+        if me_id and b.get("id") == me_id:
+            return b
+    for b in bots:
+        if b.get("folder") == me_folder:
+            return b
+    return None
+
+
+def _launch_value(b, key):
+    if not b:
+        return None
+    launch = b.get("launch") or {}
+    if key == "model":
+        return launch.get("model")
+    if key == "effort":
+        return (launch.get("options") or {}).get("effort")
     return None
 
 
 def bot_setting(session_id, key):
-    """读本 bot 在 Orca 里的设置（model / paused）。读不到返回 None。"""
-    b = _bot_record()
-    if not b:
-        return None
-    if key == "paused":
-        return bool(b.get("paused"))
-    if key == "model":
-        return (b.get("launch") or {}).get("model")
-    if key == "effort":
-        return ((b.get("launch") or {}).get("options") or {}).get("effort")
+    """读本 bot 的设置；自己没设就去同族原版借。
+
+    为什么要借：Orca 新建 bot 时 launch 是空的，而运行中外部写库会被覆盖
+    （写初值只能关掉 Orca，代价是断所有会话）。这里改成每轮开工前现借，
+    不写库、不关 Orca，新建分身建好即继承原版的模型和推理强度。
+    """
+    try:
+        bots = _all_bots()
+        me = _me(bots)
+        if not me:
+            return None
+        if key == "paused":
+            return bool(me.get("paused"))
+        val = _launch_value(me, key)
+        if val:
+            return val
+        fam = _family(me.get("agent"))
+        donor, score = None, None
+        for b in bots:
+            if b is me or _family(b.get("agent")) != fam:
+                continue
+            v = _launch_value(b, key)
+            if not v:
+                continue
+            s = (1 if _launch_value(b, "effort") else 0, b.get("updatedAt") or 0)
+            if score is None or s > score:
+                donor, score = b, s
+        if donor:
+            log("本 bot 没设 %s，按同族继承自 %s" % (key, donor.get("folder")))
+            return _launch_value(donor, key)
+    except Exception as e:
+        log("读 Orca 设置失败：%r" % (e,))
     return None
+
 
 def run_dbask(question: str, new_task: bool, on_chunk=None, cancel_flag=None):
     """调 dbask.py 问豆包，返回 (ok, answer, error)。"""
