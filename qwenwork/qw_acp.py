@@ -199,7 +199,7 @@ STALL_TIMEOUT = int(os.environ.get("QW_STALL_TIMEOUT", "300"))   # 5 分钟无�
 # 12-09：HARD_EMPTY 原写死 90s，实测 DeepSeek-V4.1-Flash 一轮 75s 才收尾，
 # 90s 窗口会在「刚要出字」时把这一轮砍掉（Orca 里表现为「90 秒没取到正文」）。
 # 改成可配、放宽到 240s，并且必须「不忙」才收工——还在生成就不算空。
-HARD_EMPTY_TIMEOUT = int(os.environ.get("QW_HARD_EMPTY_TIMEOUT", "240"))
+HARD_EMPTY_TIMEOUT = int(os.environ.get("QW_HARD_EMPTY_TIMEOUT", "600"))
 CDP_PORT = int(os.environ.get("QW_CDP_PORT", "9225"))
 
 # 读不到应用里的模型菜单时先用这份名单（2026-12-06 从千问办公 2.4.4 的菜单里抄下来的）
@@ -1399,11 +1399,16 @@ class LocalAcp:
                          % (time.time() - last_change))
                     self.reply(rid, {"stopReason": "end_turn"})
                     return
-                # HARD_EMPTY：一直没取到任何正文、且界面确实不忙，才收工。
-                # 判定沿用「无字 + 不忙 + 超时」三条同时成立；应用还在生成就不算空。
-                if time.time() - t0 > HARD_EMPTY_TIMEOUT and not (sent_text or "").strip() and not _busy:
-                    log("HARD_EMPTY after %.0fs, status=%r" % (time.time() - t0, cdp.turn_status()))
-                    emit("（这一轮 %.0f 秒没取到正文，先结束；详情看桥日志。）" % (time.time() - t0))
+                # HARD_EMPTY：等了一整段时间“一个字没有 + 界面不忙 + 连计时器都不动”，才收工。
+                # 12-09 修正：原来从发送时刻 t0 起算，长任务（十几分钟）必被误杀。
+                # 现在从 last_change 起算（正文、计时器每次刷新都会顶它），
+                # 只要界面还在推进——哪怕 10 分钟没出正文——就不算空。
+                if (time.time() - last_change >= HARD_EMPTY_TIMEOUT
+                        and not (sent_text or "").strip() and not _busy
+                        and time.time() - t0 > 30):
+                    log("HARD_EMPTY idle=%.0fs total=%.0fs, status=%r"
+                        % (time.time() - last_change, time.time() - t0, cdp.turn_status()))
+                    emit("（这一轮 %.0f 秒没有任何推进，先结束；详情看桥日志。）" % (time.time() - last_change))
                     self.reply(rid, {"stopReason": "end_turn"})
                     return
 
