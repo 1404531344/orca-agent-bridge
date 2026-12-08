@@ -140,7 +140,7 @@ class Cdp:
         except Exception:
             return ""
         # 只认带数字的计时行：纯「生成中」会命中对话正文里的同名字，误判成在干活。
-        m = re.findall(r"((?:已处理|已工作|共用时|用时|耗时)\s*[0-9][0-9.]*\s*(?:s|秒|m|分)?(?:\s*[0-9]+\s*(?:秒|s))?)", t)
+        m = re.findall(r"((?:已处理|已工作|共用时|用时|耗时|正在执行|执行中|正在运行)\s*[0-9][0-9.]*\s*(?:s|秒|m|分)?(?:\s*[0-9]+\s*(?:秒|s))?)", t)
         return "|".join(m[-3:]) if m else ""
     def new_task(self):
         return self.js("""(()=>{const b=[...document.querySelectorAll('button')]
@@ -368,6 +368,14 @@ def wait_answer(cdp, question, timeout=300, stable=2.0):
     last, changed = None, time.time()
     seen = False
     while time.time() - t0 < timeout:
+        # NOOUT：界面一直 busy 却一个字都没有（实测 9 分钟 0 字），
+        # 干等到 timeout 只会让 Orca 那边一直转。这里 60 秒就认失败。
+        _alive = bool((cdp.progress_text() or "").strip())
+        if _alive:
+            pass          # 执行命令/有计时器在走：不算没输出
+        elif (not seen and time.time() - t0 >= 30) or (seen and not (last or "").strip() and time.time() - t0 >= 60):
+            return {"text": last or "", "seconds": round(time.time() - t0, 1),
+                    "stopped": False, "found": seen, "reason": "no-output"}
         r = cdp._locate(question)
         if r:
             seen = True
