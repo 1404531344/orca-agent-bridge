@@ -461,6 +461,13 @@ def _extract_user_text(parts, user_parts):
 def _bot_key(sys_prompt: str) -> str:
     return hashlib.sha1(_norm_prompt(sys_prompt).encode("utf-8")).hexdigest()[:16]
 
+def _bot_name_key(sys_prompt: str) -> str:
+    """按 bot 名字算 key（与千问同口径）：重建同名 bot 时沿用同一条豆包会话。
+    Orca 的设定里写着 `You are <名字>, a bot that runs in Orca.`"""
+    m = re.search(r"You are ([^,\n]{1,40}),", _norm_prompt(sys_prompt) or "")
+    return ("name:" + m.group(1).strip().lower()) if m else ""
+
+
 
 def _cwd_key(cwd: str) -> str:
     """按 bot 目录记一条「上次用的豆包会话」。
@@ -1438,9 +1445,21 @@ class AcpServer:
             first = False
             log("这轮没有设定可注入，沿用已记住的豆包会话 %s" % sess["chat_id"])
         if first and sys_prompt:
-            _key = _bot_key(sys_prompt)
+            _namek = _bot_name_key(sys_prompt)
+            _key = _namek or _bot_key(sys_prompt)
             sess["_bot_key"] = _key
             _rec = _load_bot_chats().get(_key) or {}
+            if _namek and not (_rec or {}).get("chat_id"):
+                # 迁移：老记录是按设定哈希存的，认到名字后继承过来，避免重建 bot 就换新对话
+                _oldk = _bot_key(sys_prompt)
+                if _oldk != _key:
+                    _oldrec = _load_bot_chats().get(_oldk) or {}
+                    if _oldrec.get("chat_id"):
+                        _rec = _oldrec
+                        _all = _load_bot_chats()
+                        _all[_key] = dict(_oldrec)
+                        _save_bot_chats(_all)
+                        log("会话记录迁移 %s -> %s" % (_oldk, _key))
             _cid = _rec.get("chat_id")
             if _cid and int(_rec.get("turns") or 0) < BOT_CHAT_MAX_TURNS:
                 reuse_chat = _cid

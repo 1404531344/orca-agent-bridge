@@ -1,4 +1,4 @@
-﻿<#
+<#
 独立停摆看门狗 —— 不依赖任何 bot 或桥进程。
 
 为什么要它
@@ -31,7 +31,8 @@ param(
     [int]$SilenceMinutes = 20,
     [int]$CooldownMinutes = 15,
     [string[]]$Sessions = @(
-        'cded23ec-d667-4f46-9d33-c71732dc767a',   # db-手
+        '978fe66b-a1d3-4dcf-8469-b6c7e8fafc51',   # 豆包（手A，2026-12-08 重建后新会话）
+        '72076743-6255-42be-b968-cb7a60c15ba7',   # 豆包2（手B，账号B）
         'a5283a59-9cf6-4fc5-ba5b-0f1fb2195072'    # workBuddy-监工
     ),
     [int[]]$Ports = @(9225, 9223, 9222),
@@ -113,6 +114,16 @@ foreach ($pend in (Get-ChildItem -Path $npmDir -Filter '*.exe.pending' -File -Er
             L ('shim swaps in: ' + $leaf)
         } catch { }
     }
+}
+
+# 12-08：Orca 没开、或一个桥进程都没有时，不判停摆。
+# 这条告警本来是「机器人不动了」，主人已经把 Orca 退掉的时候它只是噪声。
+$orcaProc = Get-Process -Name Orca -ErrorAction SilentlyContinue
+$bridgeAlive = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -match 'qw_acp|wb_acp|doubao_acp' }).Count
+if (-not $orcaProc -or $bridgeAlive -eq 0) {
+    L ('SKIP Orca 未运行（进程 {0} 个）或桥进程 0 个，本轮不判停摆' -f @($orcaProc).Count)
+    exit 0
 }
 
 if ($silent -lt $SilenceMinutes) {
