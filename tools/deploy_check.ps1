@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   部署后一键自检：注册计划任务 → 判据引擎试跑 → 查重复桥。
 
@@ -46,8 +46,8 @@ if (Test-Path $sj) {
 Section '3/3 重复桥'
 $bd = Join-Path $tools 'bridge_doctor.ps1'
 if (Test-Path $bd) {
-    & powershell -ExecutionPolicy Bypass -File $bd
-    $out = (& powershell -ExecutionPolicy Bypass -File $bd) -join ' '
+    $out = (& powershell -ExecutionPolicy Bypass -File $bd 2>&1) -join ' '
+    $out
     if ($out -match '重复：') { "WARN 发现重复桥，按提示加 -Fix 清理" }
 } else {
     "WARN 找不到 $bd（没装 Orca 桥可忽略）"
