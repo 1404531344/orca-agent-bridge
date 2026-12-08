@@ -1311,6 +1311,7 @@ class LocalAcp:
             # 记下发出去那一刻的状态行：它属于上一轮。空正文收工必须
             # 看到状态行变了，否则会把上一条的「已完成」当成本条。
             status_at_send = (cdp.turn_status() or "").strip()
+            saw_busy = False   # 这一轮是否亲眼见过「生成中」
 
             sent_text = ""
             best_text = ""   # 见过的最长正文：界面是渐进渲染，末尾那次读可能只读到开头
@@ -1367,6 +1368,8 @@ class LocalAcp:
                     self.reply(rid, {"stopReason": "end_turn"})
                     return
                 _busy = cdp.busy()
+                if _busy:
+                    saw_busy = True
                 # 12-08：长任务几十秒不出正文是常态。先看界面计时器（已处理 Ns）有没有在走，
                 # 在走就说明还活着，刷新 last_change；只有计时器也不动 300 秒才按停。
                 if time.time() >= _pg_next:
@@ -1400,7 +1403,7 @@ class LocalAcp:
                         held = True
                         log("这一段显示结束了，但结尾像没写完，再等千问办公接着写（最多 %d 秒）"
                             % qwask.CUT_WAIT)
-                elif idle_ok and started and not (sent_text or "").strip() and "完成" in (cdp.turn_status() or "") and (cdp.turn_status() or "").strip() != status_at_send and time.time() - t0 > 8:
+                elif idle_ok and started and saw_busy and not (sent_text or "").strip() and "完成" in (cdp.turn_status() or "") and (cdp.turn_status() or "").strip() != status_at_send and time.time() - t0 > 8:
                     # 应用已宣告完成，但这一轮没有新正文（只执行了命令/回复与上轮相同）。
                     # 老逻辑要求 fresh+非空，于是一直等到 ASK_TIMEOUT（实测 6 分钟+）。
                     log("done(empty) in %.1fs, status=%r" % (time.time() - t0, cdp.turn_status()))
