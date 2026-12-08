@@ -27,6 +27,16 @@ CDP = int(os.environ.get("QWENWORK_CDP_PORT", "9225"))
 SEL_EDITOR = '[role="textbox"][contenteditable="true"]'
 LABEL_SEND = "发送消息"
 LABEL_NEW = "新建任务"
+CHAT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'chat.json')
+
+
+def target_chat():
+    p = os.environ.get('QW_CHAT_FILE') or CHAT_FILE
+    try:
+        with open(p, encoding='utf-8') as f:
+            return ((json.load(f) or {}).get('chat') or '').strip()
+    except Exception:
+        return ''
 
 
 class Cdp:
@@ -116,8 +126,38 @@ class Cdp:
         return (self.js("""(()=>{const e=[...document.querySelectorAll(%r)]
           .find(x=>x.offsetParent!==null);return e?(e.innerText||''):''})()""" % SEL_EDITOR) or "").strip()
 
+    def current_chat(self):
+        try:
+            return self.js("new URLSearchParams(location.search).get('chat')") or ""
+        except Exception:
+            return ""
+
+    def ensure_chat(self):
+        """把窗口钉在 chat.json 指定的会话上。
+
+        这个应用一个窗口同时只显示一个会话。以前不钉会话：桥把消息打进「当前显示
+        的那一个」，于是 Orca 的消息落进了主对话，取的答案也是主对话的，还会互相
+        打断（页面出现「已停止千问办公的输出」）。"""
+        want = target_chat()
+        if not want:
+            return True
+        if self.current_chat() == want:
+            return True
+        self.js("(function(){var u=new URL(location.href);u.searchParams.set('chat',%r);"
+                "location.href=u.toString();return 1;})()" % want)
+        for _ in range(40):
+            time.sleep(0.5)
+            try:
+                if self.current_chat() == want and self._editor_rect():
+                    time.sleep(1.0)
+                    return True
+            except Exception:
+                pass
+        return False
+
     def insert(self, text):
         self.awake()
+        self.ensure_chat()
         r = self._editor_rect()
         if not r:
             return False
