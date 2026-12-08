@@ -1397,11 +1397,17 @@ class LocalAcp:
                         held = True
                         log("这一段显示结束了，但结尾像没写完，再等千问办公接着写（最多 %d 秒）"
                             % qwask.CUT_WAIT)
-                elif idle_ok and not fresh and "完成" in (cdp.turn_status() or "") and time.time() - t0 > 8:
+                elif idle_ok and started and not fresh and "完成" in (cdp.turn_status() or "") and time.time() - t0 > 8:
                     # 应用已宣告完成，但这一轮没有新正文（只执行了命令/回复与上轮相同）。
                     # 老逻辑要求 fresh+非空，于是一直等到 ASK_TIMEOUT（实测 6 分钟+）。
                     log("done(empty) in %.1fs, status=%r" % (time.time() - t0, cdp.turn_status()))
                     emit("（这一轮应用没有文字输出，已结束。）")
+                    self.reply(rid, {"stopReason": "end_turn"})
+                    return
+                elif idle_ok and not started and time.time() - t0 > 25:
+                    # 应用压根没开始这一轮（状态行还停在上一条）：消息可能没发出去。
+                    log("not-started in %.1fs, status=%r" % (time.time() - t0, cdp.turn_status()))
+                    emit("（千问办公 25 秒还没开始回应这条，可能没发出去；请重发。）")
                     self.reply(rid, {"stopReason": "end_turn"})
                     return
                 elif idle_ok and fresh and sent_text.strip():
