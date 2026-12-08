@@ -928,6 +928,10 @@ def looks_cut(text: str) -> bool:
     last_line = t.split("\n")[-1].strip()
     if last_line in ("```", "---", "***"):   # 代码块、分隔线正常收尾，不算写到一半
         return False
+    # 表格行以 "|" 结尾，没有句号；不特判就会当成「写到一半」，白等 CUT_WAIT 秒，
+    # 表现就是「豆包明明写完了，Orca 还在转」。
+    if last_line.startswith("|") and last_line.endswith("|") and len(last_line) > 1:
+        return False
     closed = last_line[-1] in "。！？.!?」”』）)】]…~"   # 结尾有收尾符号
     if len(t) <= 60:
         # 「好的」「正常」这种短回答不算。但 12-06 19:10 又实测到：只读到 21 个字
@@ -944,6 +948,12 @@ def looks_done(text: str) -> bool:
         return False
     if t.count("```") % 2 == 1:          # 代码块没闭合
         return False
+    # 表格收尾：最后一个非空行是 |…| 的完整行，就是写完了。
+    # 否则结尾的 "|" 会被下面「没有收尾符号就当作写到半句」的规则误判，
+    # 桥会去补一句「继续」，后半截变成另一条气泡，最终只取到最后一条（表格只回一半）。
+    _last = [ln.strip() for ln in t.splitlines() if ln.strip()]
+    if _last and _last[-1].startswith("|") and _last[-1].endswith("|") and len(_last[-1]) > 1:
+        return True
     if t[-1] in "，、：,:（(【[—-" or t[-1] in ",:(-":
         return False
     if re.search(r"(接下来|下面|下一步|继续|如下|然后)[:：]?$", t[-20:]):
