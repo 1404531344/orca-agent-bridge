@@ -134,14 +134,16 @@ class Cdp:
 
 
     def progress_text(self):
-        """界面上的「已处理 Ns / 生成中 / 任务进行中」计时文本；变了说明还在干活。"""
+        """最后一轮状态行的计时文本（如「正在执行 31 秒」「任务已完成 15 秒」）。
+
+        只读状态行、不读整页：整页 innerText 会含历史消息里同样的字样，
+        一变就把 last_change 刷新，stall 永远不触发（12-08 踩过）。
+        """
         try:
-            t = self.js("document.body.innerText") or ""
+            return (self.turn_status() or "").strip()
         except Exception:
             return ""
-        # 只认带数字的计时行：纯「生成中」会命中对话正文里的同名字，误判成在干活。
-        m = re.findall(r"((?:已处理|已工作|共用时|用时|耗时|正在执行|执行中|正在运行)\s*[0-9][0-9.]*\s*(?:s|秒|m|分)?(?:\s*[0-9]+\s*(?:秒|s))?)", t)
-        return "|".join(m[-3:]) if m else ""
+
     def new_task(self):
         return self.js("""(()=>{const b=[...document.querySelectorAll('button')]
           .find(x=>x.offsetParent!==null&&x.getAttribute('aria-label')===%r);
@@ -275,11 +277,20 @@ class Cdp:
           return b?(b.innerText||'').trim():''})()""") or ""
 
     def busy(self):
-        """还在生成：界面上有「停止生成」按钮，或状态行还没写成「任务已完成」。"""
+        """还在生成吗。
+
+        优先级：状态行 > 停止按钮。
+        12-08 实测：状态行已经写「任务已完成 1 分 41 秒」，界面上那个
+        「停止生成」按钮仍留在 DOM 里（offsetParent 非空），老逻辑一看按钮
+        就判 True，于是桥永远等到 stall 超时。
+        """
+        st = self.turn_status() or ""
+        if any(k in st for k in ("完成", "已停止", "失败", "错误")):
+            return False
         if any("停止" in b for b in self.buttons()):
             return True
         n = self.turn_count()
-        return bool(n) and "完成" not in self.turn_status()
+        return bool(n) and not st
 
     def clear_editor(self):
         r = self._editor_rect()
