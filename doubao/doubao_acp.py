@@ -781,19 +781,20 @@ PROFILE_DB = os.path.join(os.environ.get("APPDATA", ""), "orca", "profiles",
                           "local-default", "profile-state.db")
 
 
-def bot_setting(session_id, key):
-    """按 Orca 会话 id 读这个 bot 的设置（model / paused）。
+def _bot_record():
+    """认领「我是哪个 bot」：桥的 cwd 就是 bot 目录，里面 bot.json 有 id。
 
-    为什么要它：Orca 只在「桥上报的真实值 == Orca 里设的值」时才继续推模型变更
-    （adoptSatisfiedWrite）。一旦豆包本体被新建任务重置成默认值、上报值和设置值
-    对不上，Orca 就再也不推，桥也拿不到 want_model，形成死循环——表现就是
-    「Orca 里换了模型，窗口永远不动」。这里直接读记录兜底，断开循环。
+    不能用 ACP 的 sessionId（那是桥自己造的 doubao-xxxx），也不能指望
+    ORCA_AGENT_SESSION_ID（Orca 拉起桥时不给）。cwd 是最稳的。
     """
-    if not session_id:
-        return None
     try:
         import json as _json
         import sqlite3
+        me_id, me_folder = None, os.path.basename(os.getcwd())
+        bj = os.path.join(os.getcwd(), "bot.json")
+        if os.path.isfile(bj):
+            with open(bj, encoding="utf-8") as fh:
+                me_id = (_json.load(fh) or {}).get("id")
         con = sqlite3.connect("file:%s?mode=ro" % PROFILE_DB.replace("\\", "/"), uri=True)
         try:
             row = con.execute(
@@ -803,13 +804,27 @@ def bot_setting(session_id, key):
             con.close()
         if not row:
             return None
-        for b in _json.loads(row[0]):
-            if b.get("chatSessionId") == session_id:
-                if key == "paused":
-                    return bool(b.get("paused"))
-                return (b.get("launch") or {}).get(key)
+        bots = _json.loads(row[0])
+        for b in bots:
+            if me_id and b.get("id") == me_id:
+                return b
+        for b in bots:
+            if b.get("folder") == me_folder:
+                return b
     except Exception as e:
         log("读 Orca 设置失败：%r" % (e,))
+    return None
+
+
+def bot_setting(session_id, key):
+    """读本 bot 在 Orca 里的设置（model / paused）。读不到返回 None。"""
+    b = _bot_record()
+    if not b:
+        return None
+    if key == "paused":
+        return bool(b.get("paused"))
+    if key == "model":
+        return (b.get("launch") or {}).get("model")
     return None
 
 def run_dbask(question: str, new_task: bool, on_chunk=None, cancel_flag=None):
