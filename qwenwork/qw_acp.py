@@ -196,7 +196,7 @@ CATALOG_CACHE = os.path.join(HERE, "qwmodels.json")
 CATALOG_TTL = 6 * 3600
 ASK_TIMEOUT = int(os.environ.get("QW_ASK_TIMEOUT", "3600"))
 STALL_TIMEOUT = int(os.environ.get("QW_STALL_TIMEOUT", "300"))   # 5 分钟无进展才按停
-CDP_PORT = int(os.environ.get("QW_CDP_PORT", "9224"))
+CDP_PORT = int(os.environ.get("QW_CDP_PORT", "9225"))
 
 # 读不到应用里的模型菜单时先用这份名单（2026-12-06 从千问办公 2.4.4 的菜单里抄下来的）
 FALLBACK_MODELS = ["标准", "高级", "Qwen4-Max", "Qwen3.8-Max", "Qwen3.8-Flash", "MiniMax-M4", "Step-5",
@@ -1394,6 +1394,13 @@ class LocalAcp:
                         held = True
                         log("这一段显示结束了，但结尾像没写完，再等千问办公接着写（最多 %d 秒）"
                             % qwask.CUT_WAIT)
+                elif idle_ok and not fresh and "完成" in (cdp.turn_status() or "") and time.time() - t0 > 8:
+                    # 应用已宣告完成，但这一轮没有新正文（只执行了命令/回复与上轮相同）。
+                    # 老逻辑要求 fresh+非空，于是一直等到 ASK_TIMEOUT（实测 6 分钟+）。
+                    log("done(empty) in %.1fs, status=%r" % (time.time() - t0, cdp.turn_status()))
+                    emit("（这一轮应用没有文字输出，已结束。）")
+                    self.reply(rid, {"stopReason": "end_turn"})
+                    return
                 elif idle_ok and fresh and sent_text.strip():
                     if held:
                         log("等到了后续内容：%d chars" % len(sent_text))
