@@ -1322,6 +1322,12 @@ class LocalAcp:
             last_change = time.time()
             _pg_next = time.time() + 2
             _pg_last = ""
+            # 12-09（借豆包 dbask 的做法）：等的时候每 30 秒报一次进站，
+            # 以及盯住窗口有没有被切到别的会话——切走了就永远读不到这条的回答。
+            _hb_next = time.time() + 30
+            _want_chat = qwask.target_chat()
+            _chat_next = time.time() + 5
+            _chat_strikes = 0
             deadline = time.time() + ASK_TIMEOUT
             started = False
             held = False
@@ -1329,6 +1335,10 @@ class LocalAcp:
                 if cancelled.is_set():
                     self.reply(rid, {"stopReason": "cancelled"})
                     return
+                if time.time() >= _hb_next:
+                    _hb_next = time.time() + 30
+                    log("等待回答中：已等 %.0fs，当前 %d 字"
+                        % (time.time() - t0, len(sent_text or "")))
                 _ft = int(os.environ.get("QW_FIRST_TOKEN_TIMEOUT", "1800"))
                 if (not started) and (not sent_text.strip()) and (time.time() - t0 >= _ft) and (not cdp.busy()):
                     log("first token timeout %.0fs -> abort" % (time.time() - t0))
@@ -1374,6 +1384,23 @@ class LocalAcp:
                 _busy = cdp.busy()
                 if _busy:
                     saw_busy = True
+                if _want_chat and time.time() >= _chat_next:
+                    _chat_next = time.time() + 5
+                    try:
+                        _cur_chat = cdp.current_chat()
+                    except Exception:
+                        _cur_chat = ""
+                    if _cur_chat and _cur_chat != _want_chat:
+                        _chat_strikes += 1
+                        log("取答案时窗口被切走（现在=%s，应为=%s），第 %d 次"
+                            % (_cur_chat, _want_chat, _chat_strikes))
+                        if _chat_strikes >= 2:
+                            emit("（取答案期间千问办公被切到别的会话（%s），这条读不到了，请重发。）"
+                                 % _cur_chat)
+                            self.reply(rid, {"stopReason": "end_turn"})
+                            return
+                    else:
+                        _chat_strikes = 0
                 # 12-08：长任务几十秒不出正文是常态。先看界面计时器（已处理 Ns）有没有在走，
                 # 在走就说明还活着，刷新 last_change；只有计时器也不动 300 秒才按停。
                 if time.time() >= _pg_next:
