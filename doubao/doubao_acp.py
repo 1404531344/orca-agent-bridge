@@ -1683,7 +1683,22 @@ class AcpServer:
                 if not first_round["v"] and rnd > 0:
                     self.send_chunk(sid, "\n\n")
                 first_round["v"] = False
+            # 表格在生成过程中会整块重排（行/列补齐），前缀必然对不上；
+            # 这时边生成边发只会发出半截表头，且把 round_end 的全文也一起丢掉。
+            # 所以含表格的回复先不发，等 round_end 一次发完。
+            if not final and re.search(r"(?m)^\s*\|", text):
+                return
             if not text.startswith(prev):
+                if not final:
+                    return
+                # 收尾时仍对不上：按最长公共前缀补发剩余部分，宁可重复也不能丢
+                _i, _n = 0, min(len(prev), len(text))
+                while _i < _n and prev[_i] == text[_i]:
+                    _i += 1
+                delta = text[_i:]
+                if delta:
+                    self.send_chunk(sid, delta)
+                    sent[rnd] = text
                 return
             delta = text[len(prev):]
             if delta and not sess["cancelled"].is_set():
@@ -1694,7 +1709,8 @@ class AcpServer:
             t = ev.get("type")
             try:
                 if t in ("progress", "round_end"):
-                    push(int(ev.get("round") or 0), ev.get("text") or "")
+                    push(int(ev.get("round") or 0), ev.get("text") or "",
+                         final=(t == "round_end"))
                 elif t == "chat":
                     cid = ev.get("chat_id")
                     if cid:
