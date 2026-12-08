@@ -1429,14 +1429,6 @@ class LocalAcp:
                         log("media failed: %r" % (e,))
                     self.reply(rid, {"stopReason": "end_turn"})
                     return
-                        emit(sent_text[i:i + step])
-                        time.sleep(0.02)
-                    try:
-                        self._emit_media(cdp, emit, sess)
-                    except Exception as e:
-                        log("media failed: %r" % (e,))
-                    self.reply(rid, {"stopReason": "end_turn"})
-                    return
                 time.sleep(0.5)
         log("timeout after %.0fs" % (time.time() - t0))
         # 超时也要说话：空 turn 在 Orca 里只是"没内容"，用户完全不知道发生了什么。
