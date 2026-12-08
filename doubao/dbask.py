@@ -592,8 +592,10 @@ class Cdp:
         （document.activeElement 还是空的），必须用真实鼠标点一下，
         Input.insertText 才写得进去（12-08 实测：点前 len=1，点后 len=8）。
         """
+        # 不抢前台：Page.bringToFront 会把豆包窗口弹到最前面（主人明确讨厌）。
+        # 只让页面「以为」自己被聚焦，配合 CDP 鼠标事件即可写入。
         try:
-            self.call("Page.bringToFront", {})
+            self.call("Emulation.setFocusEmulationEnabled", {"enabled": True})
         except Exception:
             pass
         if self.js("(()=>{const a=document.activeElement;"
