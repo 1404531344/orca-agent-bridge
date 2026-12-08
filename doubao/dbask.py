@@ -857,7 +857,9 @@ def wait_answer(cdp: Cdp, before: str, timeout: int, idle: int, watch_quiet: boo
             # 只跑了工具、没输出文字（实测：页面显示「已处理 3 分 13 秒」+ 工具卡片，
             # 正文为空）。原来只认文字，于是每轮都等到 timeout，桥表现成卡死。
             # 这里按「完成但空回复」收工，让上游有机会重问或换法，而不是干等。
-            if quiet >= 45 and not busy and cdp.actions_ready():
+            # 12-09：原来是写死 45 秒。工具链跑起来但正文空、计时器也没动的长任务，
+            # 45 秒就被判「空回复」收工（和千问 90 秒误杀同一类错）。改成可配、默认 180。
+            if quiet >= int(os.environ.get("DOUBAO_EMPTY_QUIET", "180")) and not busy and cdp.actions_ready():
                 log("这一轮只跑了工具、没有文字，按空回复收工")
                 return {"text": "", "chars": 0, "empty": True,
                         "seconds": round(time.time() - t0, 1), "stopped": True}
