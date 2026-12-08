@@ -1,5 +1,3 @@
-# orca-agent-bridge
-
 ## 它是什么
 
 把 **豆包（Doubao 桌面版）**、**WorkBuddy（CodeBuddy 桌面版）**、**千问办公（QwenWork 桌面版）** 接成 Orca 里的原生聊天智能体。
@@ -51,6 +49,15 @@ python <部署目录>\orca-env\orca_send.py --bridge doubao|qwen|wb --to bot:<�
 这一节**不需要你手动操作**——它是给 bot 和脚本用的。你只需要知道：看到 bot 之间互相派活、互相回报，走的就是这条通道。
 
 **7. 体检**：工具里点「体检（只读）」按钮；命令行等价 `python <部署目录>\orca\agent_adder.py --health`。
+
+**8. 部署后自检（一键）**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File <部署目录>\tools\deploy_check.ps1 -DeployRoot <部署目录>
+```
+
+它依次做三件：注册五个计划任务 → 判据引擎试跑 → 查重复桥；全绿时打印 `DEPLOY-CHECK OK`。
+别人拿到仓库部署完，**跑这一条就够**，不用记命令。
 
 ## 多机器人协作：不用自己搭架子
 
@@ -113,6 +120,9 @@ python <部署目录>\orca-env\orca_send.py --bridge doubao|qwen|wb --to bot:<�
 
 ## 最近修了什么（2026-12-08）
 
+<details>
+<summary>点开看：今晚一共修了什么</summary>
+
 | 修的东西 | 症状 → 现在的行为 |
 |---|---|
 | 卡死判定 | 原来 90 秒没出字就按停 → 改成**看界面计时器（`已处理 Ns`）是否在走**，只有计时器也不动 **300 秒**才按停 |
@@ -138,98 +148,8 @@ python <部署目录>\orca-env\orca_send.py --bridge doubao|qwen|wb --to bot:<�
 | 新 bot 没模型 | `launch` 为空、写库会被覆盖 → 桥每轮按族继承 |
 | 重启后误报停摆 | 拿重启前的落盘当静默起点、还不看队列 → 队列里没有「待领」就不报「没人派活」（快速启动的机器上，开机时长也不可信） |
 
-新增踩坑记录：`PITFALLS.md` **第 33–51 条**——干完就空等 / 「空 2 分钟」误报停摆 / 关键词误判误杀长任务 / 额度用尽被当成回答 / 双开的两条硬限制 / 表格到 Orca 就没了 / 豆包新会话变成纯聊天（读不到文件）/ 重建同名 bot 会不会换会话 / 重启后看门狗连报停摆。
+新增踩坑记录：`PITFALLS.md` **第 33–60 条**——干完就空等 / 「空 2 分钟」误报停摆 / 关键词误判误杀长任务 / 额度用尽被当成回答 / 双开的两条硬限制 / 表格到 Orca 就没了 / 豆包新会话变成纯聊天（读不到文件）/ 重建同名 bot 会不会换会话 / 重启后看门狗连报停摆。
 
 详细说明见 `docs/`：[`ARCHITECTURE.md`](docs/ARCHITECTURE.md)（架构）、[`PITFALLS.md`](docs/PITFALLS.md)（踩坑记录）、[`大脑守则.md`](docs/大脑守则.md)（指挥方常驻设定）、[`协作守则.md`](docs/协作守则.md)（派单/心跳/停摆/队列）、[`群聊投递口径.md`](docs/群聊投递口径.md)（多 bot 协作）、[`多开与多会话.md`](docs/多开与多会话.md)（多会话 vs 应用分身）、[`接入新应用指南.md`](docs/接入新应用指南.md)（给新应用写桥）、[`详细说明.md`](docs/详细说明.md)（手动安装分步版、备份与复原、关键设计、WO-49 身份更正、免责）。
 
-## 换一台电脑 / 别人用
-
-仓库里不含账号、cookie，也没有写死谁的用户目录。桥启动时按顺序找依赖，找不到才退回开发机上的老路径：
-
-| 用途 | 环境变量 | 默认顺序 |
-|---|---|---|
-| `dbask.py` | `DOUBAO_DBASK` | 桥所在目录 → 上一级 → `D:\Tools\db\v2\dbask.py` |
-| `dbmodel.py` | `DOUBAO_DBMODEL` | 桥所在目录 → `dbask` 同目录 → `D:\Tools\db\v2\dbmodel.py` |
-| Python | `DOUBAO_PYTHON` | 当前解释器 `sys.executable` |
-| 应用调试端口 | `DOUBAO_CDP` | `http://127.0.0.1:9222` |
-| 桥日志 | `DOUBAO_BRIDGE_LOG` | `<桥目录>/bridge.log` |
-
-步骤：
-
-1. `install.cmd`（或 `install.ps1`）装桥、垫片和快捷方式
-2. 按 `docs/接入新应用指南.md` 把应用接到 Orca
-3. 在 Orca 里建 bot，让它先跑起来
-4. `python tools/bot_parity.py --list` 看它有没有带上模型/强度/人设
-5. `python tools/ensure_persona.py` 给人设还是默认模板的 bot 补一份；项目专属内容放 `tools/persona-project.md`，不用改代码
-
-和机器绑定的只有三样：bot 名字、项目路径、设备序列号。它们都在 `persona-project.md`、队列和交接卡里，不在代码里。
-
-## 部署后自检
-
-装完别急着用，先跑三步（每条都应输出 OK/无告警）：
-
-```powershell
-# 1) 注册五个计划任务（看门狗/保活/停摆判据/派单/人设）
-powershell -ExecutionPolicy Bypass -File <部署目录>\tools\install_tasks.ps1 -DeployRoot <部署目录>
-
-# 2) 判据引擎试跑（只打印，不写状态）
-python <部署目录>\tools\stall_judge.py --dry-run
-
-# 3) 查有没有重复桥
-powershell -ExecutionPolicy Bypass -File <部署目录>\tools\bridge_doctor.ps1
-```
-
-三条都对上，说明这套里最容易踩的几类问题已经被挡住：
-
-- 发送没发出去（点完核对草稿）
-- 完成了还判忙（状态行优先）
-- 执行命令被当卡死（认「正在执行」）
-- 完成后不收工（完成态不算进展）
-- 同一条线两个桥（`bridge_doctor`）
-- 服务端旧进程还在服务（`restart_server.ps1` 杀光真 `server.py`）
-
-## 监工：哪些活已经下沉成脚本
-
-监工（workBuddy）是**判断角色**，不是探针。规则明确、不需要理解上下文的活都已下沉：
-
-| 原来的活 | 现在谁干 | 频率 |
-|---|---|---|
-| 端口探活、挂了拉起 | `Cave2-ServerKeepalive` | 1 分钟 |
-| 定时扫队列、派「待领」 | `Cave2-QueueDispatch` | 2 分钟 |
-| 应用/端口/落盘硬故障 | `Cave2-Watchdog` | 5 分钟 |
-| 新 bot 补人设 | `OrcaBotPersona` | 5 分钟 |
-| 桥假运行、没人派活、重复告警 | `tools/stall_judge.py`（`Cave2-StallJudge`） | 5 分钟 |
-
-`stall_judge.py` 三条判据：桥日志 10 分钟无新行且挂着超时子进程 → 报「桥假运行」；队列有「待领」且项目静默 20 分钟 → 报「没人派活」；同一对象 30 分钟内只报一次。
-
-留给人的只剩一类：**看屏幕才能判断的**（面板空不空、画面是不是家园、静默是在等设备还是真卡）。脚本只负责把可疑点捞出来。
-
-## 守则、监工、看门狗：谁在什么时候加载
-
-| 文件 | 谁读 | 什么时候 |
-|---|---|---|
-| `<bot目录>\SOUL.md` | Orca | **每轮**拼系统提示时自动读；人设和做事方式的唯一持久位置 |
-| `<bot目录>\AGENTS.md` | Orca | 同上；由 Orca 生成，手改会被覆盖 |
-| [`docs/大脑守则.md`](docs/大脑守则.md) | 大脑 bot | **不自动**；整段贴进它的聊天框一次，它自己落盘成常驻设定 |
-| [`docs/协作守则.md`](docs/协作守则.md) | 干活的手 | 派单/handoff 时随正文一起发 |
-| [`docs/群聊投递口径.md`](docs/群聊投递口径.md) | 全体 | 多 bot 群聊场景，贴一次 |
-| [`docs/待派队列-模板.md`](docs/待派队列-模板.md) | 人 | 参考用；大脑自举时会自己建队列 |
-| [`docs/PITFALLS.md`](docs/PITFALLS.md) | 人 / 排障 | 出问题先查这里 |
-| `tools/watchdog.ps1` + `tools/watchdog.vbs` | 系统 | 计划任务 **`Cave2-Watchdog`**，每 5 分钟，`wscript` 启动（无窗口） |
-| `<bot目录>\monitor\stop_check.py` | 监工 bot | 监工自己轮询调用；判停后投 handoff |
-| `tools/ensure_persona.py` | 系统 | 计划任务 **`OrcaBotPersona`**，每 5 分钟补人设 |
-| `tools/bridge_doctor.ps1` | 人 | 手动查「同一条线跑了两个桥」 |
-
-一句话：**Orca 每轮只读 `AGENTS.md` + `SOUL.md`；`docs/` 里的守则是文件，不贴、不派就不会自动加载。**
-
-## 想自定义角色守则，放哪
-
-| 想要什么 | 改哪里 | 生效方式 |
-|---|---|---|
-| 改某一只 bot 的人设 | `<bot目录>\SOUL.md` | 下一条消息起 |
-| 新 bot 批量带人设 | `tools/persona-project.md`（项目专属补充）+ `tools/ensure_persona.py` 里的 `ROLES` 模板 | 计划任务 5 分钟内，或手动跑一次 |
-| 换整套协作流程 | 复制 `docs/大脑守则.md` 改内容，再贴进目标 bot | 贴一次即落盘 |
-| 换项目 | 只换 `persona-project.md` 里的路径/设备号，不用改代码 | 下次补人设时生效 |
-
-**如果你想要更加简单的修改人设，流程，设置，你可以跟机器人 ai 交流，让他帮你实现。** 它看得懂 `SOUL.md`、`AGENTS.md`、`docs/` 里的守则，也跑得动 `tools/` 里的脚本——你只要说清楚想改成什么样，改完它会把改动写进对应文件。
-
+</details>

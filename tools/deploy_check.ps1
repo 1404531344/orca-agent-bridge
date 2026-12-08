@@ -1,0 +1,62 @@
+<#
+.SYNOPSIS
+  部署后一键自检：注册计划任务 → 判据引擎试跑 → 查重复桥。
+
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File tools\deploy_check.ps1 -DeployRoot D:\Tools
+  powershell -ExecutionPolicy Bypass -File tools\deploy_check.ps1 -DeployRoot D:\Tools -Root D:\WorkBuddy\xxx -SkipTasks
+#>
+param(
+    [string]$DeployRoot = 'D:\Tools',
+    [string]$Root = 'D:\WorkBuddy\2026-12-04-03-20-16',
+    [string]$Python = 'C:\Users\fz\AppData\Local\Programs\Python\Python312\python.exe',
+    [switch]$SkipTasks
+)
+
+$ErrorActionPreference = 'Continue'
+$tools = Join-Path $DeployRoot 'tools'
+$fail = 0
+
+function Section($t) { ""; "=== $t ===" }
+
+Section '1/3 计划任务'
+if ($SkipTasks) {
+    "SKIP（-SkipTasks）"
+} else {
+    $it = Join-Path $tools 'install_tasks.ps1'
+    if (Test-Path $it) {
+        & powershell -ExecutionPolicy Bypass -File $it -DeployRoot $DeployRoot -Root $Root
+        if ($LASTEXITCODE -ne 0) { $fail++ }
+    } else {
+        "FAIL 找不到 $it"
+        $fail++
+    }
+}
+
+Section '2/3 判据引擎（dry-run）'
+$sj = Join-Path $tools 'stall_judge.py'
+if (Test-Path $sj) {
+    & $Python $sj --root $Root --dry-run
+    if ($LASTEXITCODE -ne 0) { $fail++ }
+} else {
+    "FAIL 找不到 $sj"
+    $fail++
+}
+
+Section '3/3 重复桥'
+$bd = Join-Path $tools 'bridge_doctor.ps1'
+if (Test-Path $bd) {
+    & powershell -ExecutionPolicy Bypass -File $bd
+    $out = (& powershell -ExecutionPolicy Bypass -File $bd) -join ' '
+    if ($out -match '重复：') { "WARN 发现重复桥，按提示加 -Fix 清理" }
+} else {
+    "WARN 找不到 $bd（没装 Orca 桥可忽略）"
+}
+
+Section '结果'
+if ($fail -eq 0) {
+    "DEPLOY-CHECK OK"
+    exit 0
+}
+"DEPLOY-CHECK FAIL ($fail 项)"
+exit 1
