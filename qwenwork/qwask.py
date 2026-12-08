@@ -134,15 +134,20 @@ class Cdp:
 
 
     def progress_text(self):
-        """最后一轮状态行的计时文本（如「正在执行 31 秒」「任务已完成 15 秒」）。
+        """还在干活时才会变化的计时文本；已完成/已停止一律返回空。
 
-        只读状态行、不读整页：整页 innerText 会含历史消息里同样的字样，
-        一变就把 last_change 刷新，stall 永远不触发（12-08 踩过）。
+        只读最后一轮状态行。两个坑都踩过：
+        · 读整页 innerText → 历史消息里的「正在执行」也会被算进来；
+        · 「任务已完成 1 分 37 秒」里的秒数每秒都在变 → 被当成有新进展，
+          idle 永远不成立，于是「完成了」这一轮死活不收工。
         """
         try:
-            return (self.turn_status() or "").strip()
+            st = (self.turn_status() or "").strip()
         except Exception:
             return ""
+        if any(k in st for k in ("完成", "已停止", "失败", "错误")):
+            return ""
+        return st
 
     def new_task(self):
         return self.js("""(()=>{const b=[...document.querySelectorAll('button')]
