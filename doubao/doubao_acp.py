@@ -825,6 +825,8 @@ def bot_setting(session_id, key):
         return bool(b.get("paused"))
     if key == "model":
         return (b.get("launch") or {}).get("model")
+    if key == "effort":
+        return ((b.get("launch") or {}).get("options") or {}).get("effort")
     return None
 
 def run_dbask(question: str, new_task: bool, on_chunk=None, cancel_flag=None):
@@ -1742,7 +1744,8 @@ class AcpServer:
         ok, answer, err = run_dbask_stream(
             question, new_task=first,
             want_model=want_model,
-            want_effort=self.intended.get("effort"),
+            want_effort=(self.intended.get("effort") or bot_setting(sid, "effort")),
+
             on_event=on_event, cancel_flag=sess["cancelled"],
             chat_id=pin_chat)
         # 用户在桌面版换过模型（超过 10 秒）→ 不强制切回，改为读真实值回推给 Orca
