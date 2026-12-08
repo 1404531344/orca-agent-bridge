@@ -263,6 +263,7 @@ $layout = @(
     @{ src = 'tools\restart_server.ps1';    dst = 'tools\restart_server.ps1' }
     @{ src = 'tools\bridge_doctor.ps1';     dst = 'tools\bridge_doctor.ps1' }
     @{ src = 'tools\install_tasks.ps1';     dst = 'tools\install_tasks.ps1' }
+    @{ src = 'tools\deploy_check.ps1';    dst = 'tools\deploy_check.ps1' }
 @{ src = 'tools\queue_dispatch.py';    dst = 'tools\queue_dispatch.py' }
 )
 
