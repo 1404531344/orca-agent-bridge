@@ -1395,6 +1395,15 @@ class LocalAcp:
                          % (time.time() - last_change))
                     self.reply(rid, {"stopReason": "end_turn"})
                     return
+                # HARD_EMPTY：90 秒还没取到任何正文就收工。
+                # 这套启发式在「同一个窗口被两个使用方共用」时判不准（取到的是上一条），
+                # 与其无限等，不如给一个确定的出口。
+                if time.time() - t0 > 90 and not (sent_text or "").strip():
+                    log("HARD_EMPTY after %.0fs, status=%r" % (time.time() - t0, cdp.turn_status()))
+                    emit("（这一轮 90 秒没取到正文，先结束；详情看桥日志。）")
+                    self.reply(rid, {"stopReason": "end_turn"})
+                    return
+
                 if idle_ok and fresh and sent_text.strip() and qwask.looks_cut(sent_text) \
                         and time.time() - last_change < qwask.CUT_WAIT:
                     # 结尾像没写完（冒号、半个词收尾）：应用可能分几段写，先不收工，
