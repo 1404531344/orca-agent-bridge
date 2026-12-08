@@ -164,6 +164,30 @@ python <部署目录>\orca-env\orca_send.py --bridge doubao|qwen|wb --to bot:<�
 
 和机器绑定的只有三样：bot 名字、项目路径、设备序列号。它们都在 `persona-project.md`、队列和交接卡里，不在代码里。
 
+## 部署后自检
+
+装完别急着用，先跑三步（每条都应输出 OK/无告警）：
+
+```powershell
+# 1) 注册五个计划任务（看门狗/保活/停摆判据/派单/人设）
+powershell -ExecutionPolicy Bypass -File <部署目录>\tools\install_tasks.ps1 -DeployRoot <部署目录>
+
+# 2) 判据引擎试跑（只打印，不写状态）
+python <部署目录>\tools\stall_judge.py --dry-run
+
+# 3) 查有没有重复桥
+powershell -ExecutionPolicy Bypass -File <部署目录>\tools\bridge_doctor.ps1
+```
+
+三条都对上，说明这套里最容易踩的几类问题已经被挡住：
+
+- 发送没发出去（点完核对草稿）
+- 完成了还判忙（状态行优先）
+- 执行命令被当卡死（认「正在执行」）
+- 完成后不收工（完成态不算进展）
+- 同一条线两个桥（`bridge_doctor`）
+- 服务端旧进程还在服务（`restart_server.ps1` 杀光真 `server.py`）
+
 ## 监工：哪些活已经下沉成脚本
 
 监工（workBuddy）是**判断角色**，不是探针。规则明确、不需要理解上下文的活都已下沉：

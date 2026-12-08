@@ -254,6 +254,16 @@ $layout = @(
     @{ src = 'orca\restore_doubao.py';      dst = 'orca\restore_doubao.py' }
     @{ src = 'orca\inject_doubao.py';       dst = 'orca\inject_doubao.py' }
     @{ src = 'orca\make_desktop_shortcut.ps1'; dst = 'orca\make_desktop_shortcut.ps1' }
+    # 运维脚本：看门狗、保活、停摆判据、重启、查重桥
+    @{ src = 'tools\watchdog.ps1';          dst = 'tools\watchdog.ps1' }
+    @{ src = 'tools\watchdog.vbs';          dst = 'tools\watchdog.vbs' }
+    @{ src = 'tools\server_keepalive.ps1';  dst = 'tools\server_keepalive.ps1' }
+    @{ src = 'tools\server_keepalive.vbs';  dst = 'tools\server_keepalive.vbs' }
+    @{ src = 'tools\stall_judge.py';        dst = 'tools\stall_judge.py' }
+    @{ src = 'tools\restart_server.ps1';    dst = 'tools\restart_server.ps1' }
+    @{ src = 'tools\bridge_doctor.ps1';     dst = 'tools\bridge_doctor.ps1' }
+    @{ src = 'tools\install_tasks.ps1';     dst = 'tools\install_tasks.ps1' }
+@{ src = 'tools\queue_dispatch.py';    dst = 'tools\queue_dispatch.py' }
 )
 
 # 旧路径 -> 新路径（长串优先，避免 wb 抢在 wb-agent 前面）
