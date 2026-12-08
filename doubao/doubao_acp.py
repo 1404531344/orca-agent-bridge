@@ -1726,7 +1726,7 @@ class AcpServer:
         sent = {}          # round -> 已经原样发给 Orca 的那段前缀
         first_round = {"v": True}
 
-        def push(rnd, text):
+        def push(rnd, text, final=False):
             """把「当前轮的全文」按前缀增量发出去。
 
             豆包流式输出时文本只会往后长，发增量即可；万一它重写/回退，
