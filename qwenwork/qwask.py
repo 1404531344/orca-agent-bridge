@@ -23,7 +23,7 @@ except Exception:
 import requests
 import websocket
 
-CDP = int(os.environ.get("QWENWORK_CDP_PORT", "9224"))
+CDP = int(os.environ.get("QWENWORK_CDP_PORT", "9225"))
 SEL_EDITOR = '[role="textbox"][contenteditable="true"]'
 LABEL_SEND = "发送消息"
 LABEL_NEW = "新建任务"
@@ -180,6 +180,20 @@ class Cdp:
         if r != "clicked":
             self.last_error = "发送按钮点不动（%s）" % r
             return False
+        # 点了不等于发出去了：ProseMirror 下 click 有时只聚焦，草稿仍留在框里。
+        time.sleep(0.6)
+        if (self.editor_text() or "").strip():
+            log("点了发送但草稿还在，改按 Enter")
+            try:
+                self.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
+                self.call("Input.dispatchKeyEvent", {"type": "char", "text": "\r", "key": "Enter", "code": "Enter"})
+                self.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
+                time.sleep(0.4)
+            except Exception as e:
+                log("Enter 提交失败：%r" % (e,))
+            if (self.editor_text() or "").strip():
+                self.last_error = "点了发送但草稿还在，没发出去"
+                return False
         return True
 
     def buttons(self):
@@ -231,7 +245,8 @@ class Cdp:
     def _locate_any(self):
         # 千问回答里的表格是真 <table>，直接 innerText 会变成制表符分隔的散字，
         # 到了 Orca 就永远画不出表格（豆包桥早就做了这一步，这边一直漏着）。
-        # 必须是 raw 字符串：否则 Python 把 JS 里的 \n 变成真换行 → JS 语法错误 → 取词返回空。
+        # 注意：必须是 raw 字符串（r"""），否则 Python 会把 JS 里的 \n 变成真换行，
+        # JS 字符串字面量被截断 → 整段语法错误 → js() 返回空，答案和表格全丢（12-08 踩过）。
         return self.js(r"""(()=>{const a=[...document.querySelectorAll('[class~="group/session-turn-reply"]')];
           if(!a.length)return null;
           // 12-08：页面上「回复」节点有几百个，末尾几个常是空壳（透明占位），
