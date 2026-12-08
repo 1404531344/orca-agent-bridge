@@ -579,7 +579,7 @@ class Cdp:
         try:
             return bool(self.js(
                 "(()=>{const box=%s;if(!box)return 0;"
-                "return box.querySelector('[data-testid=\"message_action_regenerate\"]')?1:0})()"
+                "return box.querySelector('[data-testid=\"message_action_copy\"],[data-testid=\"message_action_regenerate\"]')?1:0})()"
                 % (self._box(),)))
         except Exception:
             return True
