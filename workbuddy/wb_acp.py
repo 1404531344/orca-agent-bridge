@@ -1108,6 +1108,15 @@ class LocalAcp:
                         _pg_last = _pg
                         last_change = time.time()
                 idle_ok = (time.time() - last_change >= 1.0 and not _busy)
+
+                # 12-09：这一轮要是压根没开始（消息没发出去、界面状态还停在上一条），
+                # 原来没有任何出口，只能硬等 ASK_TIMEOUT（一小时），Orca 侧看着就是卡死。
+                # 给一个明确出口：默认 90 秒还没开始就收工并说人话。
+                if idle_ok and not started and time.time() - t0 > int(os.environ.get("WB_NOT_STARTED_TIMEOUT", "90")):
+                    log("not-started in %.1fs" % (time.time() - t0))
+                    emit("（WorkBuddy %.0f 秒还没开始回应这条，可能没发出去；请重发。）" % (time.time() - t0))
+                    self.reply(rid, {"stopReason": "end_turn"})
+                    return
                 # 12-08 实测：应用会卡在「生成中」但一个字都不出（界面一直转，Orca 显示 done）。
                 # 以前用「20 秒没变化就算完成」兜底，把卡死当成了答完。现在改成：仍在生成 +
                 # 超过 _stall 秒没输出 → 按停并报错，别再假装完成。
