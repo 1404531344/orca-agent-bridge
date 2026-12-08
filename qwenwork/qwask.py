@@ -231,8 +231,14 @@ class Cdp:
     def _locate_any(self):
         # 千问回答里的表格是真 <table>，直接 innerText 会变成制表符分隔的散字，
         # 到了 Orca 就永远画不出表格（豆包桥早就做了这一步，这边一直漏着）。
-        return self.js("""(()=>{const a=[...document.querySelectorAll('[class~="group/session-turn-reply"]')];
-          if(!a.length)return null;const t=a[a.length-1];
+        # 必须是 raw 字符串：否则 Python 把 JS 里的 \n 变成真换行 → JS 语法错误 → 取词返回空。
+        return self.js(r"""(()=>{const a=[...document.querySelectorAll('[class~="group/session-turn-reply"]')];
+          if(!a.length)return null;
+          // 12-08：页面上「回复」节点有几百个，末尾几个常是空壳（透明占位），
+          // 取最后一个会读到空字符串 → Orca 里就只剩半句话或没有表格。
+          // 从后往前找第一个有实质内容的。
+          let t=null;for(let i=a.length-1;i>=0;i--){if(((a[i].innerText||"").trim()).length>8){t=a[i];break;}}
+          if(!t)t=a[a.length-1];
           const box=t.parentElement;const b=box?box.querySelector('button'):null;
           const n=t.cloneNode(true);n.querySelectorAll('style,script,button,svg').forEach(e=>e.remove());
           n.querySelectorAll('table').forEach(tb=>{
