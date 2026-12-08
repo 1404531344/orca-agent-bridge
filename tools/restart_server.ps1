@@ -36,10 +36,10 @@ function Get-ServerProcs {
         if ($cl -notmatch $pat) { continue }
         $out += $p
     }
-    return , $out
+    return $out
 }
 
-$procs = Get-ServerProcs
+$procs = @(Get-ServerProcs)
 $md5 = '-'
 try { $md5 = (Get-FileHash (Join-Path $workDir 'server.py') -Algorithm MD5).Hash.Substring(0, 8) } catch { }
 "SERVER_PROC procs=" + $procs.Count + " file_md5=" + $md5
@@ -65,6 +65,17 @@ for ($i = 0; $i -lt 30; $i++) {
     if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) { $ok = $true; break }
 }
 "LISTEN " + $ok + " after " + (($i + 1) * 0.5) + "s"
+
+# 端口在听不等于「我们起的那个」在听：可能有第三个实例把端口抢了
+if ($ok) {
+    $owner = (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+              Select-Object -First 1).OwningProcess
+    if ($owner -ne $np.Id) {
+        "WARN port owner pid=" + $owner + " but started pid=" + $np.Id + " -> 有别的实例抢先"
+    } else {
+        "OWNER ok pid=" + $owner
+    }
+}
 "MD5 " + (Get-FileHash (Join-Path $workDir 'server.py') -Algorithm MD5).Hash.Substring(0, 8)
 
 if (-not $NoReverse) {
