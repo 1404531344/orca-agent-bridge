@@ -143,12 +143,20 @@ python <部署目录>\orca-env\orca_send.py --bridge doubao|qwen|wb --to bot:<�
 
 用法：
 
-1. 运行 `豆包分身创建器.exe`（构建产物在 `outputs\`，打包配置在 `build_clone\`）
+1. 运行 `dist\豆包分身创建器.exe`（约 30 MB，已随仓库附带；打包配置在 `build_clone\`）
 2. 选目录、端口、名字 → 生成 → 启动
 3. 在 Orca 里新建 bot，把它的调试端口指到这个实例（`9227`）
 4. 人设 5 分钟内自动补（见下节）；**模型在面板点一次**，之后桥每轮都会跟随，不用再管
 
 两个实例互不干扰，但**别让两只同时操作同一个豆包会话**，会互相清草稿。
+
+新建分身想**完全不点**也行：建好 bot 后先关掉 Orca，跑一次
+
+```powershell
+python tools\apply_bot_defaults.py --yes
+```
+
+它会把空着的模型/强度按同族原版写进 Orca 的记录，再自动把 Orca 打开。代价是所有 bot 会话断一次；不关 Orca 就只会打印计划，不写入。
 
 ## 守则、监工、看门狗：谁在什么时候加载
 
@@ -176,4 +184,6 @@ python <部署目录>\orca-env\orca_send.py --bridge doubao|qwen|wb --to bot:<�
 | 新 bot 批量带人设 | `tools/persona-project.md`（项目专属补充）+ `tools/ensure_persona.py` 里的 `ROLES` 模板 | 计划任务 5 分钟内，或手动跑一次 |
 | 换整套协作流程 | 复制 `docs/大脑守则.md` 改内容，再贴进目标 bot | 贴一次即落盘 |
 | 换项目 | 只换 `persona-project.md` 里的路径/设备号，不用改代码 | 下次补人设时生效 |
+
+**如果你想要更加简单的修改人设，流程，设置，你可以跟机器人 ai 交流，让他帮你实现。** 它看得懂 `SOUL.md`、`AGENTS.md`、`docs/` 里的守则，也跑得动 `tools/` 里的脚本——你只要说清楚想改成什么样，改完它会把改动写进对应文件。
 
