@@ -847,6 +847,14 @@ def wait_answer(cdp: Cdp, before: str, timeout: int, idle: int, watch_quiet: boo
                             "seconds": round(time.time() - t0, 1), "stopped": True}
             except Exception as e:
                 log("空文本查图失败：%r" % (e,))
+        if watch_quiet and not (last or "").strip():
+            # 只跑了工具、没输出文字（实测：页面显示「已处理 3 分 13 秒」+ 工具卡片，
+            # 正文为空）。原来只认文字，于是每轮都等到 timeout，桥表现成卡死。
+            # 这里按「完成但空回复」收工，让上游有机会重问或换法，而不是干等。
+            if quiet >= 45 and not busy and cdp.actions_ready():
+                log("这一轮只跑了工具、没有文字，按空回复收工")
+                return {"text": "", "chars": 0, "empty": True,
+                        "seconds": round(time.time() - t0, 1), "stopped": True}
         if watch_quiet and (last or "").strip():
             # 收工候选：preamble 变「共用时」+ 正文 2 秒没动，或正文 idle 秒没动。
             # 还要加一道：这条回复底部的「复制/重新生成」按钮已经出现。
