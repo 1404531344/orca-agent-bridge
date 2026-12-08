@@ -30,14 +30,25 @@ install.cmd
 
 **5. 群聊三条**：一个应用只开一个 bot（同应用多开是排队，不是并行）；群里只传「路径 + md5 + 下一步」，正文 ≤200 字，长活走文件信箱；结论只认磁盘（mtime / md5 / `stdout.*`），聊天框和 `state=working` 只代表消息送达。
 
-**6. bot 之间发消息**（正文含中文用 `--body-file`，UTF-8）
+**6. bot 之间发消息**
+
+这是**bot 之间的传话通道**：让 A bot 直接把任务/交接投给 B bot，不经过你在中间复制粘贴。派单、收工 handoff、叫醒停摆的 bot，都走它。
 
 ```powershell
 python <部署目录>\orca-env\orca_send.py --bridge doubao|qwen|wb --probe
 python <部署目录>\orca-env\orca_send.py --bridge doubao|qwen|wb --to bot:<名字> --type handoff --subject "…" --body-file <UTF8 正文文件> --json
 ```
 
-`--probe` 只验身份（不发消息）；探针 `recognized=True` 才发得出去。
+| 参数 | 作用 |
+|---|---|
+| `--bridge doubao\|doubao2\|qwen\|wb` | 用哪个桥的身份发（决定消息显示成谁发的） |
+| `--probe` | **只验身份，不发消息**；`recognized=True` 才说明这条通道能用 |
+| `--to bot:<名字>` | 收件 bot；也可以用 `--to orca_session_id:<id>` 精确指定某个会话 |
+| `--type handoff` | 消息类型：`handoff`（交接）/`question`（提问） |
+| `--body-file <文件>` | **正文含中文一律用文件**：命令行编码（GBK/UTF-8）会把中文变成乱码，写进 UTF-8 文件最稳 |
+| `--json` | 机器可读回执，脚本里判断成败用 |
+
+这一节**不需要你手动操作**——它是给 bot 和脚本用的。你只需要知道：看到 bot 之间互相派活、互相回报，走的就是这条通道。
 
 **7. 体检**：工具里点「体检（只读）」按钮；命令行等价 `python <部署目录>\orca\agent_adder.py --health`。
 
@@ -119,4 +130,50 @@ python <部署目录>\orca-env\orca_send.py --bridge doubao|qwen|wb --to bot:<�
 5. `python tools/ensure_persona.py` 给人设还是默认模板的 bot 补一份；项目专属内容放 `tools/persona-project.md`，不用改代码
 
 和机器绑定的只有三样：bot 名字、项目路径、设备序列号。它们都在 `persona-project.md`、队列和交接卡里，不在代码里。
+
+## 豆包分身创建器
+
+一个图形小工具，用来**再开一个豆包**（同一个账号、独立窗口、独立登录数据），不动原安装。
+
+它做的事：
+
+- 把豆包桌面版复制到新目录，配一份独立的 `UserData`
+- 给新实例一个**独立的调试端口**（默认 `9227`，主实例是 `9222`）
+- 生成启动脚本和带序号角标的桌面快捷方式
+
+用法：
+
+1. 运行 `豆包分身创建器.exe`（构建产物在 `outputs\`，打包配置在 `build_clone\`）
+2. 选目录、端口、名字 → 生成 → 启动
+3. 在 Orca 里新建 bot，把它的调试端口指到这个实例（`9227`）
+4. 人设 5 分钟内自动补（见下节）；**模型在面板点一次**，之后桥每轮都会跟随，不用再管
+
+两个实例互不干扰，但**别让两只同时操作同一个豆包会话**，会互相清草稿。
+
+## 守则、监工、看门狗：谁在什么时候加载
+
+| 文件 | 谁读 | 什么时候 |
+|---|---|---|
+| `<bot目录>\SOUL.md` | Orca | **每轮**拼系统提示时自动读；人设和做事方式的唯一持久位置 |
+| `<bot目录>\AGENTS.md` | Orca | 同上；由 Orca 生成，手改会被覆盖 |
+| [`docs/大脑守则.md`](docs/大脑守则.md) | 大脑 bot | **不自动**；整段贴进它的聊天框一次，它自己落盘成常驻设定 |
+| [`docs/协作守则.md`](docs/协作守则.md) | 干活的手 | 派单/handoff 时随正文一起发 |
+| [`docs/群聊投递口径.md`](docs/群聊投递口径.md) | 全体 | 多 bot 群聊场景，贴一次 |
+| [`docs/待派队列-模板.md`](docs/待派队列-模板.md) | 人 | 参考用；大脑自举时会自己建队列 |
+| [`docs/PITFALLS.md`](docs/PITFALLS.md) | 人 / 排障 | 出问题先查这里 |
+| `tools/watchdog.ps1` + `tools/watchdog.vbs` | 系统 | 计划任务 **`Cave2-Watchdog`**，每 5 分钟，`wscript` 启动（无窗口） |
+| `<bot目录>\monitor\stop_check.py` | 监工 bot | 监工自己轮询调用；判停后投 handoff |
+| `tools/ensure_persona.py` | 系统 | 计划任务 **`OrcaBotPersona`**，每 5 分钟补人设 |
+| `tools/bridge_doctor.ps1` | 人 | 手动查「同一条线跑了两个桥」 |
+
+一句话：**Orca 每轮只读 `AGENTS.md` + `SOUL.md`；`docs/` 里的守则是文件，不贴、不派就不会自动加载。**
+
+## 想自定义角色守则，放哪
+
+| 想要什么 | 改哪里 | 生效方式 |
+|---|---|---|
+| 改某一只 bot 的人设 | `<bot目录>\SOUL.md` | 下一条消息起 |
+| 新 bot 批量带人设 | `tools/persona-project.md`（项目专属补充）+ `tools/ensure_persona.py` 里的 `ROLES` 模板 | 计划任务 5 分钟内，或手动跑一次 |
+| 换整套协作流程 | 复制 `docs/大脑守则.md` 改内容，再贴进目标 bot | 贴一次即落盘 |
+| 换项目 | 只换 `persona-project.md` 里的路径/设备号，不用改代码 | 下次补人设时生效 |
 
