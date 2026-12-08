@@ -531,6 +531,23 @@ if ($script:Fail -gt 0) {
     Write-Host '重跑同一条命令即可继续修补（已生效的部分会 skip）。'
     exit 1
 }
+# 生成「自检.cmd」：把真实路径写进去，别人双击就行，不用替换任何占位符
+try {
+    $checkPs1 = Join-Path $DeployRoot 'tools\deploy_check.ps1'
+    if (Test-Path $checkPs1) {
+        $cmd = "@echo off`r`nchcp 65001 >nul`r`npowershell -ExecutionPolicy Bypass -NoProfile -File ""$checkPs1"" -DeployRoot ""$DeployRoot""`r`npause`r`n"
+        $selfCmd = Join-Path $DeployRoot '自检.cmd'
+        [IO.File]::WriteAllText($selfCmd, $cmd, (New-Object Text.UTF8Encoding($false)))
+        Write-Host ("已生成自检脚本：" + $selfCmd) -ForegroundColor Green
+        $desk = [Environment]::GetFolderPath('Desktop')
+        if ($desk) {
+            $dc = Join-Path $desk '自检.cmd'
+            [IO.File]::WriteAllText($dc, $cmd, (New-Object Text.UTF8Encoding($false)))
+            Write-Host ("桌面也放了一份：" + $dc) -ForegroundColor Green
+        }
+    }
+} catch { Write-Host ("生成自检.cmd 失败：" + $_.Exception.Message) -ForegroundColor Yellow }
+
 Write-Host "完成：fail=0 warn=$script:Warn" -ForegroundColor Green
 Write-Host ''
 Write-Host '下一步：打开桌面上的「orca智能体增加」，选中豆包或千问办公，点「加入 / 卸载」，把它们加进 Orca 的智能体下拉框。'

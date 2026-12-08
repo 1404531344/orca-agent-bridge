@@ -48,20 +48,14 @@ python <部署目录>\orca-env\orca_send.py --bridge doubao|qwen|wb --to bot:<�
 
 这一节**不需要你手动操作**——它是给 bot 和脚本用的。你只需要知道：看到 bot 之间互相派活、互相回报，走的就是这条通道。
 
-**7. 体检**：工具里点「体检（只读）」按钮；命令行等价 `python <部署目录>\orca\agent_adder.py --health`。
+**7. 体检**（可选，默认隐藏）：命令行 `python <部署目录>\orca\agent_adder.py --health`；想在界面里看到，设环境变量 `ORCA_ADDER_HEALTH=1` 再打开工具。
 
 **8. 部署后自检（一键）**
 
-最省事：**双击 `tools\deploy_check.cmd`**；本机已放一个在桌面，名字是「自检-部署.cmd」。
-
-要在 PowerShell 里敲，把 `<部署目录>` 换成你自己的路径（**两处都要换**）。假设装在 `D:\Tools`：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File D:\Tools\tools\deploy_check.ps1 -DeployRoot D:\Tools
-```
+装完之后，**双击安装目录里的 `自检.cmd`**（安装时自动生成，桌面也会放一份）。不用改任何路径、不用敲命令。
 
 它依次做三件：注册五个计划任务 → 判据引擎试跑 → 查重复桥；全绿时打印 `DEPLOY-CHECK OK`。
-本机已经装好、不想重注册任务的，加 `-SkipTasks`。
+本机已经装好、不想重注册任务的，用 `tools\deploy_check.ps1 -SkipTasks`。
 
 ## 多机器人协作：不用自己搭架子
 
