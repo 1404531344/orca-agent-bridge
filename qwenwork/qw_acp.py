@@ -1308,6 +1308,9 @@ class LocalAcp:
                 emit("（千问办公 没发出去：%s）" % (getattr(cdp, "last_error", "") or "未知原因"))
                 return
             log("sent in %.1fs" % (time.time() - t0))
+            # 记下发出去那一刻的状态行：它属于上一轮。空正文收工必须
+            # 看到状态行变了，否则会把上一条的「已完成」当成本条。
+            status_at_send = (cdp.turn_status() or "").strip()
 
             sent_text = ""
             best_text = ""   # 见过的最长正文：界面是渐进渲染，末尾那次读可能只读到开头
@@ -1397,7 +1400,7 @@ class LocalAcp:
                         held = True
                         log("这一段显示结束了，但结尾像没写完，再等千问办公接着写（最多 %d 秒）"
                             % qwask.CUT_WAIT)
-                elif idle_ok and started and not (sent_text or "").strip() and "完成" in (cdp.turn_status() or "") and time.time() - t0 > 8:
+                elif idle_ok and started and not (sent_text or "").strip() and "完成" in (cdp.turn_status() or "") and (cdp.turn_status() or "").strip() != status_at_send and time.time() - t0 > 8:
                     # 应用已宣告完成，但这一轮没有新正文（只执行了命令/回复与上轮相同）。
                     # 老逻辑要求 fresh+非空，于是一直等到 ASK_TIMEOUT（实测 6 分钟+）。
                     log("done(empty) in %.1fs, status=%r" % (time.time() - t0, cdp.turn_status()))
