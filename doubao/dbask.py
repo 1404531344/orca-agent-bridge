@@ -668,7 +668,13 @@ class Cdp:
                 "if(b&&!b.disabled){b.click();return 'clicked'}return 'no-button'})()"
                 % SEL_SEND)
             if r == "clicked":
-                return "clicked"
+                # 点了不等于发出去了：实测按钮 click 后草稿仍留在输入框（ProseMirror），
+                # 桥却当成功，于是每轮都「已发送 → 等 0 字 → 超时」。这里必须核对草稿。
+                time.sleep(0.6)
+                if not (self.draft() or "").strip():
+                    return "clicked"
+                log("点了发送但草稿还在，改按 Enter")
+                break
         # 「新工作任务」页面是 ProseMirror 编辑器，没有 chat_input_send_button：
         # 回车即发送。草稿还在就说明没提交成功，照旧报 no-button。
         try:
