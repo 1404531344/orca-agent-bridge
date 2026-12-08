@@ -1059,6 +1059,14 @@ class LocalAcp:
                 if now_cnt > before:
                     started = True
                 cur = cdp.last_answer()
+                # 额度用尽时应用会把「积分已用完，请购买积分或升级套餐」当正文回上来。
+                # 不当答案：当场收工报人话，别让 Orca 以为它答完了（12-08 踩过）。
+                if cdp.quota_text(cur):
+                    log("额度用尽：应用回的是「%s」，这一轮作废" % (cur or "")[:40])
+                    emit("（额度用尽：应用回的是「%s」。请充值或换成便宜的模型再重发这条。）"
+                         % (cur or "")[:40])
+                    self.reply(rid, {"stopReason": "end_turn"})
+                    return
                 # 生成中的「WorkBuddy / 已处理 Ns / 思考中」这类外壳不算正文，
                 # 只累计真正的 markdown 文本；答完再一次性分片发出去。
                 if cur != sent_text:

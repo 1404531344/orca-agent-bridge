@@ -229,6 +229,18 @@ class Cdp:
             return False
         return ("超出频率限制" in t) or ("用量已超出" in t)
 
+    def quota_text(self, text):
+        """豆包/WorkBuddy 额度用尽时，会把「积分已用完，请购买积分或升级套餐」当成回答直接吐出来。
+
+        12-08 踩过：这句被当成正常答案交给 Orca，指挥方以为它还在干活，继续排活，
+        白跑几轮。只认「短句 + 额度词」——长回答里提一句积分不算（多半在讨论业务）。
+        """
+        import re as _re
+        t = (text or "").strip()
+        if not t or len(t) > 80:
+            return False
+        return bool(_re.search(r"(积分|额度|余额|次数)[^。\n]{0,10}(用完|不足|耗尽|已尽)|请购买积分|升级套餐|购买积分", t))
+
     def find_switch_button(self):
         """额度横幅上的「切换 Auto」按钮；找不到返回 None。"""
         try:
