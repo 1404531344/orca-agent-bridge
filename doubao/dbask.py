@@ -12,7 +12,7 @@
   python dbask.py "问题" --timeout 300 --max-continue 5 --idle 25
   python dbask.py "问题" --new                  # 先开新工作任务（任务模式，能读写文件）
 
-退出码：0 有答案；2 环境/连接问题；3 没等到答案；4 输入框有别人的草稿
+退出码：0 有答案；2 环境/连接问题；3 没等到答案；4 输入框有别人的草稿；6 额度用尽（豆包回了「积分已用完」）
 """
 from __future__ import annotations
 
@@ -840,6 +840,22 @@ def wait_answer(cdp: Cdp, before: str, timeout: int, idle: int, watch_quiet: boo
             "seconds": round(time.time() - t0, 1), "stopped": False}
 
 
+QUOTA_PAT = re.compile(
+    r"(积分|额度|余额|次数)[^。\n]{0,10}(用完|不足|耗尽|已尽)|请购买积分|升级套餐|购买积分")
+
+
+def quota_blocked(text: str) -> bool:
+    """豆包额度用尽时，它会把「积分已用完，请购买积分或升级套餐」当成回答直接吐出来。
+
+    12-08 踩过：这句话被当成正常答案收下、交给 Orca，指挥方以为它还在干活，
+    继续排活，连续白跑几轮（每轮还要等满超时）。这里只认同「短句 + 命中额度词」——
+    长回答里提一句积分不算（那种多半是在讨论业务）。
+    """
+    t = (text or "").strip()
+    if not t or len(t) > 80:
+        return False
+    return bool(QUOTA_PAT.search(t))
+
 def looks_cut(text: str) -> bool:
     """结尾像不像「写到一半」。只用来决定收尾信号出现后要不要再等一会儿。
 
@@ -1388,6 +1404,11 @@ def ask(args) -> int:
         r = wait_answer(cdp, before, args.timeout, args.idle, before_count=before_count,
                         rnd=rounds, on_progress=on_progress, expect_chat=expect_chat)
         answers.append(r["text"])
+        if quota_blocked(r["text"]):
+            # 这句话不是答案，是额度提示：当场作废，别交给 Orca 当回答（否则指挥方会以为它在干活）
+            log("额度用尽：豆包只回了「%s」，这一轮作废" % (r["text"] or "")[:40])
+            print("额度已用尽：豆包回「%s」，请购买积分或升级套餐后重试" % (r["text"] or "")[:40])
+            return 6
         emit({"type": "round_end", "round": rounds, "text": r["text"], "chars": r["chars"],
               "seconds": r["seconds"], "stopped": r["stopped"]})
         log("第 %d 轮：%d 字 / %.0fs / %s" % (
