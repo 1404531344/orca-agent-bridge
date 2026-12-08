@@ -489,7 +489,7 @@ def run_gui():
             entry.insert(0, chosen)
 
     ttk.Button(top, text="浏览…", command=browse).grid(row=0, column=3, padx=(8, 0), columnspan=2, sticky="w")
-    ttk.Button(top, text="豆包分身", command=open_clone_dialog).grid(row=1, column=3, padx=(8, 0), pady=(6, 0), columnspan=2, sticky="w")
+    ttk.Button(top, text="豆包分身", command=lambda: open_clone_dialog()).grid(row=1, column=3, padx=(8, 0), pady=(6, 0), columnspan=2, sticky="w")
 
 
     def open_clone_dialog():
