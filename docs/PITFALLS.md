@@ -978,3 +978,27 @@ $env:NODE_EXE='C:\Users\fz\.workbuddy\binaries\node\versions\22.23.4-6\node.exe'
 **代价**：加 agent 会**重启 Orca**，正在跑的那一轮会被切断——加完记得把单子重发一次。
 
 **配额提醒**：两份窗口是同一个账号，积分也是同一份；双开只是并行，不会变出两份额度。
+### 38. 表格在应用里有、到 Orca 就没了 —— 桥没做「table → Markdown」这一步
+
+**现象**：同一个 bot，豆包回的表格在 Orca 里能显示成表，千问/WorkBuddy 回的表格却只剩一串竖线或挤成一行。
+
+**根因**：应用窗口里表格是真 `<table>`。桥如果直接 `innerText` 取正文，表格会被压成制表符分隔的散字，
+Markdown 结构就没了；到了 Orca 那张表自然画不出来。**不是 Orca 不支持表格**，是桥没把结构交出去。
+
+**修法**：取正文前先克隆节点，把每个 `<table>` 换成 `<pre>` 里的 Markdown 竖线表，再取 `innerText`：
+
+```js
+n.querySelectorAll('table').forEach(tb=>{
+  const rows=[...tb.querySelectorAll('tr')].map(tr=>[...tr.querySelectorAll('th,td')]
+    .map(td=>(td.innerText||'').replace(/\s+/g,' ').trim()));
+  const w=Math.max(...rows.map(r=>r.length));
+  const pad=r=>{const x=r.slice();while(x.length<w)x.push('');return x;};
+  let md='| '+pad(rows[0]).join(' | ')+' |\n|'+Array(w).fill(' --- ').join('|')+'|\n';
+  rows.slice(1).forEach(r=>{md+='| '+pad(r).join(' | ')+' |\n';});
+  const pre=document.createElement('pre');pre.textContent='\n\n'+md+'\n';tb.replaceWith(pre);});
+```
+
+12-08 现场：`doubao` 侧早就有这段，`qwenwork` 侧一直漏着（所以千问的表格永远不显示）；
+`workbuddy` 侧有这段但要看它的 `.cr-markdown` 选择器是否命中。
+
+**自检**：在窗口里让 bot 回一个表格，读 `last_answer()`，结果里应出现 `| ---`；没有就是没转。

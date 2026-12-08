@@ -229,11 +229,22 @@ class Cdp:
         return (r or {}).get("answer", "")
 
     def _locate_any(self):
+        # 千问回答里的表格是真 <table>，直接 innerText 会变成制表符分隔的散字，
+        # 到了 Orca 就永远画不出表格（豆包桥早就做了这一步，这边一直漏着）。
         return self.js("""(()=>{const a=[...document.querySelectorAll('[class~="group/session-turn-reply"]')];
           if(!a.length)return null;const t=a[a.length-1];
           const box=t.parentElement;const b=box?box.querySelector('button'):null;
           const n=t.cloneNode(true);n.querySelectorAll('style,script,button,svg').forEach(e=>e.remove());
-          return {answer:(n.innerText||'').trim(),status:b?(b.innerText||'').trim():''}})()""")
+          n.querySelectorAll('table').forEach(tb=>{
+            const rows=[...tb.querySelectorAll('tr')].map(tr=>[...tr.querySelectorAll('th,td')]
+              .map(td=>(td.innerText||'').replace(/\s+/g,' ').trim()));
+            if(!rows.length)return;
+            const w=Math.max(...rows.map(r=>r.length));
+            const pad=r=>{const x=r.slice();while(x.length<w)x.push('');return x;};
+            let md='| '+pad(rows[0]).join(' | ')+' |\n|'+Array(w).fill(' --- ').join('|')+'|\n';
+            rows.slice(1).forEach(r=>{md+='| '+pad(r).join(' | ')+' |\n';});
+            const pre=document.createElement('pre');pre.textContent='\n\n'+md+'\n';tb.replaceWith(pre);});
+          return {answer:(n.innerText||'').replace(/\n{3,}/g,'\n\n').trim(),status:b?(b.innerText||'').trim():''}})()""")
 
     def turn_status(self):
         """最后一轮的状态行文字，例如「任务已完成 15 秒」。"""
