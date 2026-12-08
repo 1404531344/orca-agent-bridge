@@ -777,6 +777,41 @@ def write_settings_file(cwd, text):
 
 # ---------------------------------------------------------------- dbask 调用
 
+PROFILE_DB = os.path.join(os.environ.get("APPDATA", ""), "orca", "profiles",
+                          "local-default", "profile-state.db")
+
+
+def bot_setting(session_id, key):
+    """按 Orca 会话 id 读这个 bot 的设置（model / paused）。
+
+    为什么要它：Orca 只在「桥上报的真实值 == Orca 里设的值」时才继续推模型变更
+    （adoptSatisfiedWrite）。一旦豆包本体被新建任务重置成默认值、上报值和设置值
+    对不上，Orca 就再也不推，桥也拿不到 want_model，形成死循环——表现就是
+    「Orca 里换了模型，窗口永远不动」。这里直接读记录兜底，断开循环。
+    """
+    if not session_id:
+        return None
+    try:
+        import json as _json
+        import sqlite3
+        con = sqlite3.connect("file:%s?mode=ro" % PROFILE_DB.replace("\\", "/"), uri=True)
+        try:
+            row = con.execute(
+                "select payload from profile_state_documents where domain='botsNewerAgents'"
+            ).fetchone()
+        finally:
+            con.close()
+        if not row:
+            return None
+        for b in _json.loads(row[0]):
+            if b.get("chatSessionId") == session_id:
+                if key == "paused":
+                    return bool(b.get("paused"))
+                return (b.get("launch") or {}).get(key)
+    except Exception as e:
+        log("读 Orca 设置失败：%r" % (e,))
+    return None
+
 def run_dbask(question: str, new_task: bool, on_chunk=None, cancel_flag=None):
     """调 dbask.py 问豆包，返回 (ok, answer, error)。"""
     if not os.path.exists(PYTHON):
@@ -1667,11 +1702,15 @@ class AcpServer:
             # 交给 dbask 认领「当前显示的会话」并把 chat 事件带回来。
             # 真正的防线在 dbask：发送前核对会话、切走就切回、点不上就放弃。
             log("本轮还没有钉住的豆包会话，交给 dbask 认领当前会话")
+        want_model = (self.intended.get("model")
+                      if (time.time() - float(getattr(self, "model_ack_at", 0) or 0)) <= 10
+                      else None)
+        if not want_model:
+            # Orca 不再推模型时（上报值对不上），按 bot 记录兜底，避免死循环。
+            want_model = bot_setting(sid, "model")
         ok, answer, err = run_dbask_stream(
             question, new_task=first,
-            want_model=(self.intended.get("model")
-                        if (time.time() - float(getattr(self, "model_ack_at", 0) or 0)) <= 10
-                        else None),
+            want_model=want_model,
             want_effort=self.intended.get("effort"),
             on_event=on_event, cancel_flag=sess["cancelled"],
             chat_id=pin_chat)
