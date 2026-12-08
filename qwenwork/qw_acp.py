@@ -1310,6 +1310,7 @@ class LocalAcp:
             log("sent in %.1fs" % (time.time() - t0))
 
             sent_text = ""
+            best_text = ""   # 见过的最长正文：界面是渐进渲染，末尾那次读可能只读到开头
             last_change = time.time()
             _pg_next = time.time() + 2
             _pg_last = ""
@@ -1335,6 +1336,8 @@ class LocalAcp:
                 # 生成中的「千问办公 / 已处理 Ns / 思考中」这类外壳不算正文，
                 # 只累计真正的 markdown 文本；答完再一次性分片发出去。
                 if cur != sent_text:
+                    if len(cur or "") > len(best_text):
+                        best_text = cur
                     sent_text = cur
                     last_change = time.time()
                 # 「这一轮有了新内容」有两种表现：多出一条 .cr-agent（常见），
@@ -1402,15 +1405,30 @@ class LocalAcp:
                     self.reply(rid, {"stopReason": "end_turn"})
                     return
                 elif idle_ok and fresh and sent_text.strip():
+                    # 收工前再读一次：界面渐进渲染，状态先变「完成」、正文后补齐，
+                    # 直接拿最后一次读到的 sent_text 会交出去半句（实测只交了 2 个字）。
+                    time.sleep(1.2)
+                    tail = (cdp._locate(question) or {}).get("answer") or ""
+                    out_text = tail if len(tail) > len(best_text) else best_text
+                    if len(out_text) < len(sent_text):
+                        out_text = sent_text
                     if held:
-                        log("等到了后续内容：%d chars" % len(sent_text))
-                    log("done in %.1fs, %d chars" % (time.time() - t0, len(sent_text)))
+                        log("等到了后续内容：%d chars" % len(out_text))
+                    log("done in %.1fs, %d chars" % (time.time() - t0, len(out_text)))
                     _mark_inited((sess or dict()).get("_key"))
                     step = 400
-                    for i in range(0, len(sent_text), step):
+                    for i in range(0, len(out_text), step):
                         if cancelled.is_set():
                             self.reply(rid, {"stopReason": "cancelled"})
                             return
+                        emit(out_text[i:i + step])
+                        time.sleep(0.02)
+                    try:
+                        self._emit_media(cdp, emit, sess)
+                    except Exception as e:
+                        log("media failed: %r" % (e,))
+                    self.reply(rid, {"stopReason": "end_turn"})
+                    return
                         emit(sent_text[i:i + step])
                         time.sleep(0.02)
                     try:
