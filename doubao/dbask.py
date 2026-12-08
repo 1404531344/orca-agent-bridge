@@ -956,7 +956,14 @@ def looks_done(text: str) -> bool:
 
 # ---- 模型对齐：复用本进程已有的 CDP 连接，不再单起 dbmodel 进程 ----------
 def _picker(cdp):
-    import dbmodel
+    # 12-08：克隆目录（db2\v2）里没有 dbmodel.py，它只住在主目录 db\v2；
+    # 直接 import 会 ModuleNotFoundError，表现是「Orca 里选了模型、豆包2 窗口纹丝不动」。
+    try:
+        import dbmodel
+    except ModuleNotFoundError:
+        import sys as _sys
+        _sys.path.append(r"D:\Tools\db\v2")
+        import dbmodel
     return dbmodel.Picker(hook=cdp.call)
 
 
