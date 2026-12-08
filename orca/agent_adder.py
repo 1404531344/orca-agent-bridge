@@ -489,6 +489,60 @@ def run_gui():
             entry.insert(0, chosen)
 
     ttk.Button(top, text="浏览…", command=browse).grid(row=0, column=3, padx=(8, 0), columnspan=2, sticky="w")
+    ttk.Button(top, text="豆包分身", command=open_clone_dialog).grid(row=1, column=3, padx=(8, 0), pady=(6, 0), columnspan=2, sticky="w")
+
+
+    def open_clone_dialog():
+        """豆包分身：只负责复制出一个独立实例，其它（加智能体、设置）不在这里做。"""
+        import clone_doubao as cd
+
+        dlg = tk.Toplevel(root)
+        dlg.title("豆包分身")
+        dlg.transient(root)
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill="both", expand=True)
+
+        ttk.Label(frm, text="名字").grid(row=0, column=0, sticky="w")
+        name_var = tk.StringVar(value="豆包分身")
+        ttk.Entry(frm, textvariable=name_var, width=28).grid(row=0, column=1, padx=8, sticky="w")
+
+        ttk.Label(frm, text="目录").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        base, n = "D:\\Doubao_分身", 2
+        while os.path.isdir("%s%d" % (base, n)):
+            n += 1
+        dir_var = tk.StringVar(value="%s%d" % (base, n))
+        ttk.Entry(frm, textvariable=dir_var, width=42).grid(row=1, column=1, padx=8, pady=(6, 0), sticky="w")
+
+        log_box = tk.Text(frm, height=10, width=66, wrap="word")
+        log_box.grid(row=3, column=0, columnspan=2, pady=(10, 0))
+
+        def append(msg):
+            log_box.insert("end", str(msg) + "\n")
+            log_box.see("end")
+
+        def post(msg):
+            root.after(0, lambda m=msg: append(m))
+
+        def do_create():
+            btn.state(["disabled"])
+
+            def work():
+                try:
+                    res = cd.create_clone(dir_var.get().strip(), name_var.get().strip(),
+                                          do_bridge=True, log=post)
+                    post("")
+                    post("完成：%s（端口 %s）" % (res.get("name"), res.get("port")))
+                    post("启动：%s" % res.get("starter"))
+                except Exception as exc:
+                    post("失败：%r" % (exc,))
+                finally:
+                    root.after(0, lambda: btn.state(["!disabled"]))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        btn = ttk.Button(frm, text="创建", command=do_create)
+        btn.grid(row=2, column=0, pady=(10, 0), sticky="w")
+        ttk.Button(frm, text="关闭", command=dlg.destroy).grid(row=2, column=1, pady=(10, 0), sticky="w")
 
     columns = ("name", "state", "note")
     table = ttk.Treeview(root, columns=columns, show="headings", selectmode="browse", height=4)
