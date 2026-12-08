@@ -14,7 +14,11 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
+# 脚本位置优先：<部署目录>\tools 里有脚本就用它，否则用本脚本自己所在的目录
 $tools = Join-Path $DeployRoot 'tools'
+if (-not (Test-Path (Join-Path $tools 'stall_judge.py'))) {
+    $tools = Split-Path -Parent $PSCommandPath
+}
 $fail = 0
 
 function Section($t) { ""; "=== $t ===" }

@@ -52,12 +52,16 @@ python <部署目录>\orca-env\orca_send.py --bridge doubao|qwen|wb --to bot:<�
 
 **8. 部署后自检（一键）**
 
+最省事：**双击 `tools\deploy_check.cmd`**；本机已放一个在桌面，名字是「自检-部署.cmd」。
+
+要在 PowerShell 里敲，把 `<部署目录>` 换成你自己的路径（**两处都要换**）。假设装在 `D:\Tools`：
+
 ```powershell
-powershell -ExecutionPolicy Bypass -File <部署目录>\tools\deploy_check.ps1 -DeployRoot <部署目录>
+powershell -ExecutionPolicy Bypass -File D:\Tools\tools\deploy_check.ps1 -DeployRoot D:\Tools
 ```
 
 它依次做三件：注册五个计划任务 → 判据引擎试跑 → 查重复桥；全绿时打印 `DEPLOY-CHECK OK`。
-别人拿到仓库部署完，**跑这一条就够**，不用记命令。
+本机已经装好、不想重注册任务的，加 `-SkipTasks`。
 
 ## 多机器人协作：不用自己搭架子
 
