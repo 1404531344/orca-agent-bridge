@@ -585,6 +585,40 @@ class Cdp:
             return True
 
     # ---- 动作 ----
+    def _focus_editor(self) -> bool:
+        """把焦点真正放到编辑器上。
+
+        「新工作任务」页面用的是 tiptap/ProseMirror：`element.focus()` 不生效
+        （document.activeElement 还是空的），必须用真实鼠标点一下，
+        Input.insertText 才写得进去（12-08 实测：点前 len=1，点后 len=8）。
+        """
+        try:
+            self.call("Page.bringToFront", {})
+        except Exception:
+            pass
+        if self.js("(()=>{const a=document.activeElement;"
+                   "return !!(a&&/ProseMirror/.test(a.className||''))})()"):
+            return True
+        r = self.js(
+            "(()=>{const e=document.querySelector('.ProseMirror')"
+            "||document.querySelector('[data-testid=\"chat_input_input\"]')"
+            "||document.querySelector('div[contenteditable=\"true\"]');"
+            "if(!e)return '';const b=e.getBoundingClientRect();"
+            "return JSON.stringify({x:Math.round(b.x+b.width/2),"
+            "y:Math.round(b.y+b.height/2)})})()")
+        if not r:
+            return False
+        try:
+            d = json.loads(r)
+        except Exception:
+            return False
+        for t in ("mousePressed", "mouseReleased"):
+            self.call("Input.dispatchMouseEvent",
+                      {"type": t, "x": d["x"], "y": d["y"],
+                       "button": "left", "clickCount": 1})
+        time.sleep(0.25)
+        return True
+
     def clear_editor(self):
         # 2026-12-05 串消息防线：页面里同时挂着多条会话的 DOM，querySelector 取到的
         # 「第一个编辑器」可能是隐藏会话的，文字会被写进别人那条对话里。
@@ -619,6 +653,7 @@ class Cdp:
             "document.execCommand('delete',false,null);return 1})()" % SEL_EDITOR)
 
     def send(self, text: str) -> str:
+        self._focus_editor()
         self.clear_editor()
         self.call("Input.insertText", {"text": text})
         # 空输入框时发送按钮是隐藏的，插入文字后前端要一拍才渲染出来，
@@ -632,8 +667,21 @@ class Cdp:
                 % SEL_SEND)
             if r == "clicked":
                 return "clicked"
+        # 「新工作任务」页面是 ProseMirror 编辑器，没有 chat_input_send_button：
+        # 回车即发送。草稿还在就说明没提交成功，照旧报 no-button。
+        try:
+            for _t in ("keyDown", "keyUp"):
+                self.call("Input.dispatchKeyEvent",
+                          {"type": _t, "key": "Enter", "code": "Enter",
+                           "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13})
+                time.sleep(0.05)
+            time.sleep(0.35)
+            if not self.draft():
+                log("没找到发送按钮，已用 Enter 提交")
+                return "clicked"
+        except Exception as e:
+            log("Enter 提交失败：%r" % (e,))
         return "no-button"
-
     def new_task(self) -> bool:
         """开一个「新工作任务」，并确认会话真的切过去了。
 
@@ -645,13 +693,23 @@ class Cdp:
         校验：URL 变化或消息数归零才算切换成功。
         """
         before_url = self.js("location.href") or ""
-        clicked = self.js(
-            "(()=>{"
-            "const a=[...document.querySelectorAll('div[class*=\"sidebar_nav_item\"],a,button')];"
-            "const t=a.find(x=>/^新工作任务/.test((x.innerText||'').trim()))"
-            "       ||a.find(x=>/^新对话/.test((x.innerText||'').trim()));"
-            "if(!t)return 0;t.click();return 1})()")
+        # 只点「新工作任务」：豆包桌面版里「新对话」是纯聊天，没有读写文件/执行操作能力。
+        # 侧栏可能还没渲染出来（新账号第一次打开时最明显），先等最多 3 秒、必要时展开侧栏，
+        # 但绝不再退回点「新对话」——12-08 豆包2 就是这样丢掉了文件能力。
+        _CLICK = ("(()=>{"
+                  "const a=[...document.querySelectorAll('div[class*=\"sidebar_nav_item\"],a,button')];"
+                  "const t=a.find(x=>/^新工作任务/.test((x.innerText||'').trim()));"
+                  "if(!t){const g=document.querySelector('[class*=\"sidebar\"] [class*=\"collapse\"],[class*=\"sidebar-toggle\"]');"
+                  "if(g){g.click();}return 0;}"
+                  "t.click();return 1})()")
+        clicked = 0
+        for _ in range(10):
+            clicked = self.js(_CLICK)
+            if clicked:
+                break
+            time.sleep(0.3)
         if not clicked:
+            log("找不到「新工作任务」按钮（侧栏可能没渲染），本轮不发送，避免写成纯聊天")
             return False
         sel = SEL_ANSWER
         for _ in range(15):
