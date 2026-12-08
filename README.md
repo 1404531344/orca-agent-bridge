@@ -154,6 +154,8 @@ powershell -ExecutionPolicy Bypass -File D:\Tools\tools\deploy_check.ps1 -Deploy
 
 新增踩坑记录：`PITFALLS.md` **第 33–60 条**——干完就空等 / 「空 2 分钟」误报停摆 / 关键词误判误杀长任务 / 额度用尽被当成回答 / 双开的两条硬限制 / 表格到 Orca 就没了 / 豆包新会话变成纯聊天（读不到文件）/ 重建同名 bot 会不会换会话 / 重启后看门狗连报停摆。
 
+</details>
+
 详细说明见 `docs/`：[`ARCHITECTURE.md`](docs/ARCHITECTURE.md)（架构）、[`PITFALLS.md`](docs/PITFALLS.md)（踩坑记录）、[`大脑守则.md`](docs/大脑守则.md)（指挥方常驻设定）、[`协作守则.md`](docs/协作守则.md)（派单/心跳/停摆/队列）、[`群聊投递口径.md`](docs/群聊投递口径.md)（多 bot 协作）、[`多开与多会话.md`](docs/多开与多会话.md)（多会话 vs 应用分身）、[`接入新应用指南.md`](docs/接入新应用指南.md)（给新应用写桥）、[`详细说明.md`](docs/详细说明.md)（手动安装分步版、备份与复原、关键设计、WO-49 身份更正、免责）。
 
-</details>
+如果你想要更简单地修改人设、设置或其他内容，直接把需求交给机器人 AI，让它帮你改就行。
