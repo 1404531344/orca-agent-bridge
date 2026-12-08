@@ -554,6 +554,9 @@ def run_gui():
     # 体检面板：加入 / 卸载之后自动填，也可以随时点「体检」重跑（只读）
     health_box = ttk.LabelFrame(root, text="体检（只读，不改任何状态）", padding=(8, 4, 8, 6))
     health_box.pack(fill="x", padx=12, pady=(8, 0))
+    # 体检默认隐藏（对日常使用没价值）：需要时设 ORCA_ADDER_HEALTH=1 再打开
+    if os.environ.get("ORCA_ADDER_HEALTH") != "1":
+        health_box.pack_forget()
     hbar = ttk.Frame(health_box)
     hbar.pack(fill="x")
     health_status = tk.StringVar(value="还没体检。")
