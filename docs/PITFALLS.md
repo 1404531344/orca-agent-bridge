@@ -1102,3 +1102,25 @@ ACP 的 `sessionId` 是桥自己造的（`doubao-xxxx`），不是 Orca 的 `cha
 **51. 新建 bot 的 `launch` 是空的**
 Orca 新建 bot 不继承模型/强度，运行中外部写库又会被内存状态覆盖（只能关 Orca 写）。
 修：桥每轮开工前发现本 bot 没设值，就从同族原版借（豆包2 ← 豆包-手），不写库、不关 Orca。
+
+## 六、2026-12-08 晚：改文件≠生效（三层）
+
+**52. 重启服务端只杀「端口占用者」→ 旧进程继续服务旧码**
+新进程只 LISTEN，旧进程仍握着客户端已建立的 TCP 长连接（实测：`6788` 持 2 条 ESTABLISHED、`24024` 只有 LISTEN），手机上跑的一直是旧逻辑。
+修：杀光所有真 `python(w).exe + server.py`；按命令行匹配必须排除 `dbask.py`（用户消息正文里常含 "server.py"）。工具 `tools/restart_server.ps1`，起完还要校验端口持有者 == 新 pid。
+
+**53. 客户端补丁没下发**
+本地 `m_bridge.lua` 101,633 B，设备 `/data/data/…/files/m.lua` 97,603 B（09:16 旧版），`grep MINIMAP` 0 命中——预载与帧兜底一次没跑，当天所有「已修」结论作废。
+修：验任何客户端补丁前，先比设备与本地 md5；不一致先推再验。
+
+**54. 这版 cocos 实例上没有 `addSpriteFramesWithFile`**
+实例只有 `addSpriteFrames`，`WithFile` 别名只挂在全局 `CCSpriteFrameCache`（`0115.lua:270-274`、`0446.lua:249`）。直接调用会 `attempt to call method … (a nil value)`，五张图集全 `ok=false`。
+修：调用前探测实例上有哪个 API，日志带 `api=` 字段。
+
+**55. 枚举字段只能发整数，客户端却按名字比**
+`pbcodec` 对 enum 走 `int(val)`，传 `"ReviveSuccess"` 抛 `ValueError`；而客户端 lua-protobuf 解包后 `reviveResult` 就是字符串 `"ReviveSuccess"`（wire 上是 `18 01`）。
+修：服务端发 `1`，客户端字符串比较自然成立；不要再在桥里做「int→名字」的映射（那是死代码）。
+
+**56. 多人同时改同一份队列会被覆盖**
+两个 bot 读改写同一个 `待派队列.md`，撞上就丢行。
+修：队列单一写者（指挥方），其它 bot 把约定写 `reports\纪律.md`，队列里只留指针。
