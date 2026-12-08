@@ -1058,3 +1058,47 @@ n.querySelectorAll('table').forEach(tb=>{
 - 阻塞项（等设备、等拍板）单独归档，不参与「没人派活」判定。
 
 **自检**：`--gate` 输出 `SKIP no-escalation` 且队列待领数为 0 时，不应再有消息外发。
+
+## 五、2026-12-08 豆包分身 / 克隆实例专项
+
+**42. 同一条线跑两个桥 → 消息被吞**
+症状：日志里明明有「已发送（clicked）：…」，之后一行都没有；窗口里连用户气泡都没留下。
+原因：两个进程同时驱动同一个 CDP 窗口，互相清草稿、读到旧文本。
+查/清：`tools/bridge_doctor.ps1` 按「脚本 + 端口」分组；`-Fix` 保留最新启动的那个（Orca 后拉起的才是在用的）。
+
+**43. 克隆目录缺 `dbmodel.py` → 模型切不动**
+症状：Orca 里换了模型，豆包2 窗口纹丝不动。
+原因：`dbask._picker()` 一调用就 `ModuleNotFoundError: No module named 'dbmodel'`，异常被 `read_model` 吞掉，只留一行日志。
+修：import 失败时回退到主目录（`D:\Tools\db\v2`），或把 `dbmodel.py` 放到桥旁边。
+
+**44. 连锁：上报值对不上，Orca 就不再推模型**
+桥要把「应用真实值」上报给 Orca，Orca 只在**上报值 == 设置值**时才继续发 `session/set_config_option`（adoptSatisfiedWrite）。
+一旦卡在「自动」而设置是别的，Orca 从此不推 → 桥也拿不到 `want_model` → 死循环。
+修：桥每轮按 bot 记录兜底读值，不依赖推送。
+
+**45. 认领 bot 不能用 sessionId**
+ACP 的 `sessionId` 是桥自己造的（`doubao-xxxx`），不是 Orca 的 `chatSessionId`；`ORCA_AGENT_SESSION_ID` 在 Orca 拉起桥时又是空的。
+唯一可靠的身份是**桥的工作目录**（就是 bot 目录）里的 `bot.json`。
+
+**46. 表格回复只到一半，且一直转**
+桥按「前缀增量」发正文；表格在生成中会整块重排，新文本不再以旧文本开头 → 桥判为回退，停发；连 `round_end` 的全文也一起丢。
+修：含表格的回复不流式发，等 `round_end` 一次发完；收尾时若仍对不上，按最长公共前缀补发剩余。
+
+**47. 克隆实例的操作栏没有「重新生成」**
+豆包2 的 `message_action_bar` 里只有复制/赞/踩/分享，硬性要求 `message_action_regenerate` 会让 `actions_ready()` 永远为假 → 每轮白等 40 秒（日志「收尾兜底：正文已 40 秒没动」）。
+修：`message_action_copy` 或 `regenerate` 任一出现即算就绪。
+
+**48. 表格结尾被当成「写到半句」**
+表格最后一行以 `|` 结尾，没有句号 → `looks_done` 判否，去补「继续」；`looks_cut` 判「像没写完」，白等 45 秒。
+修：最后一行是完整表格行（`|…|`）即算写完。
+
+**49. `clones.json` 写读路径不一致**
+`create_clone` 写 `D:\Tools\db\clones.json`，而「orca智能体增加」扫 `D:\Tools\db2\clones.json` → 建好的分身根本认不出来。
+修：统一走 `clones_path()`。
+
+**50. `Page.bringToFront` 会抢前台**
+主人明确讨厌窗口弹到最前。改用 `Emulation.setFocusEmulationEnabled`，实测发送前后前台窗口不变。
+
+**51. 新建 bot 的 `launch` 是空的**
+Orca 新建 bot 不继承模型/强度，运行中外部写库又会被内存状态覆盖（只能关 Orca 写）。
+修：桥每轮开工前发现本 bot 没设值，就从同族原版借（豆包2 ← 豆包-手），不写库、不关 Orca。
