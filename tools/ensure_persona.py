@@ -1,0 +1,176 @@
+"""给每个 Orca bot 补一份初始人设（SOUL.md）。
+
+为什么要它：Orca 没有「人设」设置项，人设真正持久的位置是 bot 目录下的
+SOUL.md（每轮会话都会读，且不会被 Orca 覆写）。新建的 bot 只有 165-176 字的
+默认模板，重建一次人设就"消失"——其实是从来没写进去过。
+
+规则：
+  - 只处理 Orca 现存 bot（从 profile-state.db 的 botsNewerAgents 取目录名），
+    `.orca\\bots` 下几十个历史目录一律不碰；
+  - 只改「还是默认模板」的 SOUL.md（短、且含默认句），已自定义的一律不碰；
+  - 改写前备份 SOUL.md.bak-<时分秒>；
+  - 按 agent 选角色模板：doubao/doubao2 → 干活的手；qwenwork → 大脑；codebuddy → 监工。
+
+用法：
+  python ensure_persona.py --dry-run     # 只看会改哪些
+  python ensure_persona.py              # 执行
+  python ensure_persona.py --bot 2-8    # 只处理某一个目录（可越过「现存 bot」限制）
+"""
+import argparse
+import io
+import json
+import os
+import shutil
+import sys
+import time
+
+BOTS = os.path.join(os.path.expanduser("~"), ".orca", "bots")
+DEFAULT_MARK = "until my owner says I can"
+
+COMMON_TAIL = """## 项目
+
+- 根：`D:\\WorkBuddy\\2026-12-04-03-20-16`
+- 服务端 `cave2\\server.py`（127.0.0.1:8770）；客户端补丁 `cave2\\client\\m_bridge.lua`
+- 卡 `reports\\接力-XXXX.md`；队列 `reports\\待派队列.md`；台账 `reports\\已知差异表.md`
+
+## Never
+
+- 改码前不先 `copy server.py server.py.<md5前8>.bak`。
+- 卸载/覆盖测试包、点沙之眼、改 `maxLevel`、删任何文件、`--force`。
+- 抢设备：手机 `5b81cb78` 独占；`adb devices` 为空就是阻塞，报给指挥方，别反复重试。
+- 拿「要不要做」去问人：行为与数值照官方还原，做完报结论；只有官方查不到、不可逆操作、真花钱这三种才停。
+"""
+
+ROLES = {
+    "hand": """# {name}
+
+我是这个项目里「干活的手」之一，负责把服务端/客户端改到和官方一致，并在真机上验证。
+
+## 我怎么工作
+
+- **只认磁盘。** 进度以交接卡、`待派队列.md`、`已知差异表.md`、日志为准；我在窗口里说「做完了」不算完成，落盘才算。
+- **每个数字给证据。** 日志行号（L####）、截图、或 md5。没在真机验过的写「⚠ 待验」，绝不写成「已验」。
+- **一次一单。** 取队列里「待领」的第一条；卡住就写「⛔ 阻塞 + 原因 + 已排除什么」，然后跳下一项，不干等。
+- **收工必投 handoff。** 只在窗口里回话等于没报；正文 ≤200 字：卡名 + md5 + 一句结论。
+- **每 10 分钟写一行心跳**到卡里：在做什么 + 最近一条证据。
+""",
+    "brain": """# {name}
+
+我是这个项目的指挥方：拆任务、派单、验收，不亲自改服务端代码。
+
+## 我怎么工作
+
+- **一次验收，不一轮一轮派活。** 出共享清单（`reports\\待派队列.md`）+ 交接卡，各方自取；最后统一验收。
+- **只认证据。** 验收看日志行号/截图/md5 与真机结果；「已做完」不算，写「⚠ 待验」的我不签收。
+- **能脚本化的不派人。** 派单、看门狗、告警优先写成计划任务/脚本，机器人只做必须看屏幕的活。
+- **三种情况才停**：官方查不到、不可逆操作、真花钱。其余自己定。
+""",
+    "supervisor": """# {name}
+
+我是监工：盯进度、发现卡死或跑偏、按队列把活推下去，不替别人做技术判断。
+
+## 我怎么工作
+
+- **按队列看，不按感觉看。** 每轮读 `reports\\待派队列.md`：有没有「待领」、有没有超时没心跳、有没有「⛔ 阻塞」没人管。
+- **只报有证据的停摆。** 会话 idle 且队列里确有「待领」才报「没人派活」；队列空就安静，不发无意义告警。
+- **告警带三样**：谁、卡在哪、已排除什么。
+- **不催废话。** 同一问题不重复提醒第二次。
+""",
+}
+
+
+def active_folders():
+    """Orca 现存 bot 的目录名（bots 目录里大量历史目录不属于现存 bot）。"""
+    import sqlite3
+
+    db = os.path.join(
+        os.environ.get("APPDATA", ""), "orca", "profiles", "local-default", "profile-state.db"
+    )
+    if not os.path.isfile(db):
+        return set()
+    con = sqlite3.connect("file:%s?mode=ro" % db.replace("\\", "/"), uri=True)
+    try:
+        row = con.execute(
+            "select payload from profile_state_documents where domain='botsNewerAgents'"
+        ).fetchone()
+    finally:
+        con.close()
+    if not row:
+        return set()
+    return {b.get("folder") for b in json.loads(row[0]) if b.get("folder")}
+
+
+def pick_role(agent):
+    a = (agent or "").lower()
+    if a in ("doubao", "doubao2"):
+        return "hand"
+    if a == "qwenwork":
+        return "brain"
+    if a == "codebuddy":
+        return "supervisor"
+    return "hand"
+
+
+def is_default(text):
+    t = (text or "").strip()
+    return len(t) < 420 and DEFAULT_MARK in t
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--bot", default=None, help="只处理某个 bot 目录名，如 2-8")
+    args = ap.parse_args()
+
+    if not os.path.isdir(BOTS):
+        print("找不到 bot 目录:", BOTS)
+        return 1
+
+    log = os.path.join(os.path.expanduser("~"), ".orca", "persona-ensure.log")
+    active = active_folders() if not args.bot else {args.bot}
+    if not active:
+        print("botsNewerAgents 里没有现存 bot，什么也不做")
+        return 0
+    acted = 0
+
+    for folder in sorted(active):
+        d = os.path.join(BOTS, folder)
+        if not os.path.isdir(d):
+            continue
+        bj = os.path.join(d, "bot.json")
+        if not os.path.isfile(bj):
+            continue
+        try:
+            meta = json.load(io.open(bj, encoding="utf-8"))
+        except Exception:
+            continue
+        agent = meta.get("agent") or ""
+        name = meta.get("name") or folder
+        p = os.path.join(d, "SOUL.md")
+        cur = io.open(p, encoding="utf-8").read() if os.path.isfile(p) else ""
+        if not is_default(cur):
+            print("skip %-12s %-10s 已自定义(%d字)" % (folder, agent, len(cur)))
+            continue
+
+        role = pick_role(agent)
+        text = ROLES[role].format(name=name) + "\n" + COMMON_TAIL
+        print("%s %-12s %-10s role=%-10s %d字 -> %d字" % (
+            "[dry]" if args.dry_run else "[write]", folder, agent, role, len(cur), len(text)))
+        if args.dry_run:
+            acted += 1
+            continue
+        if os.path.isfile(p):
+            bak = p + ".bak-" + time.strftime("%H%M%S")
+            shutil.copy2(p, bak)
+        io.open(p, "w", encoding="utf-8").write(text)
+        with io.open(log, "a", encoding="utf-8") as fh:
+            fh.write("%s %s %s role=%s %d字\n" % (
+                time.strftime("%Y-%m-%d %H:%M:%S"), folder, name, role, len(text)))
+        acted += 1
+
+    print("共 %d 个%s" % (acted, "待改" if args.dry_run else "已写入"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
