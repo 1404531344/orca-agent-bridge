@@ -45,7 +45,7 @@ REGISTRY = os.path.join(HERE, "custom-agents.json")
 FATAL = os.path.expandvars(r"%APPDATA%\orca\bootstrap-fatal.log")
 
 KEEP = 2                      # 每类备份保留最近几份
-DIR_KINDS = ("agent-backup-", "restore-backup-")
+DIR_KINDS = ("agent-backup-", "restore-backup-", "backup_chain_")   # 最后一种：Orca 1.4.299 的做法留下的
 ASAR_BAK = "app.asar.bak-doubao-*"
 # 文件旁边的副本：<原文件名>.bak-<标签>-<日期>_<时间>，标签如 doubao、agent-qwenwork、bridge
 BAK_RE = re.compile(r"^(?P<base>.+?)\.bak-(?P<tag>[A-Za-z0-9_\-]+?)-(?P<stamp>\d{8}_\d{6})$")
@@ -80,13 +80,33 @@ def load_info(back):
 
 
 def _stamp_of(name):
-    m = re.search(r"(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})$", name)
+    m = re.search(r"(\d{4})(\d{2})(\d{2})[-_](\d{2})(\d{2})(\d{2})$", name)
     return "%s-%s-%s %s:%s:%s" % m.groups() if m else ""
 
 
-def list_backups():
-    """可以用来复原的备份，新的在前。每项：path / kind / when / label。"""
+def asar_version(path):
+    """主程序包 app.asar 里记着的 Orca 版本号；读不出来返回空串。"""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(16)
+            hsize, jlen = struct.unpack("<I", head[4:8])[0], struct.unpack("<I", head[12:16])[0]
+            node = json.loads(fh.read(jlen).decode("utf-8", "replace"))["files"]["package.json"]
+            fh.seek(8 + hsize + int(node["offset"]))
+            return str(json.loads(fh.read(node["size"]).decode("utf-8", "replace")).get("version", ""))
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def is_chain_backup(path):
+    """这份备份是不是 Orca 1.4.299 的做法留下的（只存了那次操作动过的文件）。"""
+    return os.path.basename(os.path.abspath(path.strip('"'))).startswith("backup_chain")
+
+
+def list_backups(usable_only=False):
+    """可以用来复原的备份，新的在前。每项：path / kind / when / label / usable。
+    usable：是不是现用这版 Orca 留下的。旧版本的主程序包不能换回去，否则 Orca 会起不来。"""
     out = []
+    live = asar_version(ASAR)
     for kind in DIR_KINDS:
         for d in glob.glob(os.path.join(HERE, kind + "*")):
             if not os.path.isdir(d) or not os.path.exists(os.path.join(d, "app.asar")):
@@ -94,9 +114,13 @@ def list_backups():
             when = _stamp_of(os.path.basename(d))
             if not when:
                 continue
-            out.append({"path": d, "kind": kind.rstrip("-"), "when": when,
-                        "label": load_info(d).get("label") or ""})
+            ver = asar_version(os.path.join(d, "app.asar"))
+            usable = bool(live) and bool(ver) and ver == live or not live or not ver
+            out.append({"path": d, "kind": kind.rstrip("-_"), "when": when,
+                        "label": load_info(d).get("label") or "", "version": ver, "usable": usable})
     out.sort(key=lambda r: r["when"], reverse=True)
+    if usable_only:
+        out = [r for r in out if r["usable"]]
     return out
 
 
@@ -332,6 +356,10 @@ def restore_original(with_snapshot=True):
         say("原版", msg)
         if not ok:
             return 2
+    old, live = asar_version(os.path.join(ORIGINAL, "app.asar")), asar_version(ASAR)
+    if old and live and old != live:
+        say("原版", "手里存的原版是 Orca %s 的，现用的是 %s，不能换：换回去 Orca 会起不来。什么都没改。" % (old, live))
+        return 2
     if with_snapshot:
         snapshot("回到原版之前")
     return restore(ORIGINAL)
@@ -385,13 +413,90 @@ def _orca_count(pwsh):
         return 0
 
 
+def _wait_orca_closed():
+    for _ in range(20):
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq Orca.exe"], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace").stdout
+        if "orca.exe" not in out.lower():
+            return True
+        time.sleep(1)
+    return False
+
+
+def restore_chain(path, pwsh=None):
+    """复原 Orca 1.4.299 的做法留下的备份。这种备份里只有那次操作动过的文件（相对 Orca 的
+    resources 目录）：先给现在的状态再留一份，然后把这些文件逐个换回去，核对无误后重启 Orca。"""
+    path = os.path.abspath(path.strip('"'))
+    files = []
+    for root, _d, names in os.walk(path):
+        for name in names:
+            rel = os.path.relpath(os.path.join(root, name), path)
+            if rel.lower() != "info.json":
+                files.append(rel)
+    if os.path.join("app.asar") not in files:
+        say("复原", "这个目录不是可用的备份（里面没有 app.asar）：%s" % path)
+        return 2
+    info = load_info(path)
+    say("复原", "把 Orca 还原成这次操作之前的状态：%s" % (info.get("label") or os.path.basename(path)))
+    subprocess.run(["taskkill", "/IM", "Orca.exe", "/F"], capture_output=True)
+    if not _wait_orca_closed():
+        say("复原", "关不掉 Orca，停手；什么都没改")
+        return 2
+    # 先留一份现在的，复原本身也能再撤回
+    now = os.path.join(HERE, "backup_chain_" + time.strftime("%Y%m%d_%H%M%S"))
+    for rel in files:
+        src = os.path.join(RES, rel)
+        if os.path.isfile(src):
+            os.makedirs(os.path.dirname(os.path.join(now, rel)), exist_ok=True)
+            shutil.copy2(src, os.path.join(now, rel))
+    note(now, "restore", "复原之前（还原到「%s」之前的状态）" % (info.get("label") or os.path.basename(path)))
+    py = sys.executable.replace("pythonw.exe", "python.exe")
+    try:
+        for rel in files:
+            dst = os.path.join(RES, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(os.path.join(path, rel), dst)
+        say("复原", "已换回 %d 个文件" % len(files))
+        check = os.path.join(HERE, "verify_asar_14299.py")
+        if os.path.exists(check):
+            r = subprocess.run([py, check, "--resources", RES], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=600)
+            say("核对", (r.stdout or r.stderr).strip().splitlines()[-1] if (r.stdout or r.stderr).strip() else "没有输出")
+            if r.returncode != 0:
+                raise RuntimeError("换完以后包头和文件对不上")
+    except Exception as e:  # noqa: BLE001
+        say("复原", "出错（%r），把文件换回复原之前的样子" % (e,))
+        for rel in files:
+            src = os.path.join(now, rel)
+            if os.path.isfile(src):
+                shutil.copy2(src, os.path.join(RES, rel))
+        _restart_orca(pwsh)
+        return 1
+    _restart_orca(pwsh)
+    say("完成", "Orca 已还原为那次操作之前的状态并重新启动。")
+    rotate_async()
+    return 0
+
+
+def _restart_orca(pwsh=None):
+    subprocess.run([pwsh or os.environ.get("PWSH") or shutil.which("pwsh") or "pwsh", "-NoProfile",
+                    "-ExecutionPolicy", "Bypass", "-File", os.path.join(HERE, "restart-orca.ps1")],
+                   capture_output=True, timeout=120)
+
+
 def restore(path, pwsh=None):
     pwsh = pwsh or os.environ.get("PWSH") or shutil.which("pwsh") or "pwsh"
     path = os.path.abspath(path.strip('"'))
+    if is_chain_backup(path):
+        return restore_chain(path, pwsh)
     info = load_info(path)
     asar = os.path.join(path, "app.asar")
     if not os.path.exists(asar):
         say("复原", "这个目录不是可用的备份（里面没有 app.asar）：%s" % path)
+        return 2
+    old, live = asar_version(asar), asar_version(ASAR)
+    if old and live and old != live:
+        say("复原", "这份备份是 Orca %s 时留下的，现用的是 %s，不能用：换回去 Orca 会起不来。什么都没改。" % (old, live))
         return 2
     say("复原", "把 Orca 还原成这次操作之前的状态：%s" % (
         info.get("label") or os.path.basename(path)))
@@ -471,6 +576,9 @@ def main():
         if not rows:
             say("备份", "现在没有可用来复原的备份。")
         for r in rows:
+            if not r["usable"]:
+                say("备份", "%s  %s  —— Orca %s 时留下的，现用的这版不能用" % (r["when"], r["label"] or "（旧备份）", r["version"] or "旧版"))
+                continue
             say("备份", "%s  %s%s" % (r["when"], r["label"] or "（旧备份，没记录是哪次操作）", "" if r["label"] else "  " + r["path"]))
         return 0
     if a[0] == "--rotate":

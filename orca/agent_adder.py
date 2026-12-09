@@ -593,6 +593,11 @@ def run_gui():
         pass
     root.geometry("980x540")
     root.minsize(860, 460)
+    # 每次都开在屏幕正中间：不然窗口会一次比一次往右下挪，最后底下的按钮跑到屏幕外面
+    root.update_idletasks()
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    height = min(540, sh - 80)
+    root.geometry("%dx%d+%d+%d" % (min(980, sw - 40), height, max(0, (sw - 980) // 2), max(0, (sh - height) // 2)))
     font = ("Microsoft YaHei UI", 10)
     style = ttk.Style(root)
     style.configure(".", font=font)
@@ -768,28 +773,37 @@ def run_gui():
     def open_restore():
         """列出每次操作之前留下的备份，选一个就把 Orca 还原成那时的状态。"""
         import backups
-        rows = backups.list_backups()
+        all_rows = backups.list_backups()
+        rows = [r for r in all_rows if r.get("usable", True)]
         if not rows:
-            messagebox.showinfo("复原", "现在没有可用的备份。\n\n每次「加入」「卸载」之前都会自动留一份，做过一次操作后这里就会有。", parent=root)
+            extra = ""
+            if all_rows:
+                extra = "\n\n另外有 %d 份是旧版 Orca 留下的备份，现在这版 Orca 用不了，所以没有列出来。" % len(all_rows)
+            messagebox.showinfo("复原", "现在没有能用的备份。\n\n每次「加入」「卸载」之前都会自动留一份，做过一次操作后这里就会有。" + extra,
+                                parent=root)
             return
         win = tk.Toplevel(root)
         win.title("复原 Orca")
         win.transient(root)
-        win.geometry("760x320")
-        ttk.Label(win, padding=(12, 12, 12, 6),
+        win.update_idletasks()
+        ttk.Label(win, padding=(12, 12, 12, 6), wraplength=700,
                   text="每一次「加入」「卸载」之前的 Orca 都留了一份。选中一份，Orca 会还原成那时的状态。").pack(fill="x")
-        lb = tk.Listbox(win, font=font, activestyle="none")
+        # 底下的说明和按钮先放好，备份列表再占剩下的空间：这样窗口再小，按钮也不会被挤到屏幕外面
+        where = tk.StringVar(value="")
+        ttk.Label(win, textvariable=where, padding=(12, 6, 12, 6)).pack(side="bottom", fill="x")
+        bar2 = ttk.Frame(win, padding=(12, 6, 12, 12))
+        bar2.pack(side="bottom", fill="x")
+        lb = tk.Listbox(win, font=font, activestyle="none", height=5)
         lb.pack(fill="both", expand=True, padx=12)
         for r in rows:
             lb.insert("end", "%s    %s" % (r["when"], r["label"] or "（旧备份，没记录是哪次操作）"))
         lb.selection_set(0)
-        where = tk.StringVar(value=rows[0]["path"])
-        ttk.Label(win, textvariable=where, padding=(12, 6, 12, 6)).pack(fill="x")
+        where.set("备份文件夹：" + os.path.basename(rows[0]["path"]))
 
         def pick(_e=None):
             sel = lb.curselection()
             if sel:
-                where.set(rows[sel[0]]["path"])
+                where.set("备份文件夹：" + os.path.basename(rows[sel[0]]["path"]))
 
         lb.bind("<<ListboxSelect>>", pick)
 
@@ -817,14 +831,20 @@ def run_gui():
                     parent=win):
                 return
             win.destroy()
-            ok, msg = run_orca_tool("回到原版 Orca", "backups.py", ["--restore-original"])
+            if is_14299():
+                # 1.4.299：从同一版本的原版副本重做一份、名单留空（名单用逗号占位，脚本会当成空）
+                ok, msg = run_orca_tool("回到原版 Orca", "orca_chain_14299.py", ["build", "--agents", ","])
+            else:
+                ok, msg = run_orca_tool("回到原版 Orca", "backups.py", ["--restore-original"])
             status.set(msg or "已在新的命令行窗口中开始，完成后点「重新扫描」。")
 
-        bar2 = ttk.Frame(win, padding=(12, 6, 12, 12))
-        bar2.pack(fill="x")
         ttk.Button(bar2, text="回到原版 Orca（全部去掉）", command=back_to_original).pack(side="left")
         ttk.Button(bar2, text="复原到选中的状态", command=go).pack(side="right")
         ttk.Button(bar2, text="关闭", command=win.destroy).pack(side="right", padx=8)
+        # 窗口大小按内容定，位置在主窗口中间偏上
+        win.update_idletasks()
+        win.geometry("%dx%d+%d+%d" % (max(760, win.winfo_reqwidth() + 8), win.winfo_reqheight() + 8,
+                                      max(0, root.winfo_rootx() + 60), max(0, root.winfo_rooty() + 70)))
 
     rows_by_id = {}
 
