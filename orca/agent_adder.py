@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """agent_adder.py —「orca智能体增加」桌面工具。
 
-双击桌面上的「orca智能体增加」，在窗口里填一个程序路径（不填就扫描全部），点「扫描」。
+双击桌面上的「orca智能体增加」：表格里是豆包、WorkBuddy、千问办公三项，显示各自在不在 Orca 里。
+要加别的程序，点「添加其他程序…」填路径再扫描。
 列表里只列 Orca 原本没有的智能体；Orca 自带的（Claude、Codex、DeepSeek 等）不列。
 
   * 豆包 / WorkBuddy / 千问办公：检查桥接是否就绪；不在 Orca 下拉框里时可以一键加入。
@@ -14,6 +15,8 @@
 命令行（不开窗口）：
     python agent_adder.py --scan              扫描全部
     python agent_adder.py --scan <路径>       只扫描指定路径
+    python agent_adder.py --health           自检（只读），一个应用一行
+    python agent_adder.py --health --detail  自检明细（排障用）
 """
 import argparse
 import ctypes
@@ -70,10 +73,26 @@ def _row(aid, name, state, note, action=None, pkg=None, **extra):
     return row
 
 
+_ASAR_CACHE = None
+
+
+def _asar_data():
+    """app.asar 的内容。文件很大，Orca 没换过就沿用上一次读到的。"""
+    global _ASAR_CACHE
+    try:
+        st = os.stat(ORCA_ASAR)
+    except OSError:
+        return b""
+    stamp = (st.st_mtime, st.st_size)
+    if _ASAR_CACHE is None or _ASAR_CACHE[0] != stamp:
+        _ASAR_CACHE = (stamp, _read_asar())
+    return _ASAR_CACHE[1]
+
+
 def in_orca(agent_id):
     """Orca 的名单里有没有这个智能体（名单写在 Orca 主程序 app.asar 里）。"""
     spec = agent_id[:1].upper() + agent_id[1:] + "AgentSpecOrca="
-    return spec.encode() in _read_asar()
+    return spec.encode() in _asar_data()
 
 
 def scan_doubao():
@@ -248,7 +267,8 @@ def is_14299():
         try:
             out = subprocess.run([sys.executable.replace("pythonw.exe", "python.exe"),
                                   os.path.join(HERE, "orca_chain_14299.py"), "list"],
-                                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120).stdout
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+                                  creationflags=NO_WINDOW).stdout
             _LAYOUT = "是 1.4.299 的写法" in out
         except Exception:
             _LAYOUT = False
@@ -393,7 +413,8 @@ def probe_identity(key):
     py = sys.executable.replace("pythonw.exe", "python.exe")
     try:
         r = subprocess.run([py, script, "--bridge", key, "--probe"], capture_output=True,
-                           text=True, encoding="utf-8", errors="replace", timeout=60)
+                           text=True, encoding="utf-8", errors="replace", timeout=60,
+                           creationflags=NO_WINDOW)
     except Exception as e:
         return None, "探针跑不起来：%s" % e
     text = (r.stdout or "") + (r.stderr or "")
@@ -487,7 +508,72 @@ def health_rows(minutes=HEALTH_MINUTES):
     return rows
 
 
+# ---------------------------------------------------------------- 自检结果（大白话）
+# health_rows() 是给排障用的明细；窗口和「自检.cmd」用下面这份压缩版：一个应用一行，说人话。
+
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+# 端口不通时，每个应用各自的开法
+START_HINT = {
+    "豆包": "豆包要用带调试端口的方式启动（安装时生成的 start_doubao_cdp.bat）",
+    "WorkBuddy": "打开 WorkBuddy 即可（调试端口已经设好）",
+}
+# 这些应用没打开时，桥会在有对话时自己带着调试端口把它打开，所以端口不通不算问题
+IDLE_OK = {"千问办公"}
+
+
+def health_summary(rows=None, minutes=HEALTH_MINUTES):
+    """把明细压成大白话：{level, item, state, why}，level = ok / warn / bad。只读。"""
+    rows = rows if rows is not None else health_rows(minutes)
+    out = []
+
+    def add(level, item, state, why=""):
+        out.append({"level": level, "item": item, "state": state, "why": why})
+
+    for _key, name, _script, port, _dirs in BRIDGES:
+        sub = [r for r in rows if r["item"].startswith(name + " ·")]
+
+        def one(word):
+            return next((r for r in sub if r["item"].endswith(word)), None)
+
+        p, proc, ident, lg = one("端口"), one("桥进程"), one("身份"), one("日志")
+        if p is None:
+            continue
+        if p["level"] == "bad":
+            if name in IDLE_OK:
+                add("ok", name, "没打开（用到时会自动打开）", "属正常")
+                continue
+            add("bad", name, "没连上", "%s，登录后再点一次「自检」。这台电脑不用这个应用的话，可以忽略。"
+                % START_HINT.get(name, "先打开这个应用"))
+            continue
+        add("ok", name, "已连上",
+            "桥正在运行" if (proc and proc["level"] == "ok") else "桥暂未启动：有对话时会自动启动，属正常")
+        if ident is not None and ident["level"] == "bad":
+            add("warn", "%s：群消息" % name, "机器人暂时不能以它的名义在群里发消息", "不影响它回答问题")
+        if lg is not None and lg["level"] == "bad":
+            last = str(lg["why"])
+            if "Traceback" in last:
+                add("bad", "%s：日志" % name, lg["state"], "最近有程序报错，最后一行：" + last[-110:])
+            else:
+                add("warn", "%s：日志" % name, lg["state"], "最后一行：" + last[-110:])
+    bad = sum(1 for r in out if r["level"] == "bad")
+    add("ok" if bad == 0 else "bad", "结论", "自检通过" if bad == 0 else "有 %d 项需要处理" % bad,
+        "" if bad == 0 else "看红色那一行的说明")
+    return out
+
+
 # ---------------------------------------------------------------- 窗口
+
+HELP_TEXT = (
+    "这个工具用来把豆包、WorkBuddy、千问办公加进 Orca，或者从 Orca 里去掉。\n\n"
+    "• 显示「已在 Orca 里」：新建机器人时，智能体下拉框里就能选它，不用再做什么。\n"
+    "• 显示「还没加入」：选中它，点右下角「加入」。过程中 Orca 会自动重启，等它回来即可。\n"
+    "• 想去掉某个：选中它，点「卸载」。\n"
+    "• 「自检」：检查这三个应用能不能连上。有问题的行是红色的，按那一行的说明处理。\n"
+    "• 想反悔：「复原…」可以把 Orca 还原到上一次操作之前的状态。\n\n"
+    "每次加入或卸载之前都会自动备份，机器人和聊天记录不受影响。"
+)
+
 
 def run_gui():
     import tkinter as tk
@@ -499,23 +585,33 @@ def run_gui():
 
     root = tk.Tk()
     root.title("orca智能体增加")
-    # 打开工具时顺手在后台清掉攒下来的旧备份（每类只留最近几份）
+    # 打开工具时顺手在后台清掉攒下来的旧备份（每类只保留最近几份）
     try:
         import backups
         backups.rotate_async()
     except Exception:
         pass
-    root.geometry("1060x680")
-    root.option_add("*Font", ("Microsoft YaHei UI", 10))
+    root.geometry("980x540")
+    root.minsize(860, 460)
+    font = ("Microsoft YaHei UI", 10)
+    style = ttk.Style(root)
+    style.configure(".", font=font)
+    style.configure("Treeview", font=font, rowheight=28, background="white", fieldbackground="white", borderwidth=0)
+    style.configure("Treeview.Heading", font=(font[0], 10, "bold"))
+    style.map("Treeview", background=[("selected", "#cfe3ff")], foreground=[("selected", "#000000")])
 
-    top = ttk.Frame(root, padding=12)
+    top = ttk.Frame(root, padding=(12, 10, 12, 2))
     top.pack(fill="x")
-    ttk.Label(top, text="程序路径（不填则扫描全部）").grid(row=0, column=0, sticky="w")
-    entry = ttk.Entry(top, width=34)
+    ttk.Label(top, text="把豆包、WorkBuddy、千问办公加进 Orca 的智能体下拉框，或者从里面去掉。").pack(side="left")
+
+    # 「添加其他程序」平时收起来：多数人只用上面这三个
+    adv = ttk.Frame(root, padding=(12, 6, 12, 4))
+    ttk.Label(adv, text="其他程序的路径").grid(row=0, column=0, sticky="w")
+    entry = ttk.Entry(adv, width=40)
     entry.grid(row=0, column=1, padx=8)
-    ttk.Label(top, text="显示名（可不填）").grid(row=1, column=0, sticky="w", pady=(6, 0))
-    label_entry = ttk.Entry(top, width=34)
-    label_entry.grid(row=1, column=1, padx=8, pady=(6, 0), sticky="w")
+    ttk.Label(adv, text="显示名（可不填）").grid(row=1, column=0, sticky="w", pady=(6, 0))
+    label_entry = ttk.Entry(adv, width=40)
+    label_entry.grid(row=1, column=1, padx=8, pady=(6, 0))
 
     def browse():
         chosen = filedialog.askopenfilename(title="选择智能体程序",
@@ -524,9 +620,98 @@ def run_gui():
             entry.delete(0, "end")
             entry.insert(0, chosen)
 
-    ttk.Button(top, text="浏览…", command=browse).grid(row=0, column=3, padx=(8, 0), columnspan=2, sticky="w")
-    ttk.Button(top, text="豆包分身", command=lambda: open_clone_dialog()).grid(row=1, column=3, padx=(8, 0), pady=(6, 0), columnspan=2, sticky="w")
+    ttk.Button(adv, text="浏览…", command=browse).grid(row=0, column=2, padx=(8, 0))
 
+    table = ttk.Treeview(root, columns=("name", "state", "note"), show="headings", selectmode="browse", height=3)
+    for col, text, width in (("name", "应用", 140), ("state", "状态", 250), ("note", "说明", 500)):
+        table.heading(col, text=text)
+        table.column(col, width=width, anchor="w", stretch=(col == "note"))
+    table.tag_configure("ok", foreground="#1a7f37")
+    table.tag_configure("off", foreground="#a05a00")
+    table.tag_configure("bad", foreground="#c00000")
+    table.pack(fill="both", expand=True, padx=12, pady=(6, 4))
+
+    # 自检面板：平时收起，点了「自检」或者查出问题时才展开
+    health_box = ttk.LabelFrame(root, text="自检结果", padding=(8, 4, 8, 6))
+    hbar = ttk.Frame(health_box)
+    hbar.pack(fill="x")
+    health_status = tk.StringVar(value="")
+    ttk.Label(hbar, textvariable=health_status).pack(side="left")
+    ttk.Button(hbar, text="收起", command=lambda: health_box.pack_forget()).pack(side="right")
+    htable = ttk.Treeview(health_box, columns=("item", "state", "why"), show="headings", height=5, selectmode="none")
+    for col, text, width in (("item", "项目", 150), ("state", "结果", 260), ("why", "说明", 480)):
+        htable.heading(col, text=text)
+        htable.column(col, width=width, anchor="w", stretch=(col == "why"))
+    htable.tag_configure("bad", foreground="#c00000")
+    htable.tag_configure("warn", foreground="#a05a00")
+    htable.pack(fill="both", expand=True, pady=(4, 0))
+
+    bottom = ttk.Frame(root, padding=(12, 2, 12, 10))
+    bottom.pack(fill="x")
+    status = tk.StringVar(value="正在查看这几个应用的状态…")
+    ttk.Label(bottom, textvariable=status).pack(fill="x", pady=(0, 8))
+    bar = ttk.Frame(bottom)
+    bar.pack(fill="x")
+
+    health_inbox = queue.Queue()
+
+    def health_work():
+        try:
+            health_inbox.put(("ok", health_summary()))
+        except Exception as e:
+            health_inbox.put(("err", repr(e)))
+
+    def run_health(note="正在自检…"):
+        health_status.set(note)
+        threading.Thread(target=health_work, daemon=True).start()
+
+    def show_health(rows):
+        htable.delete(*htable.get_children())
+        bad = 0
+        for r in rows:
+            tags = (r["level"],) if r["level"] in ("bad", "warn") else ()
+            bad += r["level"] == "bad"
+            htable.insert("", "end", values=(r["item"], r["state"], r["why"]), tags=tags)
+        health_status.set("自检通过，三个应用都能连上。" if bad == 0 else "自检发现 %d 个问题，看红色的行。" % bad)
+
+    def health_pump():
+        try:
+            kind, payload = health_inbox.get_nowait()
+        except queue.Empty:
+            root.after(150, health_pump)
+            return
+        if kind == "err":
+            payload = [{"level": "bad", "item": "自检", "state": "没能完成", "why": payload}]
+        if any(r["level"] == "bad" for r in payload):
+            health_box.pack(fill="both", expand=True, padx=12, pady=(0, 6))
+        show_health(payload)
+        root.after(150, health_pump)
+
+    def health_after_action():
+        """加入 / 卸载之后 Orca 会重启，等它回来再自动复查；最多盯 3 分钟，可随时手动重跑。"""
+        run_health("操作已开始，Orca 重启期间先自检一次，之后自动复查…")
+
+        def loop():
+            end = time.time() + 180
+            while True:
+                try:
+                    rows = health_summary()
+                except Exception:
+                    return
+                health_inbox.put(("ok", rows))
+                if not any(r["level"] == "bad" for r in rows) or time.time() >= end:
+                    return
+                time.sleep(8)
+
+        threading.Thread(target=loop, daemon=True).start()
+
+    def toggle_adv():
+        if adv.winfo_ismapped():
+            adv.pack_forget()
+            adv_btn.configure(text="添加其他程序…")
+        else:
+            adv.pack(fill="x", before=table)
+            adv_btn.configure(text="收起「其他程序」")
 
     def open_clone_dialog():
         """豆包分身：只负责复制出一个独立实例，其它（加智能体、设置）不在这里做。"""
@@ -580,97 +765,6 @@ def run_gui():
         btn.grid(row=2, column=0, pady=(10, 0), sticky="w")
         ttk.Button(frm, text="关闭", command=dlg.destroy).grid(row=2, column=1, pady=(10, 0), sticky="w")
 
-    columns = ("name", "state", "note")
-    table = ttk.Treeview(root, columns=columns, show="headings", selectmode="browse", height=4)
-    for col, text, width in (("name", "智能体", 230), ("state", "状态", 120), ("note", "说明", 640)):
-        table.heading(col, text=text)
-        table.column(col, width=width, anchor="w")
-    table.pack(fill="both", expand=True, padx=12)
-
-    # 体检面板：加入 / 卸载之后自动填，也可以随时点「体检」重跑（只读）
-    health_box = ttk.LabelFrame(root, text="体检（只读，不改任何状态）", padding=(8, 4, 8, 6))
-    health_box.pack(fill="x", padx=12, pady=(8, 0))
-    # 体检默认隐藏（对日常使用没价值）：需要时设 ORCA_ADDER_HEALTH=1 再打开
-    if os.environ.get("ORCA_ADDER_HEALTH") != "1":
-        health_box.pack_forget()
-    hbar = ttk.Frame(health_box)
-    hbar.pack(fill="x")
-    health_status = tk.StringVar(value="还没体检。")
-    ttk.Label(hbar, textvariable=health_status).pack(side="left")
-    hwrap = ttk.Frame(health_box)
-    hwrap.pack(fill="both", expand=True, pady=(4, 0))
-    hcols = ("item", "state", "why")
-    htable = ttk.Treeview(hwrap, columns=hcols, show="headings", height=6, selectmode="none")
-    for col, text, width in (("item", "项目", 180), ("state", "结果", 190), ("why", "说明", 620)):
-        htable.heading(col, text=text)
-        htable.column(col, width=width, anchor="w")
-    htable.tag_configure("bad", foreground="#c00000")
-    htable.tag_configure("warn", foreground="#a05a00")
-    hsb = ttk.Scrollbar(hwrap, orient="vertical", command=htable.yview)
-    htable.configure(yscrollcommand=hsb.set)
-    htable.pack(side="left", fill="both", expand=True)
-    hsb.pack(side="right", fill="y")
-
-    bottom = ttk.Frame(root, padding=(12, 6, 12, 12))
-    bottom.pack(fill="x")
-    status = tk.StringVar(value="点「扫描」开始。")
-    ttk.Label(bottom, textvariable=status).pack(side="left")
-
-    health_inbox = queue.Queue()
-
-    def health_work():
-        try:
-            health_inbox.put(("ok", health_rows()))
-        except Exception as e:
-            health_inbox.put(("err", repr(e)))
-
-    def run_health(note=None):
-        health_status.set(note or "正在体检…（只读，逐项查端口 / 窗口锁 / 桥进程 / 身份 / 日志）")
-        threading.Thread(target=health_work, daemon=True).start()
-
-    def health_pump():
-        try:
-            kind, payload = health_inbox.get_nowait()
-        except queue.Empty:
-            root.after(150, health_pump)
-            return
-        htable.delete(*htable.get_children())
-        if kind == "err":
-            htable.insert("", "end", values=("体检出错", "失败", payload), tags=("bad",))
-            health_status.set("体检出错：%s" % payload)
-        else:
-            bad = 0
-            for r in payload:
-                tags = ()
-                if r["level"] == "bad":
-                    tags = ("bad",)
-                    bad += 1
-                elif r["level"] == "warn":
-                    tags = ("warn",)
-                htable.insert("", "end", values=(r["item"], r["state"], r["why"]), tags=tags)
-            health_status.set("体检完成：全部正常。" if bad == 0 else "体检完成：%d 项需要处理（红色）。" % bad)
-        root.after(150, health_pump)
-
-    def health_after_action():
-        """加入 / 卸载之后 Orca 会重启，等它回来再自动体检；最多盯 3 分钟，可随时手动重跑。"""
-        run_health("操作已开始，Orca 重启期间先体检一次，之后自动复查…")
-
-        def loop():
-            end = time.time() + 180
-            while True:
-                try:
-                    rows = health_rows()
-                except Exception:
-                    return
-                health_inbox.put(("ok", rows))
-                if any(r["level"] == "bad" for r in rows) is False or time.time() >= end:
-                    return
-                time.sleep(8)
-
-        threading.Thread(target=loop, daemon=True).start()
-
-    health_pump()
-
     def open_restore():
         """列出每次操作之前留下的备份，选一个就把 Orca 还原成那时的状态。"""
         import backups
@@ -684,7 +778,7 @@ def run_gui():
         win.geometry("760x320")
         ttk.Label(win, padding=(12, 12, 12, 6),
                   text="每一次「加入」「卸载」之前的 Orca 都留了一份。选中一份，Orca 会还原成那时的状态。").pack(fill="x")
-        lb = tk.Listbox(win, font=("Microsoft YaHei UI", 10), activestyle="none")
+        lb = tk.Listbox(win, font=font, activestyle="none")
         lb.pack(fill="both", expand=True, padx=12)
         for r in rows:
             lb.insert("end", "%s    %s" % (r["when"], r["label"] or "（旧备份，没记录是哪次操作）"))
@@ -726,17 +820,29 @@ def run_gui():
             ok, msg = run_orca_tool("回到原版 Orca", "backups.py", ["--restore-original"])
             status.set(msg or "已在新的命令行窗口中开始，完成后点「重新扫描」。")
 
-        bar = ttk.Frame(win, padding=(12, 6, 12, 12))
-        bar.pack(fill="x")
-        ttk.Button(bar, text="回到原版 Orca（全部去掉）", command=back_to_original).pack(side="left")
-        ttk.Button(bar, text="复原到选中的状态", command=go).pack(side="right")
-        ttk.Button(bar, text="关闭", command=win.destroy).pack(side="right", padx=8)
+        bar2 = ttk.Frame(win, padding=(12, 6, 12, 12))
+        bar2.pack(fill="x")
+        ttk.Button(bar2, text="回到原版 Orca（全部去掉）", command=back_to_original).pack(side="left")
+        ttk.Button(bar2, text="复原到选中的状态", command=go).pack(side="right")
+        ttk.Button(bar2, text="关闭", command=win.destroy).pack(side="right", padx=8)
+
+    rows_by_id = {}
+
+    def selected_row():
+        sel = table.selection()
+        return rows_by_id.get(sel[0]) if sel else None
+
+    def refresh_action(event=None):
+        row = selected_row()
+        if not row or not row.get("action"):
+            action_btn.configure(state="disabled", text="加入 / 卸载")
+        elif row["action"] == "add":
+            action_btn.configure(state="normal", text="加入")
+        else:
+            action_btn.configure(state="normal", text="卸载")
 
     def act():
-        sel = table.selection()
-        if not sel:
-            return
-        row = table.item(sel[0])["values"] and rows_by_id.get(sel[0])
+        row = selected_row()
         if not row:
             return
         if row["action"] == "uninstall":
@@ -754,30 +860,51 @@ def run_gui():
                                        "将把「%s」加入 Orca 的智能体下拉框。\n\n会先备份，过程中 Orca 会自动重启；"
                                        "任何一步出错都会自动还原。%s\n\n是否继续？" % (row["name"], how), parent=root):
                 return
+        else:
+            return
         ok, msg = do_action(row)
         status.set(msg or "已在新的命令行窗口中开始，完成后点「重新扫描」。")
         if ok:
             health_after_action()
 
-    action_btn = ttk.Button(bottom, text="加入 / 卸载", command=act, state="disabled")
+    # 底部按钮：右边是常用的三个，左边是不常用的
+    action_btn = ttk.Button(bar, text="加入 / 卸载", command=act, state="disabled")
     action_btn.pack(side="right")
-    ttk.Button(bottom, text="复原…", command=open_restore).pack(side="left", padx=(12, 0))
+    ttk.Button(bar, text="自检", command=lambda: (health_box.pack(fill="both", expand=True, padx=12, pady=(0, 6)), run_health())).pack(side="right", padx=8)
+    ttk.Button(bar, text="重新扫描", command=lambda: run_scan()).pack(side="right")
+    ttk.Button(bar, text="说明", command=lambda: messagebox.showinfo("这个工具怎么用", HELP_TEXT, parent=root)).pack(side="left")
+    adv_btn = ttk.Button(bar, text="添加其他程序…", command=toggle_adv)
+    adv_btn.pack(side="left", padx=(0, 8))
+    ttk.Button(bar, text="豆包分身", command=open_clone_dialog).pack(side="left", padx=8)
+    ttk.Button(bar, text="复原…", command=open_restore).pack(side="left")
 
-    rows_by_id = {}
+    table.bind("<<TreeviewSelect>>", refresh_action)
+    table.bind("<Double-1>", lambda e: act())
+
+    # 状态一栏的说法：给不懂内部细节的人看
+    def shown_state(state):
+        s = str(state)
+        if s.startswith("已在 Orca 里"):
+            return "已在 Orca 里，可以直接用", "ok"
+        if s == "已就绪":
+            return "已就绪", "ok"
+        if s.startswith("不在") or s.startswith("支持 ACP"):
+            return "还没加入，选中后点「加入」", "off"
+        return "没装好", "bad"
+
     # 扫描在后台线程跑，结果放进队列，由窗口这边定时取（Tk 的界面只能由主线程操作）。
     inbox = queue.Queue()
 
     def run_scan():
-        status.set("正在扫描…")
+        status.set("正在查看这几个应用的状态…")
+        action_btn.configure(state="disabled")
         path = entry.get().strip().strip('"')
-        args = DEFAULT_ARGS          # 启动参数固定用默认值，窗口里不再让用户填
-        label = label_entry.get().strip()
-        threading.Thread(target=work, args=(path, args, label), daemon=True).start()
+        threading.Thread(target=work, args=(path or None, DEFAULT_ARGS, label_entry.get().strip()), daemon=True).start()
 
     def work(path, args, label):
         try:
-            inbox.put(scan_all(path or None, args, label))
-        except Exception as e:  # 出错也要让窗口知道，不能一直停在「正在扫描」
+            inbox.put(scan_all(path, args, label))
+        except Exception as e:  # 出错也要让窗口知道，不能一直停在「正在查看」
             inbox.put([_row("error", "扫描出错", "失败", repr(e))])
 
     def pump():
@@ -789,19 +916,44 @@ def run_gui():
     def show(rows):
         table.delete(*table.get_children())
         rows_by_id.clear()
+        added = missing = notin = 0
         for r in rows:
-            rows_by_id[table.insert("", "end", values=(r["name"], r["state"], r["note"]))] = r
-        n_ok = sum(1 for r in rows if r["state"] in ("已就绪", "已在 Orca 里"))
-        status.set("共 %d 项，已可用 %d 项。选中一项后可执行右侧按钮。" % (len(rows), n_ok))
-        action_btn.configure(state="normal" if any(r["action"] for r in rows) else "disabled")
+            text, tag = shown_state(r["state"])
+            note = str(r["note"])
+            if tag == "ok" and str(r["state"]).startswith("已在"):
+                note = "新建机器人时，可以在智能体下拉框里选「%s」。" % r["name"]
+                added += 1
+            elif tag == "ok":
+                added += 1
+            elif tag == "off":
+                notin += 1
+            else:
+                missing += 1
+            rows_by_id[table.insert("", "end", values=(r["name"], text, note), tags=(tag,))] = r
+        if missing:
+            status.set("有 %d 项没装好：重新运行一次 install.cmd，再点「重新扫描」。" % missing)
+        elif notin:
+            status.set("已加入 %d 个，还有 %d 个没加入：选中没加入的那一行，点「加入」。" % (added, notin))
+        elif added and added == len(rows):
+            status.set("%d 个应用都已在 Orca 里，可以直接新建机器人使用。" % added)
+        else:
+            status.set("共 %d 项" % len(rows))
+        kids = table.get_children()
+        if kids:
+            # 默认选中第一个需要处理的；都处理好了就选中第一行
+            first = next((k for k in kids if rows_by_id[k].get("action") == "add"), kids[0])
+            table.selection_set(first)
+        refresh_action()
 
-    ttk.Button(top, text="扫描", command=run_scan).grid(row=0, column=5, padx=(8, 0))
-    ttk.Button(bottom, text="体检（只读）", command=lambda: run_health()).pack(side="right", padx=8)
-    ttk.Button(bottom, text="重新扫描", command=run_scan).pack(side="right", padx=8)
     entry.bind("<Return>", lambda e: run_scan())
     pump()
+    health_pump()
+    # 调试时可以设环境变量 ORCA_ADDER_HEALTH=1，让自检面板一打开就展开
+    if os.environ.get("ORCA_ADDER_HEALTH") == "1":
+        health_box.pack(fill="both", expand=True, padx=12, pady=(0, 6))
     run_scan()
-    run_health("打开工具先体检一次（只读）；「加入 / 卸载」之后会自动再体检。")
+    # 打开时悄悄自检一次：没问题就不打扰，有问题才把自检面板展开
+    run_health("正在自检…")
     root.mainloop()
 
 
@@ -809,7 +961,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--scan", nargs="?", const="", help="不开窗口，只扫描")
     ap.add_argument("--health", nargs="?", const=str(HEALTH_MINUTES), type=int,
-                    help="不开窗口，只体检（只读）；可跟分钟数，默认 10")
+                    help="不开窗口，只自检（只读）；可跟分钟数，默认 10")
+    ap.add_argument("--detail", action="store_true", help="配合 --health：输出排障用的明细")
     ap.add_argument("--gui", action="store_true", help="打开窗口（默认）")
     a = ap.parse_args()
     if a.health is not None:
@@ -817,7 +970,7 @@ def main():
             sys.stdout.reconfigure(encoding="utf-8")
         except Exception:
             pass
-        rows = health_rows(a.health or HEALTH_MINUTES)
+        rows = health_rows(a.health or HEALTH_MINUTES) if a.detail else health_summary(minutes=a.health or HEALTH_MINUTES)
         for r in rows:
             log("%-4s %-22s %-16s %s" % (r["level"].upper(), r["item"], r["state"], r["why"]))
         return 0 if all(r["level"] != "bad" for r in rows) else 1

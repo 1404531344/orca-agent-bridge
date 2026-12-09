@@ -53,6 +53,7 @@ foreach ($t in $tasks) {
     $tr = '"' + $t.Exe + '" ' + $t.Args
     $out = schtasks /Create /TN $t.Name /SC MINUTE /MO $t.Min /TR $tr /F 2>&1
     if ($LASTEXITCODE -eq 0) { "OK      " + $t.Name + "  (每 " + $t.Min + " 分钟)" }
+    elseif (($out -join ' ') -match 'denied|拒绝访问') { "SKIP    " + $t.Name + " : 已有同名任务，当前权限改不了，保持原样" }
     else { "FAIL    " + $t.Name + " : " + ($out -join ' ') }
 }
 
