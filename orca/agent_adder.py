@@ -2,7 +2,7 @@
 """agent_adder.py —「orca智能体增加」桌面工具。
 
 双击桌面上的「orca智能体增加」：表格里是豆包、WorkBuddy、千问办公三项，显示各自在不在 Orca 里。
-要加别的程序，点「添加其他程序…」填路径再扫描。
+要加别的程序，点「添加其他程序…」填路径再扫描；「创建豆包分身…」也在里面。
 列表里只列 Orca 原本没有的智能体；Orca 自带的（Claude、Codex、DeepSeek 等）不列。
 
   * 豆包 / WorkBuddy / 千问办公：检查桥接是否就绪；不在 Orca 下拉框里时可以一键加入。
@@ -693,6 +693,7 @@ HELP_TEXT = (
     "• 显示「还没加入」：选中它，点右下角「加入」。过程中 Orca 会自动重启，等它回来即可。\n"
     "• 想去掉某个：选中它，点「卸载」。\n"
     "• 「自检」：检查这三个应用能不能连上。有问题的行是红色的，按那一行的说明处理。\n"
+    "• 想加别的程序，或者想再复制出一个独立的豆包（分身）：点左下角「添加其他程序…」。\n"
     "• 想反悔：「复原…」可以把 Orca 还原到上一次操作之前的状态。\n\n"
     "每次加入或卸载之前都会自动备份，机器人和聊天记录不受影响。"
 )
@@ -749,6 +750,12 @@ def run_gui():
             entry.insert(0, chosen)
 
     ttk.Button(adv, text="浏览…", command=browse).grid(row=0, column=2, padx=(8, 0))
+    # 豆包分身也归在这里：它不属于上面固定的三个应用，用到的人不多
+    ttk.Separator(adv).grid(row=2, column=0, columnspan=3, sticky="ew", pady=(12, 10))
+    # 写成 lambda 是因为这个函数在后面才定义，建按钮时还取不到它
+    ttk.Button(adv, text="创建豆包分身…", command=lambda: open_clone_dialog()).grid(row=3, column=0, sticky="w")
+    ttk.Label(adv, text="复制出一个独立的豆包，可以登录另一个账号，单独和 Orca 对话。").grid(
+        row=3, column=1, columnspan=2, padx=(8, 0), sticky="w")
 
     table = ttk.Treeview(root, columns=("name", "state", "note"), show="headings", selectmode="browse", height=3)
     for col, text, width in (("name", "应用", 140), ("state", "状态", 250), ("note", "说明", 500)):
@@ -1019,7 +1026,6 @@ def run_gui():
     ttk.Button(bar, text="说明", command=lambda: messagebox.showinfo("这个工具怎么用", HELP_TEXT, parent=root)).pack(side="left")
     adv_btn = ttk.Button(bar, text="添加其他程序…", command=toggle_adv)
     adv_btn.pack(side="left", padx=(0, 8))
-    ttk.Button(bar, text="豆包分身", command=open_clone_dialog).pack(side="left", padx=8)
     ttk.Button(bar, text="复原…", command=open_restore).pack(side="left")
 
     table.bind("<<TreeviewSelect>>", refresh_action)
