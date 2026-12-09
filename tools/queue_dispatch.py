@@ -21,7 +21,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 QUEUE = os.environ.get("QUEUE_FILE", r"D:\WorkBuddy\2026-12-04-03-20-16\reports\待派队列.md")
-ORCA = os.environ.get("ORCA_CLI", r"C:\Users\fz\AppData\Local\Programs\orca\resources\bin\orca.exe")
+ORCA = os.environ.get("ORCA_CLI") or os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs", "orca", "resources", "bin", "orca.exe")
 SEND = os.path.join(HERE, "orca_send.py")
 LOG = os.path.join(HERE, "dispatch.log")
 TAIL = (

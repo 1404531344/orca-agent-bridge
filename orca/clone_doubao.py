@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """豆包分身创建器 —— 选个目录、点确定，就多出一个独立账号的豆包窗口。
 
 做了什么：
@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import shutil
 import json
+import glob
 import socket
 import sys
 import time
@@ -22,7 +23,17 @@ import time
 DOUBAO_EXE = r"D:\doubao\app\Doubao.exe"
 BRIDGE_SRC = r"D:\Tools\db\v2"
 BRIDGE_FILES = ("dbask.py", "doubao_acp.py", "dom.json", "keywords.json",
-                "labels.json", "replace.json", "mode.txt")
+                "labels.json", "replace.json", "mode.txt")
+
+def _deploy_tool(name):
+    """1.4.290 那套登记脚本在部署目录里是平铺的；在仓库里看时位于 orca/v14290。"""
+    root = os.environ.get("ORCA_BRIDGE_DEPLOY_ROOT", r"D:\Tools")
+    for p in (os.path.join(root, "orca", name),
+              os.path.join(os.path.dirname(os.path.abspath(__file__)), "v14290", name)):
+        if os.path.exists(p):
+            return p
+    return ""
+
 def _desktop_dir() -> str:
     """桌面可能被重定向（OneDrive 的「桌面」），要按注册表取真实路径。"""
     try:
@@ -133,9 +144,10 @@ def register_agent(agent_id: str, label: str, bridge_dir: str, log=print, dry: b
     if not os.path.exists(acp):
         log("没有桥，无法注册（跳过）")
         return False
-    py = sys.executable if sys.executable.lower().endswith("python.exe") else r"C:\Users\fz\AppData\Local\Programs\Python\Python312\python.exe"
-    node = r"C:\Users\fz\.workbuddy\binaries\node\versions\22.23.4-6\node.exe"
-    add = r"D:\Tools\orca\add_agent.py"
+    py = os.path.join(os.path.dirname(sys.executable or "python"), "python.exe")  # 不用 pythonw，要看输出
+    node = os.environ.get("WB_NODE") or sorted(glob.glob(os.path.expandvars(
+        r"%USERPROFILE%\.workbuddy\binaries\node\versions\*\node.exe")) or ["node"])[-1]
+    add = _deploy_tool("add_agent.py")
     if not os.path.exists(add):
         log("找不到 add_agent.py，跳过注册")
         return False
@@ -322,7 +334,7 @@ def _uninstall_agent(agent_id: str, log=print) -> None:
     """从 Orca 智能体名单里删掉（改 app.asar，要管理员，会重启 Orca）。"""
     import subprocess
     import tempfile
-    tool = r"D:\Tools\orca\uninstall_agent.py"
+    tool = _deploy_tool("uninstall_agent.py")
     if not os.path.exists(tool):
         log("找不到 uninstall_agent.py，跳过（Orca 里可能残留这个智能体）")
         return

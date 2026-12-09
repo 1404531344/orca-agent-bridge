@@ -2,6 +2,7 @@
 """test_wb_local.py — 像 Orca 一样用 stdio 驱动 wb_acp.py 的本地 CDP 模式。"""
 import json
 import os
+import tempfile
 import subprocess
 import sys
 import threading
@@ -68,7 +69,7 @@ def main():
     send({"jsonrpc": "2.0", "id": "init", "method": "initialize",
           "params": {"protocolVersion": 1, "clientCapabilities": {}}})
     send({"jsonrpc": "2.0", "id": "new", "method": "session/new",
-          "params": {"cwd": r"D:\doubaoWork", "mcpServers": []}})
+          "params": {"cwd": os.path.join(tempfile.gettempdir(), "wb-local-test"), "mcpServers": []}})
     time.sleep(3)
     if not sid_holder["sid"]:
         print("没有拿到 sessionId")
