@@ -522,8 +522,9 @@ START_HINT = {
 IDLE_OK = {"千问办公"}
 
 
-def health_summary(rows=None, minutes=HEALTH_MINUTES):
-    """把明细压成大白话：{level, item, state, why}，level = ok / warn / bad。只读。"""
+def health_summary(rows=None, minutes=HEALTH_MINUTES, ops=False):
+    """把明细压成大白话：{level, item, state, why}，level = ok / warn / bad。只读。
+    ops=True 时再带上整体运转的三项检查（定时任务、两个桥抢窗口、活堆着没人管）。"""
     rows = rows if rows is not None else health_rows(minutes)
     out = []
 
@@ -556,10 +557,132 @@ def health_summary(rows=None, minutes=HEALTH_MINUTES):
                 add("bad", "%s：日志" % name, lg["state"], "最近有程序报错，最后一行：" + last[-110:])
             else:
                 add("warn", "%s：日志" % name, lg["state"], "最后一行：" + last[-110:])
+    if ops:
+        out.extend(ops_rows())
     bad = sum(1 for r in out if r["level"] == "bad")
-    add("ok" if bad == 0 else "bad", "结论", "自检通过" if bad == 0 else "有 %d 项需要处理" % bad,
-        "" if bad == 0 else "看红色那一行的说明")
+    warn = sum(1 for r in out if r["level"] == "warn")
+    if bad:
+        add("bad", "结论", "有 %d 项需要处理" % bad, "看红色那一行的说明")
+    elif warn:
+        add("ok", "结论", "自检通过，另有 %d 项提醒" % warn, "提醒是橙色的行，暂时不影响使用")
+    else:
+        add("ok", "结论", "自检通过", "")
     return out
+
+
+# ---------------------------------------------------------------- 整体运转的三项检查（只读）
+# 原来由「自检.cmd」负责，现在并进工具里的「自检」：定时任务、两个桥抢窗口、活堆着没人管。
+# 全部只读：不登记任务、不结束进程、不写任何文件。
+
+# 会定时做事的计划任务。这台电脑上没有这些任务时就整项跳过。
+TASKS = ("Cave2-Watchdog", "Cave2-ServerKeepalive", "Cave2-StallJudge", "Cave2-QueueDispatch", "OrcaBotPersona")
+# 桥连应用窗口用的调试端口（豆包分身用 9227）
+DUP_PORTS = (9222, 9225, 9227)
+
+
+def _run_hidden(argv, timeout):
+    """在后台跑一个命令并取回输出，不弹黑色窗口。返回 (输出文字, 错误说明)。"""
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    try:
+        r = subprocess.run(argv, capture_output=True, timeout=timeout, env=env, creationflags=NO_WINDOW)
+    except Exception as e:  # noqa: BLE001
+        return None, repr(e)[:80]
+    return (r.stdout or b"").decode("utf-8", "replace"), ""
+
+
+def task_rows():
+    """定时任务有没有在正常跑。返回行列表；这台电脑没有这些任务时返回空列表。"""
+    import csv
+    try:
+        r = subprocess.run(["schtasks", "/Query", "/FO", "CSV", "/V"], capture_output=True, timeout=90,
+                           creationflags=NO_WINDOW)
+    except Exception as e:  # noqa: BLE001
+        return [{"level": "warn", "item": "定时任务", "state": "没能检查", "why": repr(e)[:80]}]
+    text = (r.stdout or b"").decode("mbcs", "replace")
+    seen, bad = 0, []
+    for row in csv.reader(text.splitlines()):
+        # /V 的列顺序在各语言的系统里都一样：1 任务名（形如 \Cave2-Watchdog）、3 状态、6 上次运行结果
+        if len(row) < 7 or row[1].lstrip("\\") not in TASKS:
+            continue
+        name = row[1].lstrip("\\")
+        status, result = row[3].strip(), row[6].strip()
+        if "Disabled" in status or "禁用" in status:
+            continue                      # 停用的任务是主人有意关的，不算问题
+        seen += 1
+        if result not in ("0", "267009"):   # 267009：此刻正在运行
+            bad.append("%s 上次运行没有成功（代码 %s）" % (name, result))
+    if not seen:
+        return []
+    if bad:
+        return [{"level": "bad", "item": "定时任务", "state": "有 %d 个没在正常跑" % len(bad), "why": "；".join(bad)[:150]}]
+    return [{"level": "ok", "item": "定时任务", "state": "都在正常跑（%d 个）" % seen, "why": ""}]
+
+
+def stall_rows():
+    """有没有活堆着没人管。借用停摆判定脚本的演练模式，它只读、不发通知。"""
+    base = os.path.dirname(HERE)
+    script = next((p for p in (os.environ.get("STALL_JUDGE"),
+                               os.path.join(base, "orca-env", "stall_judge.py"),
+                               os.path.join(base, "tools", "stall_judge.py")) if p and os.path.exists(p)), None)
+    if not script:
+        return []
+    out, err = _run_hidden([sys.executable.replace("pythonw.exe", "python.exe"), script, "--dry-run"], 180)
+    if out is None:
+        return [{"level": "warn", "item": "活有没有堆着", "state": "没能检查", "why": err}]
+    alerts = [ln[20:].strip() for ln in out.splitlines() if ln.strip() and "OK" not in ln]
+    if alerts:
+        return [{"level": "warn", "item": "活有没有堆着", "state": "有 %d 条提醒" % len(alerts),
+                 "why": "；".join(alerts)[:150]}]
+    return [{"level": "ok", "item": "活有没有堆着", "state": "没有", "why": ""}]
+
+
+def dup_bridge_rows():
+    """有没有两个桥同时连着同一个应用窗口（会互相抢窗口、丢消息）。"""
+    try:
+        import psutil
+    except ImportError:
+        return []
+    groups, unknown = {}, 0
+    for p in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            argv = p.info.get("cmdline") or []
+            scripts = [os.path.basename(a) for a in argv if str(a).lower().endswith("_acp.py")]
+            if not scripts:
+                continue
+            port = None
+            try:
+                for c in p.net_connections(kind="tcp4"):
+                    if c.raddr and c.raddr.port in DUP_PORTS:
+                        port = c.raddr.port
+                        break
+            except Exception:  # noqa: BLE001
+                unknown += 1
+            groups.setdefault((scripts[0], port), []).append(p.info["pid"])
+        except Exception:  # noqa: BLE001
+            continue
+    if not groups:
+        return []
+    if unknown:
+        # 读不到端口时不猜：豆包分身本来就有两个同名桥，按脚本名分组会误报
+        return []
+    dups = [(k, v) for k, v in groups.items() if len(v) > 1]
+    if dups:
+        k, v = dups[0]
+        return [{"level": "bad", "item": "两个桥抢窗口", "state": "有 %d 个桥连着同一个窗口" % len(v),
+                 "why": "「%s」有多个进程（端口 %s），会互相抢窗口、丢消息。运行 tools\\bridge_doctor.ps1 -Fix 可清掉多余的" % (k[0], k[1])}]
+    return [{"level": "ok", "item": "两个桥抢窗口", "state": "没有", "why": ""}]
+
+
+def ops_rows():
+    """整体运转的三项检查，合成一个函数；任何一项自己出错都只记成一条提醒，不影响其余。"""
+    rows = []
+    for fn in (task_rows, stall_rows, dup_bridge_rows):
+        try:
+            rows.extend(fn())
+        except Exception as e:  # noqa: BLE001
+            rows.append({"level": "warn", "item": "整体运转", "state": "有一项没能检查", "why": repr(e)[:80]})
+    return rows
 
 
 # ---------------------------------------------------------------- 窗口
@@ -662,7 +785,7 @@ def run_gui():
 
     def health_work():
         try:
-            health_inbox.put(("ok", health_summary()))
+            health_inbox.put(("ok", health_summary(ops=True)))
         except Exception as e:
             health_inbox.put(("err", repr(e)))
 
@@ -677,7 +800,8 @@ def run_gui():
             tags = (r["level"],) if r["level"] in ("bad", "warn") else ()
             bad += r["level"] == "bad"
             htable.insert("", "end", values=(r["item"], r["state"], r["why"]), tags=tags)
-        health_status.set("自检通过，三个应用都能连上。" if bad == 0 else "自检发现 %d 个问题，看红色的行。" % bad)
+        final = next((r for r in rows if r["item"] == "结论"), None)
+        health_status.set(("自检发现 %d 个问题，看红色的行。" % bad) if bad else (final["state"] + "。") if final else "自检完成。")
 
     def health_pump():
         try:
@@ -700,7 +824,7 @@ def run_gui():
             end = time.time() + 180
             while True:
                 try:
-                    rows = health_summary()
+                    rows = health_summary(ops=False)
                 except Exception:
                     return
                 health_inbox.put(("ok", rows))
@@ -983,6 +1107,7 @@ def main():
     ap.add_argument("--health", nargs="?", const=str(HEALTH_MINUTES), type=int,
                     help="不开窗口，只自检（只读）；可跟分钟数，默认 10")
     ap.add_argument("--detail", action="store_true", help="配合 --health：输出排障用的明细")
+    ap.add_argument("--ops", action="store_true", help="配合 --health：再带上整体运转的三项检查")
     ap.add_argument("--gui", action="store_true", help="打开窗口（默认）")
     a = ap.parse_args()
     if a.health is not None:
@@ -990,7 +1115,8 @@ def main():
             sys.stdout.reconfigure(encoding="utf-8")
         except Exception:
             pass
-        rows = health_rows(a.health or HEALTH_MINUTES) if a.detail else health_summary(minutes=a.health or HEALTH_MINUTES)
+        rows = (health_rows(a.health or HEALTH_MINUTES) if a.detail
+                else health_summary(minutes=a.health or HEALTH_MINUTES, ops=a.ops))
         for r in rows:
             log("%-4s %-22s %-16s %s" % (r["level"].upper(), r["item"], r["state"], r["why"]))
         return 0 if all(r["level"] != "bad" for r in rows) else 1
