@@ -864,10 +864,7 @@ def run_gui():
         ttk.Entry(frm, textvariable=name_var, width=28).grid(row=0, column=1, padx=8, sticky="w")
 
         ttk.Label(frm, text="目录").grid(row=1, column=0, sticky="w", pady=(6, 0))
-        base, n = "D:\\Doubao_分身", 2
-        while os.path.isdir("%s%d" % (base, n)):
-            n += 1
-        dir_var = tk.StringVar(value="%s%d" % (base, n))
+        dir_var = tk.StringVar(value=cd.default_clone_dir())
         ttk.Entry(frm, textvariable=dir_var, width=42).grid(row=1, column=1, padx=8, pady=(6, 0), sticky="w")
 
         log_box = tk.Text(frm, height=10, width=66, wrap="word")

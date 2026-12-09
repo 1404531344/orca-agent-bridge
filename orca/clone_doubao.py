@@ -20,14 +20,70 @@ import socket
 import sys
 import time
 
-DOUBAO_EXE = r"D:\doubao\app\Doubao.exe"
-BRIDGE_SRC = r"D:\Tools\db\v2"
-BRIDGE_FILES = ("dbask.py", "doubao_acp.py", "dom.json", "keywords.json",
-                "labels.json", "replace.json", "mode.txt")
+BRIDGE_FILES = ("dbask.py", "dom.json", "keywords.json",
+                "labels.json", "replace.json", "mode.txt")
+
+
+def _deploy_root() -> str:
+    """部署目录：环境变量优先；否则按「本文件在部署目录的 orca 子目录里」往上取一层。
+    仓库里看时就是仓库根目录。不写死盘符，换电脑、换盘都不用改。"""
+    return os.environ.get("ORCA_BRIDGE_DEPLOY_ROOT") or \
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _db2_dir() -> str:
+    """分身的登记表和图标放在这里（和 install.ps1 部署出来的目录一致）。"""
+    return os.path.join(_deploy_root(), "db2")
+
+
+def _find_file(name: str, *dirs: str) -> str:
+    """在几个候选目录里找文件，找不到返回空串。"""
+    for d in dirs:
+        p = os.path.join(d, name)
+        if os.path.exists(p):
+            return p
+    return ""
+
+
+def doubao_exe() -> str:
+    """豆包主程序在哪：环境变量 → 正在运行的豆包 → 常见安装位置 → 最后才是作者电脑上的位置。"""
+    exe = os.environ.get("DOUBAO_EXE")
+    if exe and os.path.exists(exe):
+        return exe
+    import subprocess
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             "Get-CimInstance Win32_Process -Filter \"Name='Doubao.exe'\" | "
+             "Where-Object { $_.ExecutablePath -and $_.ExecutablePath -notmatch 'node_modules|\\\\npm\\\\' } | "
+             "Select-Object -First 1 -ExpandProperty ExecutablePath"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            encoding="utf-8", errors="replace", timeout=25).stdout.strip()
+        if out and os.path.exists(out):
+            return out
+    except Exception:
+        pass
+    local = os.environ.get("LOCALAPPDATA") or ""
+    found = _find_file("Doubao.exe",
+                       os.path.join(local, "Programs", "doubao"),
+                       os.path.join(local, "Programs", "doubao", "app"),
+                       r"D:\doubao\app",
+                       os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Doubao"),
+                       os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "doubao", "app"))
+    return found or r"D:\doubao\app\Doubao.exe"
+
+
+def default_clone_dir() -> str:
+    """新分身默认放哪：部署目录下的 doubao-clones/豆包分身N，N 取第一个没用过的（从 2 起）。"""
+    base = os.path.join(_deploy_root(), "doubao-clones")
+    n = 2
+    while os.path.isdir(os.path.join(base, "豆包分身%d" % n)):
+        n += 1
+    return os.path.join(base, "豆包分身%d" % n)
 
 def _deploy_tool(name):
     """1.4.290 那套登记脚本在部署目录里是平铺的；在仓库里看时位于 orca/v14290。"""
-    root = os.environ.get("ORCA_BRIDGE_DEPLOY_ROOT", r"D:\Tools")
+    root = _deploy_root()
     for p in (os.path.join(root, "orca", name),
               os.path.join(os.path.dirname(os.path.abspath(__file__)), "v14290", name)):
         if os.path.exists(p):
@@ -104,8 +160,9 @@ def create_shortcut(lnk_path: str, target: str, args: str, workdir: str, desc: s
         except Exception:
             pass
 
-def make_badge_icon(agent_id: str, base_png: str = r"D:\Tools\db2\doubao-icon.png") -> str:
+def make_badge_icon(agent_id: str, base_png: str = "") -> str:
     """给分身做一张带序号的图标（右下角小圆点 + 数字），多个分身一眼能分清。"""
+    base_png = base_png or os.path.join(_db2_dir(), "doubao-icon.png")
     try:
         from PIL import Image, ImageDraw, ImageFont
     except Exception:
@@ -113,7 +170,7 @@ def make_badge_icon(agent_id: str, base_png: str = r"D:\Tools\db2\doubao-icon.pn
     if not os.path.exists(base_png):
         return ""
     num = "".join(ch for ch in agent_id if ch.isdigit()) or "2"
-    out = r"D:\Tools\db2\icons"
+    out = os.path.join(_db2_dir(), "icons")
     os.makedirs(out, exist_ok=True)
     dst = os.path.join(out, "doubao%s.png" % num)
     try:
@@ -157,7 +214,7 @@ def register_agent(agent_id: str, label: str, bridge_dir: str, log=print, dry: b
         "exit $LASTEXITCODE\n"
         % (node, py, add, agent_id, label, py,
            ('["%s","--acp"]' % acp.replace('"', '\\\\"')),
-           (make_badge_icon(agent_id) or r"D:\Tools\db2\doubao-icon.png"), " --dry-run" if dry else "")
+           (make_badge_icon(agent_id) or _find_file("doubao-icon.png", _db2_dir())), " --dry-run" if dry else "")
     )
     fd, tmp = tempfile.mkstemp(suffix=".ps1")
     os.close(fd)
@@ -213,8 +270,9 @@ def unique_name(name: str) -> str:
     return "%s%d" % (base, n)
 
 def create_clone(target: str, name: str = "", do_bridge: bool = True, log=print, do_register: bool = False) -> dict:
-    if not os.path.exists(DOUBAO_EXE):
-        raise RuntimeError("找不到豆包程序：%s" % DOUBAO_EXE)
+    exe = doubao_exe()
+    if not os.path.exists(exe):
+        raise RuntimeError("找不到豆包程序（找不到时可以用环境变量 DOUBAO_EXE 指定）：%s" % exe)
     target = os.path.abspath(target)
     name = (name or os.path.basename(target) or "豆包分身").strip()
     _uniq = unique_name(name)
@@ -231,10 +289,17 @@ def create_clone(target: str, name: str = "", do_bridge: bool = True, log=print,
     bridge_dir = os.path.join(target, "bridge")
     if do_bridge:
         os.makedirs(bridge_dir, exist_ok=True)
+        # 和 install.ps1 部署出来的位置一致：豆包桥本体在 doubao-agent\，取字脚本的配套文件在 db\v2\
+        root = _deploy_root()
+        acp_src = _find_file("doubao_acp.py", os.path.join(root, "doubao-agent"),
+                             os.path.join(root, "db", "v2"))
+        src_dirs = (os.path.join(root, "db", "v2"), os.path.join(root, "doubao-agent"))
         for fn in BRIDGE_FILES:
-            src = os.path.join(BRIDGE_SRC, fn)
-            if os.path.exists(src):
+            src = _find_file(fn, *src_dirs)
+            if src:
                 shutil.copy2(src, os.path.join(bridge_dir, fn))
+        if acp_src:
+            shutil.copy2(acp_src, os.path.join(bridge_dir, "doubao_acp.py"))
         dbask = os.path.join(bridge_dir, "dbask.py")
         if os.path.exists(dbask):
             patch(dbask, [
@@ -243,10 +308,15 @@ def create_clone(target: str, name: str = "", do_bridge: bool = True, log=print,
                 ('os.environ.get("DOUBAO_CDP_PORT", "9222")',
                  'os.environ.get("DOUBAO_CDP_PORT", "%d")' % port),
             ])
+            # 端口没改成功的话，这个分身的桥会去连主豆包的窗口，两个桥互相抢——宁可在这里停住
+            with open(dbask, encoding="utf-8") as fh:
+                if ('"http://127.0.0.1:%d"' % port) not in fh.read():
+                    raise RuntimeError("分身的桥没能改成独立端口（%d），已停止，避免和主豆包抢同一个窗口" % port)
         acp = os.path.join(bridge_dir, "doubao_acp.py")
         if os.path.exists(acp):
-            patch(acp, [(r'D:\Tools\db\v2\dbask.py',
-                         os.path.join(bridge_dir, "dbask.py"))])
+            # 桥里「取字脚本」的备用位置：从部署目录里的那份改成这个分身自己带的那份
+            for old in {os.path.join(root, "db", "v2", "dbask.py"), r"D:\Tools\db\v2\dbask.py"}:
+                patch(acp, [(old, os.path.join(bridge_dir, "dbask.py"))])
         log("桥已复制到：%s" % bridge_dir)
 
     # 登记到 clones.json：orca 智能体增加工具靠它认识分身（按名字扫是扫不到的）
@@ -276,14 +346,14 @@ def create_clone(target: str, name: str = "", do_bridge: bool = True, log=print,
     starter = os.path.join(target, "启动%s.bat" % name)
     with open(starter, "w", encoding="gbk") as fh:
         fh.write('@echo off\r\nstart "" "%s" --remote-debugging-port=%d '
-                 '--user-data-dir="%s"\r\n' % (DOUBAO_EXE, port, user_data))
+                 '--user-data-dir="%s"\r\n' % (exe, port, user_data))
     log("启动脚本：%s" % starter)
 
     lnk = os.path.join(DESKTOP, "%s.lnk" % name)
     try:
-        create_shortcut(lnk, DOUBAO_EXE,
+        create_shortcut(lnk, exe,
                         '--remote-debugging-port=%d --user-data-dir="%s"' % (port, user_data),
-                        os.path.dirname(DOUBAO_EXE),
+                        os.path.dirname(exe),
                         "%s（独立数据目录与端口 %d）" % (name, port))
         log("桌面快捷方式：%s" % lnk)
     except Exception as exc:
@@ -296,7 +366,7 @@ def create_clone(target: str, name: str = "", do_bridge: bool = True, log=print,
 
 def clones_path() -> str:
     """必须和「orca智能体增加」里 CLONES_JSON 指向同一个文件，否则扫描器看不到分身。"""
-    return r"D:\Tools\db2\clones.json"
+    return os.path.join(_db2_dir(), "clones.json")
 
 
 def load_clones() -> list:
@@ -413,7 +483,7 @@ def run_gui() -> int:
     tk.Entry(frm, textvariable=name_var, width=22).grid(row=0, column=1, sticky="w", padx=(8, 0))
 
     tk.Label(frm, text="存放位置").grid(row=1, column=0, sticky="w", pady=4)
-    path_var = tk.StringVar(value=r"D:\Doubao_分身2")
+    path_var = tk.StringVar(value=default_clone_dir())
     tk.Entry(frm, textvariable=path_var, width=40).grid(row=1, column=1, sticky="w", padx=(8, 0))
 
     def browse():
@@ -510,7 +580,7 @@ def run_gui() -> int:
 def main() -> int:
     if "--auto" in sys.argv:
         i = sys.argv.index("--auto")
-        target = sys.argv[i + 1] if len(sys.argv) > i + 1 else r"D:\Doubao_分身"
+        target = sys.argv[i + 1] if len(sys.argv) > i + 1 else default_clone_dir()
         info = create_clone(target)
         print(info)
         return 0
