@@ -1,6 +1,6 @@
 """qw_acp.py — 让 Orca 把「千问办公」当成原生聊天智能体（ACP over stdio）。
 
-用 CDP 直接驱动千问办公桌面版（调试端口 9224），和 WorkBuddy、豆包那条路同构：
+用 CDP 直接驱动千问办公桌面版（调试端口 9225），和 WorkBuddy、豆包那条路同构：
 Orca 的 session/prompt → 往输入框打字 + 点发送 → 等回答 → 以 agent_message_chunk 流回 Orca。
 
 本文件以 wb_acp.py 为底稿改写，结构一致；处理 Orca 请求的 orca-prompt 代码段
@@ -593,19 +593,16 @@ def read_instructions(cwd):
 
 
 def instructions_for(params):
-    """常驻设定：优先工作区里的 QWENWORK.local.md；没有就用 Orca 随会话发来的
-    sessionMeta（智能体条目声明了「可接收常驻设定」后，Orca 会这样带过来）。"""
-    instr, src = read_instructions(params.get("cwd"))
-    if not instr:
-        meta = None
-        for holder in (params.get("_meta"), params.get("sessionMeta")):
-            if isinstance(holder, dict) and isinstance(holder.get("qwenwork"), dict):
-                meta = holder["qwenwork"]
-                if (meta.get("systemPrompt") or "").strip():
-                    break
-        if isinstance(meta, dict) and (meta.get("systemPrompt") or "").strip():
-            instr, src = meta["systemPrompt"], "sessionMeta"
-    return instr, src
+    """常驻设定：Orca 随请求带来了机器人设定（_meta.qwenwork.systemPrompt）就先用它，
+    这样每个机器人用的是自己登记的设定；没带再读工作区里的 QWENWORK.local.md 等文件。
+    （与 WorkBuddy、豆包两个桥一致。12-09：之前是文件优先，机器人换过智能体或借用
+    别的机器人目录时，会读到目录里留下的旧设定，答错自己是谁。）"""
+    for holder in ((params or {}).get("_meta"), (params or {}).get("sessionMeta")):
+        if isinstance(holder, dict) and isinstance(holder.get("qwenwork"), dict):
+            text = (holder["qwenwork"].get("systemPrompt") or "").strip()
+            if text:
+                return text, "sessionMeta"
+    return read_instructions((params or {}).get("cwd"))
 
 
 def _im_sig(im):

@@ -19,7 +19,7 @@ $since = (Get-Date).AddMinutes(-$Minutes)
 $bridges = @(
     @{ Name = '豆包';     Script = 'doubao_acp.py'; Port = 9222; Dir = (Join-Path $DeployRoot 'doubao-agent') },
     @{ Name = 'WorkBuddy'; Script = 'wb_acp.py';    Port = 9223; Dir = (Join-Path $DeployRoot 'wb-agent') },
-    @{ Name = '千问办公'; Script = 'qw_acp.py';    Port = 9224; Dir = (Join-Path $DeployRoot 'qw-office') }
+    @{ Name = '千问办公'; Script = 'qw_acp.py';    Port = 9225; Dir = (Join-Path $DeployRoot 'qw-office') }
 )
 
 # 桥可能由 Orca 按需拉起、空闲就退出（命令行里带 *_acp.py 就算），所以不限进程名。

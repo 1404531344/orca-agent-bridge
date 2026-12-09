@@ -41,6 +41,7 @@ BRIDGED = {
     "qwenwork": ("千问办公", "qwenwork", "https://qwenwork.cn",
                  _QW_ICON if os.path.exists(_QW_ICON) else os.path.join(HERE, "..", "qwenwork",
                                                                        "qwenwork_icon_datauri.txt")),
+    "workbuddy": ("WorkBuddy", "workbuddy", "", None),
 }
 
 # 扫描别的程序时用的启动参数：绝大多数智能体都是用 --acp 进入「和 Orca 对话」的模式，
@@ -86,6 +87,14 @@ def scan_doubao():
 
 
 def scan_workbuddy():
+    shim = os.path.join(NPM_DIR, "workbuddy.exe")
+    if in_orca("workbuddy"):
+        if os.path.exists(shim):
+            return _row("workbuddy", "WorkBuddy", "已在 Orca 里（独立条目）", shim, action="uninstall")
+    elif is_14299() and os.path.exists(shim):
+        # 1.4.299：WorkBuddy 是自己的独立条目，不占 CodeBuddy 的位置
+        return _row("workbuddy", "WorkBuddy", "不在 Orca 里",
+                    "可以加入 Orca 的智能体下拉框（会自动备份并重启 Orca）", action="add", agent="workbuddy")
     ok = all(os.path.exists(os.path.join(NPM_DIR, n)) for n in ("codebuddy.exe", "codebuddy.cmd"))
     if ok:
         return _row("workbuddy", "WorkBuddy", "已就绪", os.path.join(NPM_DIR, "codebuddy.exe"))
@@ -232,7 +241,32 @@ def run_orca_tool(title, script, more=()):
     return True, ""
 
 
+def is_14299():
+    """现用的 Orca 是不是 1.4.299 这一版的写法（智能体条目登记位置变了，要走另一套脚本）。"""
+    global _LAYOUT
+    if _LAYOUT is None:
+        try:
+            out = subprocess.run([sys.executable.replace("pythonw.exe", "python.exe"),
+                                  os.path.join(HERE, "orca_chain_14299.py"), "list"],
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120).stdout
+            _LAYOUT = "是 1.4.299 的写法" in out
+        except Exception:
+            _LAYOUT = False
+    return _LAYOUT
+
+
+_LAYOUT = None
+
+
 def add_to_orca(agent_id, label, command, args, home="", icon=""):
+    if is_14299():
+        # 1.4.299：从同一版本的原版副本重做一份，名单 = 已有的 + 这一个；会自动备份并重启 Orca
+        more = ["add", "--id", json.dumps(agent_id)]
+        if agent_id not in ("doubao", "qwenwork", "workbuddy"):
+            more += ["--label", json.dumps(label, ensure_ascii=False), "--command", "%s=%s" % (agent_id, command)]
+        if not icon and agent_id not in ("doubao", "qwenwork", "workbuddy"):
+            return False, "1.4.299 上新加的智能体需要图标（--icon 选一个 png 文件）"
+        return run_orca_tool("把「%s」加入 Orca" % label, "orca_chain_14299.py", more)
     # 参数是 JSON 数组。经过 cmd 再到 python，双引号会被吃掉一层，所以写成 \" 形式
     more = ["--id", json.dumps(agent_id), "--label", json.dumps(label, ensure_ascii=False),
             "--command", json.dumps(command),
@@ -246,6 +280,8 @@ def add_to_orca(agent_id, label, command, args, home="", icon=""):
 
 
 def uninstall(agent_id, name):
+    if is_14299():
+        return run_orca_tool("卸载「%s」" % name, "orca_chain_14299.py", ["remove", "--id", json.dumps(agent_id)])
     return run_orca_tool("卸载「%s」" % name, "uninstall_agent.py", ["--id", json.dumps(agent_id)])
 
 
@@ -271,7 +307,7 @@ HEALTH_MINUTES = 10
 # (orca_send 的 --bridge 取值, 显示名, 脚本名, 调试端口, 部署目录候选名)
 BRIDGES = (
     ("doubao", "豆包", "doubao_acp.py", 9222, ("doubao-agent", "doubao")),
-    ("qwen", "千问办公", "qw_acp.py", 9224, ("qw-office", "qwenwork")),
+    ("qwen", "千问办公", "qw_acp.py", 9225, ("qw-office", "qwenwork")),
     ("wb", "WorkBuddy", "wb_acp.py", 9223, ("wb-agent", "workbuddy")),
 )
 LOG_BAD = re.compile(r"Traceback|ERROR|FAILED|异常|失败|not found")
