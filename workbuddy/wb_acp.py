@@ -330,6 +330,26 @@ def read_instructions(cwd):
     return "", ""
 
 
+def read_session_instructions(params):
+    """Orca 随「新建会话」一起带来的常驻设定。WorkBuddy 作为独立条目加入 Orca 后，
+    设定走这条通道（不再写进工作区的 CODEBUDDY.local.md），所以有它就优先用它。"""
+    try:
+        meta = (params or {}).get("_meta") or {}
+        text = ((meta.get("workbuddy") or {}).get("systemPrompt") or "").strip()
+    except Exception:
+        return ""
+    return text
+
+
+def instructions_for(params):
+    """这次会话该带的设定：先看 Orca 随请求带来的，没有再读工作区里的设定文件。"""
+    instr, src = read_instructions((params or {}).get("cwd"))
+    meta_instr = read_session_instructions(params)
+    if meta_instr:
+        return meta_instr, "sessionMeta"
+    return instr, src
+
+
 def _im_sig(im):
     """图片指纹：src + data 前缀（有的图只有 data、没有 src）。"""
     return (im.get("src") or "") + "|" + (im.get("data") or "")[:64]
@@ -733,7 +753,7 @@ class LocalAcp:
             return
         if method == "session/new":
             sid = "wb-%s" % uuid.uuid4().hex[:16]
-            instr, src = read_instructions(params.get("cwd"))
+            instr, src = instructions_for(params)
             _key = _bot_key_of(instr, src, params.get("cwd"))
             _first = not bool(_read_inited().get(_key))
             with self.lock:
@@ -746,7 +766,7 @@ class LocalAcp:
             return
         if method == "session/load":
             sid = params.get("sessionId") or ("wb-%s" % uuid.uuid4().hex[:16])
-            instr, src = read_instructions(params.get("cwd"))
+            instr, src = instructions_for(params)
             _key = _bot_key_of(instr, src, params.get("cwd"))
             _first = not bool(_read_inited().get(_key))
             with self.lock:

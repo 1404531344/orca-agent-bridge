@@ -1303,3 +1303,71 @@ Original human instruction (room message <id>):
 - 排队位次：`WindowLock` 无限等，只发一句「排队等它跑完」，不知道前面还剩多久。
 - 三个桥的部署路径常量仍是硬编码：手工换位置要改常量，README 已明说。
 - README 第 83 行的「Orca 升级后找回」流程仍未实测。
+
+## 42. 2026-12-09 10:05 追加：Orca 升到 1.4.299，WorkBuddy 改成独立条目
+
+**一、经过**
+- 12-08 18:16 Orca 升到 **1.4.299**。旧注入脚本（`inject_agent.py` 等）的锚点是按 1.4.290 写的，
+  对不上，豆包、千问办公从下拉框消失，**至今没有加回**。
+- 之后另一个对话让 WorkBuddy 借用内置条目的位置（先是 CodeBuddy，后改成 Kilocode）。用户明确不要占槽。
+- 本节：WorkBuddy 作为**独立条目**加入，占槽改动全部撤掉。只做了 WorkBuddy，豆包、千问办公等用户发话再做。
+
+**二、现在的状态（10:00 实测）**
+- `orca agent installed` 里有 `workbuddy  WorkBuddy`；新建的会话显示为「workbuddy chat」；
+  用 `orca agent launch --agent workbuddy --surface chat` 连发两轮，都有回话（「WorkBuddy 独立条目已接通。」）。
+- 内置条目复原：Kilocode 名字恢复，`codebuddy.cmd` 是原来那份（指向 WorkBuddy 自带的真 CLI）。
+  WorkBuddy 用自己的 `%APPDATA%\npm\workbuddy.exe` 和 `workbuddy.cmd`，都把参数转给 `wb_acp.py`。
+- 机器人「WorkBuddy」（`01ee7537-bcbe-416e-b064-90aa8c09b724`）和 `~\.orca\bots\workbuddy-2/3/4/8\bot.json`
+  的智能体由 kilo 改成 workbuddy；配置库里 kilo 的命令覆盖和聊天通道已删除。
+- Orca 界面正常显示（截过图），启动错误记录条数没有增加（4 → 4）。
+
+**三、1.4.299 上怎么做（仓库 `orca/` 下）**
+1. 准备一份**同一版本的原版** `resources` 目录，复制成暂存目录（不要直接在正用的目录上改）。
+2. `inject_agent_14299.py --resources <暂存> --packed-out <打包工作目录> --icon-file <图标> [--dry-run]`
+   在 18 个文件里登记新条目：14 个解包文件直接改，4 个打包在 `app.asar` 里的取出来改好放打包工作目录。
+   每处原文必须恰好出现 1 次，否则一个文件都不写。
+3. `repack_asar_14299.py`：把改过的打包文件打回 `app.asar`，**同时**把包头里解包文件的大小和校验值
+   跟磁盘对齐（旧流程里这一步是单独的 `fix_unpacked_header.py`）。
+4. `verify_asar_14299.py` 核对包头与数据一致（应报「不一致 0 个」）；`check_js_syntax.py` 逐个做语法检查。
+5. 关闭 Orca → 备份 → 换 `app.asar` 和改过的解包文件 → 再核对一次 → 改配置库 → 重启。
+   本次用的是 `apply_workbuddy_independent.py`（里面带着撤占槽的那 11 个语言包文件），
+   出错自动换回备份；手动回滚用 `rollback_workbuddy_independent.py <备份目录>`。
+
+登记的位置（照内置条目 `qoder-cn` 的写法，加在它后面）：共享配置表 / 显示名 / 原生聊天名单与权限档 /
+bot 可用智能体 / 可选名单 / 全权限启动参数 / 技能工具名对照；主进程常驻服务的显示名、名单、权限档；
+后台任务的 bot 名单与技能归属；扫描器与界面的配置表；界面主包的显示名、名单、权限、目录等 11 处；
+图标表；智能体目录；预加载的配置表、名单、权限；主进程的**条目定义**（启动命令、`--acp`、设定通道、
+权限档）、条目名单、显示名、命令对照、「不自动起会话名」名单。
+
+**四、这轮弄清楚的事**
+- 重打包 `app.asar` 在 1.4.299 上**可行**，这次做完界面正常。之前那次白屏的原因没有定位到，
+  不能算在「重打包」头上；已知的两条硬规矩：改了解包文件必须同步包头的大小和校验值；
+  配置库的 payload 必须按文本写（写成二进制 Orca 会打不开）。
+- Orca 程序里的「内嵌包校验」开关是关的，所以重打包后不需要动程序文件。
+- 包头里列了 3600 多个磁盘上没有的解包文件，**原版就是这样**，核对时只计数、不算错。
+- 旧版（1.4.290）靠「走原生聊天」的 5 处判定，在 1.4.299 里改成了名单式（原生聊天名单 + 权限档映射），
+  所以不用再改那 5 处。
+- 1.4.299 里独立条目的**机器人设定不再写进工作区的 `CODEBUDDY.local.md`**，而是随
+  `session/new` 的 `_meta.workbuddy.systemPrompt` 传来。桥原来只读文件，新建的机器人会没有设定；
+  已把 `wb_acp.py` 改成「请求里带了就先用它，没带再读文件」（现用目录和仓库各改了同一处，改前有备份）。
+
+**五、看到但没动的一件事**
+- 问 WorkBuddy「你是谁」，它回「我是 Hy（混元）」。原因是 12-09 上午它借用 CodeBuddy 条目那一轮，
+  把自己的身份记成了 Hy（混元），并写进了它自己的记忆文件（截图里它自己说的：IDENTITY.md、USER.md 已更新，
+  「除非你要改」）。这是 WorkBuddy 应用里的记忆，不是 Orca 的登记问题。要不要把身份改回 WorkBuddy、
+  以哪份设定为准，需要用户定。
+
+**六、还没做的**
+- 豆包、千问办公加回 1.4.299。补丁脚本有 `--id / --label / --cmd`，但条目定义里的启动参数、设定通道
+  是按 WorkBuddy 的形态写的，加别的之前要先核对那一段。
+- 千问办公的调试端口：桥里默认已是 9225，但 `docs/详细说明.md`、`docs/群聊投递口径.md` 和 `install.ps1` 里仍写 9224，待统一。
+- 现用目录里的三个桥与仓库里的版本是否还有出入，这一轮没有逐个核对。
+- `install.ps1` 的补丁阶段和桌面工具「orca智能体增加」仍走 1.4.290 的脚本，在 1.4.299 上不能直接用。
+- 下拉框里 WorkBuddy 的新图标没有亲眼核对（只确认了条目在名单里、能启动、能回话）。
+
+**七、文件位置**
+- 仓库 `orca/`：`inject_agent_14299.py`、`repack_asar_14299.py`、`verify_asar_14299.py`、
+  `check_js_syntax.py`、`apply_workbuddy_independent.py`、`rollback_workbuddy_independent.py`。
+- 部署目录的 `orca\` 下（默认 `D:\Tools\orca`，可用 `-DeployRoot` 换）：`pristine_14299\s2\resources`（1.4.299 原版）、
+  `stage_wb\`（打好补丁的暂存目录）、`backup_wbindep_20261209_095304\`（换之前的状态，回滚用）。
+- `wb_acp.py` 改动前的备份：`wb_acp.py.bak-sessionmeta-<时间>`（部署目录和仓库目录各一份）。
