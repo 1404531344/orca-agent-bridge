@@ -269,7 +269,7 @@ def swap(stage, pristine, live, agents, restart, dry):
 
 def main():
     ap = argparse.ArgumentParser(description="管理 Orca 1.4.299 名单里后加的独立智能体条目")
-    ap.add_argument("action", choices=["list", "add", "remove", "build"])
+    ap.add_argument("action", choices=["list", "add", "remove", "build", "rebuild"])
     ap.add_argument("--id", action="append", default=[], help="条目 id，可重复")
     ap.add_argument("--agents", default="", help="build 用：名单全表，逗号分隔")
     ap.add_argument("--command", action="append", default=[], help="id=启动程序")
@@ -302,7 +302,7 @@ def main():
                 agents.append(i)
             if a.action == "remove" and i in agents:
                 agents.remove(i)
-        if agents == current:
+        if agents == current and a.action != "rebuild":   # rebuild：名单不变，按现在的图标、显示名重做
             say("名单没有变化（%s），不用改" % ("、".join(current) or "无"))
             return 0
     pristine = pristine or keep_pristine(a.live, current)
