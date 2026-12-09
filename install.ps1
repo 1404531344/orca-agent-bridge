@@ -138,7 +138,7 @@ if ($QwLauncher) { Ok "千问办公 $QwLauncher" } else { Warn '千问办公未�
 
 if ($Doctor) {
     Step '运行时状态'
-    foreach ($p in 9222, 9223, 9224) {
+    foreach ($p in 9222, 9223, 9225) {
         try {
             $r = Invoke-RestMethod "http://127.0.0.1:$p/json/version" -TimeoutSec 4
             Ok "CDP $p 在线  $($r.Browser -replace '\s+', ' ')"
@@ -195,7 +195,7 @@ if (($env:Path -split ';') -contains $npmBin) {
 }
 
 # ---- 端口：被别的程序、或「幽灵监听」占着，现在就说，别等装完才发现 ----
-foreach ($p in 9222, 9223, 9224) {
+foreach ($p in 9222, 9223, 9225) {
     $listen = (@(netstat -ano | Select-String (':' + $p + '\s.*LISTENING'))).Count -gt 0
     $answers = $false
     try { $null = Invoke-RestMethod "http://127.0.0.1:$p/json/version" -TimeoutSec 3; $answers = $true } catch { }
@@ -239,6 +239,13 @@ $layout = @(
     @{ src = 'workbuddy\wbask.py';          dst = 'wb\wbask.py' }
     @{ src = 'workbuddy\wbmodel.py';        dst = 'wb\wbmodel.py' }
     @{ src = 'orca\repack_asar.py';         dst = 'orca\repack_asar.py' }
+    # Orca 1.4.299 起：从同一版本的原版副本登记独立条目（加入、移除、卸载共用）
+    @{ src = 'orca\orca_chain_14299.py';     dst = 'orca\orca_chain_14299.py' }
+    @{ src = 'orca\inject_agent_14299.py';   dst = 'orca\inject_agent_14299.py' }
+    @{ src = 'orca\repack_asar_14299.py';    dst = 'orca\repack_asar_14299.py' }
+    @{ src = 'orca\verify_asar_14299.py';    dst = 'orca\verify_asar_14299.py' }
+    @{ src = 'orca\check_js_syntax.py';      dst = 'orca\check_js_syntax.py' }
+    @{ src = 'workbuddy\workbuddy_icon_datauri.txt'; dst = 'wb-agent\workbuddy_icon_datauri.txt' }
     @{ src = 'orca\verify_asar.py';         dst = 'orca\verify_asar.py' }
     @{ src = 'orca\fix_unpacked_header.py'; dst = 'orca\fix_unpacked_header.py' }
     @{ src = 'orca\extract_asar.py';        dst = 'orca\extract_asar.py' }
@@ -434,7 +441,24 @@ if ($SkipOrca -or -not $OrcaRes) {
     $patchPy = Join-Path $DeployRoot 'orca\patch_orca.py'
     $repackPy = Join-Path $DeployRoot 'orca\repack_asar.py'
     $fixPy = Join-Path $DeployRoot 'orca\fix_unpacked_header.py'
+    $chainPy = Join-Path $DeployRoot 'orca\orca_chain_14299.py'
 
+    # Orca 1.4.299 起智能体条目的登记位置变了，旧锚点对不上：改走 orca_chain_14299.py
+    $layout = ''
+    if (Test-Path -LiteralPath $chainPy) { $layout = (& $Python $chainPy list 2>&1 | Out-String) }
+    if ($layout -match '是 1\.4\.299 的写法') {
+        if ($layout -match '名单里的后加条目：[^\r\n]*\bdoubao\b') {
+            Skip 'Orca 侧补丁均已生效（豆包已在名单里），无需重打包'
+        } elseif ($DryRun) {
+            Ok '将执行：orca_chain_14299.py add --id doubao（留原版副本 → 登记 → 重打包 → 核对 → 重启 Orca）'
+        } else {
+            & $Python $chainPy add --id doubao 2>&1 | ForEach-Object { Write-Host "  $_" }
+            if ($LASTEXITCODE -eq 0) { Ok '豆包条目已登记（独立条目）' } else { Bad "登记没有完成（rc=$LASTEXITCODE），Orca 按原样保留" }
+        }
+        Write-Host '  千问办公、WorkBuddy 不在这里自动加：需要时用桌面工具「orca智能体增加」加入。'
+    } elseif ($layout -and $layout -notmatch '不是 1\.4\.299 的写法') {
+        Warn '认不出 Orca 的写法，跳过 Orca 补丁（未改动 Orca）'
+    } else {
     if (-not (Test-Path -LiteralPath (Join-Path $packedDir 'out\main'))) {
         if ($DryRun) { Ok "将解包 app.asar 到 $packedDir" }
         else {
@@ -487,6 +511,7 @@ if ($SkipOrca -or -not $OrcaRes) {
                 Bad "补丁失败（rc=$prc），Orca 未改"
             }
         }
+    }
     }
 }
 

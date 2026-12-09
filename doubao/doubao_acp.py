@@ -36,8 +36,13 @@ _REAL_STDOUT = sys.stdout
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
+
 def _pick(env_name, *candidates):
-    """环境变量优先，其次取第一个真实存在的候选，最后退回最后一个。"""
+    """环境变量优先，其次取第一个真实存在的候选，最后退回最后一个（保持老路径可用）。
+
+    这样同一个脚本在自己机器上靠默认值就能跑，在别人机器上只要设环境变量，
+    或者把 dbask.py 放在桥旁边即可，不用改代码。
+    """
     v = os.environ.get(env_name)
     if v:
         return v
@@ -47,12 +52,8 @@ def _pick(env_name, *candidates):
     return candidates[-1] if candidates else ""
 
 
-DBASK = _pick("DOUBAO_DBASK", os.path.join(HERE, "dbask.py"),
-                os.path.join(os.path.dirname(HERE), "dbask.py"),
-                r"D:\Tools\db\v2\dbask.py")
-PYTHON = os.environ.get("DOUBAO_PYTHON") or os.path.join(
-    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
-    "Programs", "Python", "Python312", "python.exe")
+DBASK = _pick("DOUBAO_DBASK", os.path.join(HERE, "dbask.py"), r"D:\Tools\db\v2\dbask.py")
+PYTHON = os.environ.get("DOUBAO_PYTHON") or sys.executable or "python"
 
 # 「停止」标记文件：桥收到 cancel 时先 touch 它（1 毫秒，写完就算桥被连锅端也无所谓），
 # 正在生成的那个 dbask 会自己轮询到、自己点停止。
@@ -1099,6 +1100,12 @@ class AcpServer:
         if cur_effort not in efforts:
             efforts = list(efforts) + [cur_effort]
         self.reported = {"model": cur_model, "effort": cur_effort}
+        mode_options = [
+            {"value": "default", "name": "每次询问"},
+            {"value": "fullAccess", "name": "完全访问"},
+        ]
+        if self.mode not in ("default", "fullAccess"):
+            mode_options.append({"value": self.mode, "name": self.mode})
         return [
             {
                 "id": "mode",
@@ -1106,10 +1113,7 @@ class AcpServer:
                 "type": "select",
                 "category": "mode",
                 "currentValue": self.mode,
-                "options": [
-                    {"value": "default", "name": "每次询问"},
-                    {"value": "fullAccess", "name": "完全访问"},
-                ],
+                "options": mode_options,
             },
             {
                 "id": "model",
@@ -1431,7 +1435,9 @@ class AcpServer:
             value = params.get("value")
             is_bool = params.get("type") == "boolean" or isinstance(value, bool)
             if cfg_id == "mode":
-                if value in ("default", "fullAccess"):
+                # 不同 Orca 槽位的权限值名不同（default/fullAccess/yolo/…），
+                # 一律接受并回显，否则 Orca 报 Permission mode could not be confirmed
+                if isinstance(value, str) and value:
                     self.mode = value
                 self.reply(rid, {"configOptions": self.config_options()})
                 return
