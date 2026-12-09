@@ -799,6 +799,14 @@ def _extract_user_text(parts, user_parts):
       "[Orca: ...] ## First run\\n- 规则条目…\\n你是谁？\\nOrca: you were just created. ..."
     """
     question = "\n".join(p for p in parts if p).strip()
+    # Orca 每晚的「整理记忆」：整段都是要机器人照着做的指令，后面还带着以前的聊天当资料。
+    # 按下面的规则剥前缀，会只剩资料里的旧话，应用就把它当成又问了一遍（12-07 起每晚如此）。
+    # 这种请求不剥：去掉开头那段「其他聊天一览」，其余原样交给应用。
+    _ti = question.find("Tidy-up: tidy your memory")
+    if _ti >= 0:
+        log("Orca 的整理记忆指令（%d 字）：去掉开头的其他聊天一览，其余原样发出（%d 字）"
+            % (len(question), len(question) - _ti))
+        return question[_ti:].strip(), "tidy"
     # 多条前缀会串在一起发，循环剥，直到剩下的不再以 [Orca: / [Your SOUL.md 开头。
     for _ in range(4):
         if question.startswith("[Your SOUL.md"):
@@ -1165,7 +1173,7 @@ class LocalAcp:
             log("这一轮没有可答的用户话（%s），本地回一句，不打扰 千问办公" % _kind)
             return
 
-        first = sess["first"]
+        first = sess["first"] and _kind != "tidy"     # 整理记忆不涉及设定注入
         sess["first"] = False
         sys_prompt = (sess.get("system_prompt") or "").strip()
         if first and sys_prompt:
@@ -1193,7 +1201,7 @@ class LocalAcp:
                            "content": {"type": "text", "text": text}},
             })
 
-        if REPLY_RULE and REPLY_RULE_TEXT not in question:
+        if REPLY_RULE and _kind != "tidy" and REPLY_RULE_TEXT not in question:
             question = question + REPLY_RULE_TEXT
 
         def worker():

@@ -544,6 +544,14 @@ def _extract_user_text(parts, user_parts):
       "[Orca: ...] ## First run\\n- 规则条目…\\n你是谁？\\nOrca: you were just created. ..."
     """
     question = "\n".join(p for p in parts if p).strip()
+    # Orca 每晚的「整理记忆」：整段都是要机器人照着做的指令，后面还带着以前的聊天当资料。
+    # 按下面的规则剥前缀，会只剩资料里的旧话，应用就把它当成又问了一遍（12-07 起每晚如此）。
+    # 这种请求不剥：去掉开头那段「其他聊天一览」，其余原样交给应用。
+    _ti = question.find("Tidy-up: tidy your memory")
+    if _ti >= 0:
+        log("Orca 的整理记忆指令（%d 字）：去掉开头的其他聊天一览，其余原样发出（%d 字）"
+            % (len(question), len(question) - _ti))
+        return question[_ti:].strip(), "tidy"
     # 多条前缀会串在一起发，循环剥，直到剩下的不再以 [Orca: / [Your SOUL.md 开头。
     for _ in range(4):
         if question.startswith("[Your SOUL.md"):
@@ -877,6 +885,17 @@ class LocalAcp:
         user_parts = [p for p in parts if not _is_sys_block(p)]
         # 与豆包桥同一段解析（见文件上方 orca-prompt 段）：先取出用户真正说的话
         question, _kind = _extract_user_text(parts, user_parts)
+        if _kind == "tidy":
+            # 实测 WorkBuddy 不按「整理记忆」要求的格式回复（会加开场白、译成中文），Orca 认不出。
+            # 这一轮不打扰应用，按指令里「没有要改的」那句原话回复：记忆保持原样。
+            self.notify("session/update", {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk",
+                           "content": {"type": "text", "text": "MEMORY.md unchanged"}},
+            })
+            self.reply(rid, {"stopReason": "end_turn"})
+            log("这一轮是 Orca 的整理记忆：WorkBuddy 不按格式回复，本地回「MEMORY.md unchanged」，不打扰 WorkBuddy")
+            return
         if _kind in ("sys_only", "ping", "onboarding"):
             if _kind == "sys_only":
                 sess["first"] = not bool(_read_inited().get(sess.get("_key")))
@@ -892,7 +911,7 @@ class LocalAcp:
             log("这一轮没有可答的用户话（%s），本地回一句，不打扰 WorkBuddy" % _kind)
             return
 
-        first = sess["first"]
+        first = sess["first"] and _kind != "tidy"     # 整理记忆不涉及设定注入
         sess["first"] = False
         sys_prompt = (sess.get("system_prompt") or "").strip()
         if first and sys_prompt:
@@ -920,7 +939,7 @@ class LocalAcp:
                            "content": {"type": "text", "text": text}},
             })
 
-        if REPLY_RULE and REPLY_RULE_TEXT not in question:
+        if REPLY_RULE and _kind != "tidy" and REPLY_RULE_TEXT not in question:
             question = question + REPLY_RULE_TEXT
 
         def worker():
