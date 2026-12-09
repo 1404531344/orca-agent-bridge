@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  部署后一键自检：按脚本实际所在位置重新登记计划任务 → 判据引擎试跑 → 查重复桥。
+  部署后一键自检：按脚本实际所在位置重新登记计划任务 → 判据引擎试跑 → 查重复桥 → 查三个应用能否连上。
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File tools\deploy_check.ps1 -DeployRoot D:\Tools
@@ -35,21 +35,22 @@ $fail = 0
 
 function Section($t) { ""; "=== $t ===" }
 
-Section '1/3 计划任务'
+Section '1/4 计划任务'
 if ($SkipTasks) {
     "SKIP（-SkipTasks）"
 } else {
     $it = Join-Path $tools 'install_tasks.ps1'
     if (Test-Path $it) {
-        & powershell -ExecutionPolicy Bypass -File $it -DeployRoot $taskRoot -Root $Root
-        if ($LASTEXITCODE -ne 0) { $fail++ }
+        $tOut = @(& powershell -ExecutionPolicy Bypass -File $it -DeployRoot $taskRoot -Root $Root 2>&1 | ForEach-Object { "$_" })
+        $tOut | ForEach-Object { if ($_ -match '^FAIL') { Write-Host $_ -ForegroundColor Red } else { $_ } }
+        if ($LASTEXITCODE -ne 0 -or @($tOut | Where-Object { $_ -match '^FAIL' }).Count -gt 0) { $fail++ }
     } else {
         "FAIL 找不到 $it"
         $fail++
     }
 }
 
-Section '2/3 判据引擎（dry-run）'
+Section '2/4 判据引擎（dry-run）'
 $sj = Join-Path $tools 'stall_judge.py'
 if (Test-Path $sj) {
     & $Python $sj --root $Root --dry-run
@@ -59,7 +60,7 @@ if (Test-Path $sj) {
     $fail++
 }
 
-Section '3/3 重复桥'
+Section '3/4 重复桥'
 $bd = Join-Path $tools 'bridge_doctor.ps1'
 if (Test-Path $bd) {
     $out = (& powershell -ExecutionPolicy Bypass -File $bd 2>&1) -join ' '
@@ -67,6 +68,20 @@ if (Test-Path $bd) {
     if ($out -match '重复：') { "WARN 发现重复桥，按提示加 -Fix 清理" }
 } else {
     "WARN 找不到 $bd（没装 Orca 桥可忽略）"
+}
+
+Section '4/4 豆包、WorkBuddy、千问办公能不能连上'
+# 用桌面工具「orca智能体增加」同一份自检（只读）：一个应用一行，红色的需要处理
+$adder = Join-Path $DeployRoot 'orca\agent_adder.py'
+if (-not (Test-Path -LiteralPath $adder)) { $adder = Join-Path (Split-Path -Parent $tools) 'orca\agent_adder.py' }
+if (Test-Path -LiteralPath $adder) {
+    $hout = @(& $Python $adder --health 2>&1 | ForEach-Object { "$_" })
+    foreach ($line in $hout) {
+        if ($line -match '^BAD') { Write-Host $line -ForegroundColor Red } else { $line }
+    }
+    if ($hout -match '^BAD') { $script:Warn++; "WARN 有应用没连上或桥日志有报错，见上面红色的行" }
+} else {
+    "SKIP 找不到 agent_adder.py（没装 Orca 桥可忽略）"
 }
 
 Section '结果'
