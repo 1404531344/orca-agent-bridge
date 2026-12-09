@@ -1407,3 +1407,41 @@ bot 可用智能体 / 可选名单 / 全权限启动参数 / 技能工具名对�
 - 桌面工具的「卸载」在 1.4.299 上只演练过（`--dry-run`），没有真的点一次。卸载后，挂着这个条目的机器人会留在一个选不到的智能体上，需要手动给它们换智能体。
 - 1.4.299 上通过桌面工具加入一个仓库里没有的新智能体：这条路径没有实测，而且需要自备图标。
 - WorkBuddy 应用里自己记的身份仍是「Hy（混元）」，要不要改回 WorkBuddy 等你决定。
+
+## 44. 2026-12-09 12:25 追加：仓库整理——不写死个人路径、新旧登记脚本分目录
+
+用户让我看看 GitHub 仓库 `orca-agent-bridge` 有哪里可以优化，我列了六条，用户同意先做前两条。本节记这两条的做法和结果，推送提交 `002ebce`。
+
+**一、运维脚本不再写死个人路径**
+- 以前 `tools\` 下的几个脚本和 `orca\clone_doubao.py` 里写死了作者电脑上 Python 和 Orca 命令行的位置，换一台电脑就要逐个改。
+- 现在四个 PowerShell 脚本（`deploy_check.ps1`、`install_tasks.ps1`、`restart_server.ps1`、`server_keepalive.ps1`）运行时自己找 Python：先问 `py -3` 启动器，再找 `PATH` 上的 `python.exe`，找不到会提示用 `-Python` 参数指定。
+- `orca_send.py`、`queue_dispatch.py`、`stall_judge.py` 找 Orca 命令行的顺序：环境变量 `ORCA_CLI`，其次 `%LOCALAPPDATA%\Programs\orca\resources\bin\orca.exe`。
+- `clone_doubao.py` 找 1.4.290 登记脚本的顺序：部署目录（默认 `D:\Tools\orca\`，可用环境变量 `ORCA_BRIDGE_DEPLOY_ROOT` 换），其次仓库里的 `orca\v14290\`。
+- 新增 `requirements.txt`，列出四个第三方库：`psutil`、`requests`、`websocket-client`、`pillow`。
+- `doubao\setmode.ps1`、`qwenwork\set_shortcut_port.ps1` 原来没有 BOM，中文在 PowerShell 5.1 里会读乱，已补上。
+- 本机现用版同步：`D:\Tools\orca-env\` 下的 `queue_dispatch.py`、`restart_server.ps1`、`stall_judge.py` 已换成新版（旧版留有同目录 `.bak-paths-<时间>` 备份）。`orca_send.py` 的现用版比仓库版多出豆包分身（`doubao2`）相关的 40 多行，方向是现用版比仓库新，这一轮没有动它，也没有并回仓库。
+- `D:\Repos\orca-agent-bridge`（三条计划任务在用的那份克隆）已快进到 `002ebce`，自检 `deploy_check.ps1` 结果为 `DEPLOY-CHECK OK`。
+
+**二、1.4.290 的登记脚本移进 `orca\v14290\`**
+- 用 `git mv` 挪了 11 个文件：`add_agent.py`、`inject_agent.py`、`inject_doubao.py`、`restore_chain.py`、`restore_doubao.py`、`uninstall_agent.py`、`patch_orca.py`、`extract_asar.py`、`repack_asar.py`、`fix_unpacked_header.py`、`verify_asar.py`。
+- 装到机器上以后的位置不变，仍然平铺在部署目录的 `orca\` 下；`install.ps1` 的复制清单只改了来源路径。`install.ps1 -DryRun` 演练通过，`fail=0 warn=0`。
+
+**三、更正一处说法：两个 bridge-doctor 是不同的工具**
+- 我先前的评审里把 `tools\bridge_doctor.ps1`（下划线）和 `tools\bridge-doctor.ps1`（连字符）说成「同一个工具有两份」，这是错的。
+- 下划线版只查「同一条线跑了两个桥」，带 `-Fix` 清理；连字符版是三个桥的只读体检，带 `-Minutes`、`-DeployRoot`。两个都保留，没有合并。
+- `README.md`「出问题先看这里」表里把 `-Fix` 写在了连字符版上，已改成下划线版；`docs\详细说明.md` 的目录表里写明了两者的区别。
+
+**四、文档**
+- `README.md`：「怎么装」补了一段换电脑、换部署位置的做法；12-09 的更新表加了两行。
+- `docs\详细说明.md`：目录表、第 1 步的说明、手动安装的前置条件、`orca_send.py` 的 Orca 命令行查找顺序（原来写的 `ORCA_EXE` 和 `PATH` 两级在代码里并不存在，已按代码改正）。
+- `docs\多开与多会话.md`：一处 `add_agent.py` 的路径改到新位置。
+
+**五、六条里还没做的**
+- 三个桥有重复代码（WorkBuddy 桥与千问办公桥有 25 个函数逐字相同），建议单独安排。
+- 测试只有一个文件，没有自动检查。
+- 隐私：根目录的交接文档、`docs\PITFALLS.md`、`docs\群聊投递口径.md` 里有个人路径和游戏项目细节。仓库是否公开我不知道，所以没有处理。
+- 没有 LICENSE。
+
+**六、本轮没动、留待决定**
+- `D:\Tools\orca-env\orca_send.py`（现用版比仓库新）是否并回仓库。
+- 上一节留下的三项：桌面工具「卸载」在 1.4.299 上只演练过；1.4.299 上加入仓库里没有的新智能体没有实测；WorkBuddy 应用内自记的身份仍是「Hy（混元）」。
