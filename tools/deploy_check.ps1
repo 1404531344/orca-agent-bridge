@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  部署后一键自检：注册计划任务 → 判据引擎试跑 → 查重复桥。
+  部署后一键自检：按脚本实际所在位置重新登记计划任务 → 判据引擎试跑 → 查重复桥。
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File tools\deploy_check.ps1 -DeployRoot D:\Tools
@@ -28,6 +28,9 @@ $tools = Join-Path $DeployRoot 'tools'
 if (-not (Test-Path (Join-Path $tools 'stall_judge.py'))) {
     $tools = Split-Path -Parent $PSCommandPath
 }
+# 登记计划任务时按脚本实际所在的位置写路径。不能直接用 $DeployRoot：
+# 那样会把任务指到一个不存在的目录，之后每分钟弹一次「无法找到脚本文件」（12-09 踩过）。
+$taskRoot = Split-Path -Parent $tools
 $fail = 0
 
 function Section($t) { ""; "=== $t ===" }
@@ -38,7 +41,7 @@ if ($SkipTasks) {
 } else {
     $it = Join-Path $tools 'install_tasks.ps1'
     if (Test-Path $it) {
-        & powershell -ExecutionPolicy Bypass -File $it -DeployRoot $DeployRoot -Root $Root
+        & powershell -ExecutionPolicy Bypass -File $it -DeployRoot $taskRoot -Root $Root
         if ($LASTEXITCODE -ne 0) { $fail++ }
     } else {
         "FAIL 找不到 $it"

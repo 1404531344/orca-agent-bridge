@@ -1445,3 +1445,27 @@ bot 可用智能体 / 可选名单 / 全权限启动参数 / 技能工具名对�
 **六、本轮没动、留待决定**
 - `D:\Tools\orca-env\orca_send.py`（现用版比仓库新）是否并回仓库。
 - 上一节留下的三项：桌面工具「卸载」在 1.4.299 上只演练过；1.4.299 上加入仓库里没有的新智能体没有实测；WorkBuddy 应用内自记的身份仍是「Hy（混元）」。
+
+## 45. 2026-12-09 12:50 追加：自检把计划任务指到了不存在的目录（每分钟弹一次报错框，已修）
+
+**一、现象**
+- 12:22 起屏幕上每分钟弹一次 Windows Script Host 的报错框：「无法找到脚本文件 D:\Tools\tools\server_keepalive.vbs」。
+
+**二、原因（是我造成的）**
+- 上一节做验证时，我运行了一次自检脚本 `tools\deploy_check.ps1`。这个脚本并不是只读的：它的第一步就是调用 `install_tasks.ps1` 重新登记计划任务。
+- 登记时它把路径写成「部署目录 + `\tools`」。本机的部署目录是 `D:\Tools`，而 `D:\Tools\tools` 并不存在（本机的脚本实际放在 `D:\Repos\orca-agent-bridge\tools`），于是四个任务全被指向了不存在的文件。
+- 受影响的四个任务：`Cave2-ServerKeepalive`（服务端保活）、`Cave2-Watchdog`、`Cave2-StallJudge`、`OrcaBotPersona`。`Cave2-QueueDispatch` 那一条登记失败、没有被改动，仍是 12-08 登记的禁用状态。
+- 这段时间里游戏服务端一直在运行，8770 端口没有断；断掉的是保活、看门狗、停摆判定和给新 bot 补设定这四件事，前后约 25 分钟。
+
+**三、已经做的修复**
+- 用 `install_tasks.ps1 -DeployRoot D:\Repos\orca-agent-bridge` 把四个任务改回指向脚本实际所在的目录。
+- 结束了一个卡在报错框上的 `wscript.exe` 进程。它不清掉，保活任务会一直显示「正在运行」而不真正执行。
+- 复查：`Cave2-ServerKeepalive` 上次运行结果为 0，没有残留的脚本宿主进程，8770 端口在监听。
+
+**四、防止再犯**
+- `tools\deploy_check.ps1`：登记计划任务时改为按脚本实际所在的目录写路径，不再直接用部署目录。加了注释说明。
+- `README.md`「装完先点一下自检」补了一句：自检会重新登记计划任务；不想动计划任务时加 `-SkipTasks`。`docs\详细说明.md` 目录表里同步了这一句。
+
+**五、留给接手的人**
+- 本机的计划任务用的是 `D:\Repos\orca-agent-bridge\tools` 里的脚本，不是部署目录下的 `tools`。这台机器上不要单独运行 `install_tasks.ps1` 的默认写法（不带 -DeployRoot 参数），否则会再次指向 `D:\Tools\tools`。
+- `install_tasks.ps1` 和 `deploy_check.ps1` 在本机以普通权限运行时，`Cave2-QueueDispatch` 这一条会报「拒绝访问」，属于现状，不是这次改动引起的。
