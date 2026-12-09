@@ -1,0 +1,7 @@
+# 桥和工具用到的第三方库（Python 3.10 及以上）。安装：pip install -r requirements.txt
+# install.cmd 会自己检查这几项，缺了会提示；也可以在这里一次装齐。
+
+psutil            # 查桥进程、bot 之间发消息（tools/orca_send.py、tools/stall_judge.py、orca/agent_adder.py）
+requests          # 桥和应用窗口通信时的 HTTP 请求（三个应用各自的 ask 脚本）
+websocket-client  # 通过调试端口连接应用窗口（dbask.py、qwask.py、wbask.py、dbmodel.py）
+pillow            # 豆包分身、加智能体时处理图标（orca/clone_doubao.py、orca/inject_agent.py）

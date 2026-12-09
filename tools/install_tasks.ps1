@@ -18,9 +18,20 @@
 param(
     [string]$DeployRoot = 'D:\Tools',
     [string]$Root = 'D:\WorkBuddy\2026-12-04-03-20-16',
-    [string]$Python = 'C:\Users\fz\AppData\Local\Programs\Python\Python312\pythonw.exe',
+    [string]$Python = '',   # 留空时自动查找
     [switch]$Remove
 )
+# 没指定 Python 时自动找：PATH 上的 python.exe，找不到再问 py 启动器
+if (-not $Python) {
+    # 先问系统的 Python 启动器（它指向用户自己装的那一套），再退回到命令行里能直接调用的 python.exe
+    $pyFound = [string](@(& py -3 -c "import sys; print(sys.executable)" 2>$null)[0])
+    if (-not $pyFound) { $pyFound = (Get-Command python.exe -ErrorAction SilentlyContinue).Source }
+    if (-not $pyFound) { Write-Host '找不到 Python：请用 -Python 指定 python.exe 的位置'; exit 1 }
+    # 要在后台不弹窗口地跑，优先用同目录下的 pythonw.exe
+    $pyw = Join-Path (Split-Path $pyFound) 'pythonw.exe'
+    $Python = if (Test-Path -LiteralPath $pyw) { $pyw } else { $pyFound }
+}
+
 
 $ErrorActionPreference = 'Continue'
 $tools = Join-Path $DeployRoot 'tools'

@@ -38,7 +38,7 @@ NEEDLES = {
     "qwen": "qw_acp.py",
     "wb": "wb_acp.py",
 }
-DEFAULT_ORCA = r"C:\Users\fz\AppData\Local\Programs\orca\resources\bin\orca.exe"
+DEFAULT_ORCA = os.environ.get("ORCA_CLI") or os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs", "orca", "resources", "bin", "orca.exe")
 IDENTITY_KEYS = (
     "ORCA_AGENT_SESSION_ID",
     "ORCA_AGENT_SESSION_SPAWN_TOKEN",

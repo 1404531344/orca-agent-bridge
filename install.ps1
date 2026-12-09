@@ -238,7 +238,7 @@ $layout = @(
     @{ src = 'workbuddy\test_wb_local.py';  dst = 'wb-agent\test_wb_local.py' }
     @{ src = 'workbuddy\wbask.py';          dst = 'wb\wbask.py' }
     @{ src = 'workbuddy\wbmodel.py';        dst = 'wb\wbmodel.py' }
-    @{ src = 'orca\repack_asar.py';         dst = 'orca\repack_asar.py' }
+    @{ src = 'orca\v14290\repack_asar.py';         dst = 'orca\repack_asar.py' }
     # Orca 1.4.299 起：从同一版本的原版副本登记独立条目（加入、移除、卸载共用）
     @{ src = 'orca\orca_chain_14299.py';     dst = 'orca\orca_chain_14299.py' }
     @{ src = 'orca\inject_agent_14299.py';   dst = 'orca\inject_agent_14299.py' }
@@ -246,20 +246,20 @@ $layout = @(
     @{ src = 'orca\verify_asar_14299.py';    dst = 'orca\verify_asar_14299.py' }
     @{ src = 'orca\check_js_syntax.py';      dst = 'orca\check_js_syntax.py' }
     @{ src = 'workbuddy\workbuddy_icon_datauri.txt'; dst = 'wb-agent\workbuddy_icon_datauri.txt' }
-    @{ src = 'orca\verify_asar.py';         dst = 'orca\verify_asar.py' }
-    @{ src = 'orca\fix_unpacked_header.py'; dst = 'orca\fix_unpacked_header.py' }
-    @{ src = 'orca\extract_asar.py';        dst = 'orca\extract_asar.py' }
-    @{ src = 'orca\patch_orca.py';          dst = 'orca\patch_orca.py' }
+    @{ src = 'orca\v14290\verify_asar.py';         dst = 'orca\verify_asar.py' }
+    @{ src = 'orca\v14290\fix_unpacked_header.py'; dst = 'orca\fix_unpacked_header.py' }
+    @{ src = 'orca\v14290\extract_asar.py';        dst = 'orca\extract_asar.py' }
+    @{ src = 'orca\v14290\patch_orca.py';          dst = 'orca\patch_orca.py' }
     @{ src = 'orca\restart-orca.ps1';       dst = 'orca\restart-orca.ps1' }
     # 桌面工具「orca智能体增加」用到的脚本：扫描、加入、卸载、备份与复原
     @{ src = 'orca\agent_adder.py';         dst = 'orca\agent_adder.py' }
-    @{ src = 'orca\add_agent.py';           dst = 'orca\add_agent.py' }
-    @{ src = 'orca\inject_agent.py';        dst = 'orca\inject_agent.py' }
+    @{ src = 'orca\v14290\add_agent.py';           dst = 'orca\add_agent.py' }
+    @{ src = 'orca\v14290\inject_agent.py';        dst = 'orca\inject_agent.py' }
     @{ src = 'orca\backups.py';             dst = 'orca\backups.py' }
-    @{ src = 'orca\uninstall_agent.py';     dst = 'orca\uninstall_agent.py' }
-    @{ src = 'orca\restore_chain.py';       dst = 'orca\restore_chain.py' }
-    @{ src = 'orca\restore_doubao.py';      dst = 'orca\restore_doubao.py' }
-    @{ src = 'orca\inject_doubao.py';       dst = 'orca\inject_doubao.py' }
+    @{ src = 'orca\v14290\uninstall_agent.py';     dst = 'orca\uninstall_agent.py' }
+    @{ src = 'orca\v14290\restore_chain.py';       dst = 'orca\restore_chain.py' }
+    @{ src = 'orca\v14290\restore_doubao.py';      dst = 'orca\restore_doubao.py' }
+    @{ src = 'orca\v14290\inject_doubao.py';       dst = 'orca\inject_doubao.py' }
     @{ src = 'orca\make_desktop_shortcut.ps1'; dst = 'orca\make_desktop_shortcut.ps1' }
     # 运维脚本：看门狗、保活、停摆判据、重启、查重桥
     @{ src = 'tools\watchdog.ps1';          dst = 'tools\watchdog.ps1' }

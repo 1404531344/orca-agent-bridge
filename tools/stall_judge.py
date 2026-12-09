@@ -146,7 +146,7 @@ def stall_alert(root):
 
 
 def notify(sid, text):
-    orca = r"C:\Users\fz\AppData\Local\Programs\orca\resources\bin\orca.exe"
+    orca = os.environ.get("ORCA_CLI") or os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs", "orca", "resources", "bin", "orca.exe")
     if not (sid and os.path.isfile(orca)):
         return
     try:

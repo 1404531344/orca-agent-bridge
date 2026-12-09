@@ -2,7 +2,7 @@
 .SYNOPSIS
   往 reports\inbox\<收件人> 落一条任务，并打印一行群消息模板（不自动发群）。
 .DESCRIPTION
-  口径见 D:\doubaoWork\Orca协作-投递口径.md 第四节。
+  口径见仓库 docs\群聊投递口径.md 第四节。
   文件名 NNNN-<主题>.md，四位编号在收件人目录里自增；收件人处理完写 NNNN.ack。
 .EXAMPLE
   .\inbox-post.ps1 -To 手 -Subject 走位复测 -BodyFile D:\tmp\单.md

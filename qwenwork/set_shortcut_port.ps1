@@ -1,4 +1,4 @@
-# 给千问办公的快捷方式加上调试端口参数（可重复运行）。
+﻿# 给千问办公的快捷方式加上调试端口参数（可重复运行）。
 # 这样平时双击打开就自带端口，Orca 不用再重启它。只改「目标指向千问办公启动器」的快捷方式。
 param([string]$Arguments = '--remote-debugging-port=9225 --remote-allow-origins=*')
 $ErrorActionPreference = 'Stop'
