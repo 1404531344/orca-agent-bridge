@@ -39,6 +39,62 @@ def target_chat():
         return ''
 
 
+def restore_app_window():
+    """千问办公最小化时，把它不激活地还原并放到最底层；返回被还原的窗口句柄列表。
+
+    最小化的窗口里页面会报告「不可见」。以前遇到不可见就直接把窗口调到最前面，
+    结果每次发消息千问办公都跳出来抢前台（豆包、WorkBuddy 没有这个问题：
+    它们是先这样不激活地还原，页面恢复「可见」，就不用往前调了）。
+    按**属主进程**判定，不按标题匹配，免得误动别的窗口。
+    """
+    if sys.platform != 'win32':
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        u32 = ctypes.windll.user32
+        k32 = ctypes.windll.kernel32
+        hits = []
+
+        def _owner_exe(hwnd):
+            pid = wintypes.DWORD(0)
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if not pid.value:
+                return ''
+            h = k32.OpenProcess(0x1000, False, pid.value)
+            if not h:
+                return ''
+            try:
+                size = wintypes.DWORD(1024)
+                buf = ctypes.create_unicode_buffer(size.value)
+                if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                    return os.path.basename(buf.value).lower()
+                return ''
+            finally:
+                k32.CloseHandle(h)
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _cb(hwnd, _lparam):
+            if not u32.IsWindowVisible(hwnd) or not u32.GetWindowTextLengthW(hwnd):
+                return True
+            if _owner_exe(hwnd).startswith('qwenwork'):
+                hits.append(hwnd)
+            return True
+
+        u32.EnumWindows(_cb, 0)
+        restored = []
+        for hwnd in hits:
+            if u32.IsIconic(hwnd):
+                # SW_SHOWNOACTIVATE：从最小化还原，但不激活；再放到最底层（HWND_BOTTOM）。
+                u32.ShowWindow(hwnd, 4)
+                u32.SetWindowPos(hwnd, 1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+                restored.append(hwnd)
+        return restored
+    except Exception:
+        return []
+
+
 class Cdp:
     def __init__(self, port=CDP):
         self.port = port
@@ -92,24 +148,25 @@ class Cdp:
         return m.get("result", {}).get("result", {}).get("value")
 
     def awake(self):
-        """打开焦点模拟，让页面能收输入；只有页面报告自己不可见时才把窗口调到前面。
+        """让页面能收输入：打开焦点模拟。不把窗口调到前面。
 
-        以前每次都调 Page.bringToFront，用户在 Orca 里问一句，千问办公的窗口就跳到最前面。"""
+        以前每次都调 Page.bringToFront，用户在 Orca 里问一句，千问办公的窗口就跳到最前面。
+        后来改成「页面报告自己不可见时才调到前面」，但千问办公的页面在被别的窗口挡住时
+        也会报告不可见（豆包、WorkBuddy 不会），所以还是会跳（12-10 实测复现）。
+
+        现在和豆包、WorkBuddy 一样：窗口最小化了就先不激活地还原；其余情况一律不往前调。
+        实测页面报告不可见时，填字、发送、取回答都不受影响。"""
         if self._awake:
             return
+        try:
+            for _h in restore_app_window():
+                log("窗口原先最小化，已还原（不激活）：%s" % _h)
+        except Exception:
+            pass
         try:
             self.call("Emulation.setFocusEmulationEnabled", {"enabled": True})
         except Exception:
             pass
-        try:
-            visible = self.js("document.visibilityState") == "visible"
-        except Exception:
-            visible = False
-        if not visible:
-            try:
-                self.call("Page.bringToFront", {})
-            except Exception:
-                pass
         self._awake = True
 
     def _editor_rect(self):
