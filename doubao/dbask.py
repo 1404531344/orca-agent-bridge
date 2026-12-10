@@ -116,6 +116,19 @@ WIN_FILE = os.path.join(DIR, "bridge_window.json")
 WIN_NAME = "db-bridge-window"
 
 
+def _is_clone() -> bool:
+    """这份取字脚本是不是给「豆包分身」用的：看它连的调试端口是不是主豆包的 9222。
+
+    分身和主豆包的程序名、窗口样子完全一样，只有端口不同。分身那个豆包本来就是
+    给机器人用的，不需要再替桥单独开一个窗口；主豆包是人在用的，桥要另开一个
+    窗口才不会把人正在看的对话拽走。
+    """
+    if os.environ.get("DOUBAO_CLONE", "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    m = re.search(r":(\d+)\s*$", CDP)
+    return bool(m) and m.group(1) != "9222"
+
+
 def _chat_pages():
     return [t for t in requests.get(CDP + "/json/list", timeout=3).json()
             if t.get("type") == "page" and "doubao-chat" in (t.get("url") or "")]
@@ -175,6 +188,10 @@ def own_window(pages):
                 return t
         except Exception:
             pass
+    if _is_clone() and pages:
+        # 分身里已经有打开的对话页：直接用它，不再另开一个窗口（另开的窗口会出现在屏幕上）。
+        log("分身里已有豆包对话页，直接用它，不另开窗口")
+        return pages[0]
     tid = _browser_call("Target.createTarget",
                         {"url": "doubao://doubao-chat/", "newWindow": True, "background": True,
                          "width": 760, "height": 560, "left": 60, "top": 60}).get("targetId")
@@ -211,7 +228,54 @@ def pick_page(pages=None):
             return own_window(pages)
         except Exception as e:
             log("桥专用窗口不可用，退回共用窗口（发问时仍会切回桥的会话）：%r" % (e,))
+    if not pages:
+        log("这个豆包（或分身）里没有打开着的对话页，没法发问：先把它的窗口打开")
+        raise RuntimeError("没有豆包对话页")
     return pages[0]
+
+
+_OWN_PIDS = []
+
+
+def _own_pids():
+    """这份脚本连的那个豆包（主豆包或某一个分身）的主进程编号。
+
+    每个分身和主豆包的程序名一模一样，光看名字分不出窗口是谁的。这里按调试端口
+    问一句「这个端口上的浏览器进程是几号」，以后还原窗口只动它自己的。
+    查不到时返回空列表，调用处退回按程序名判断的老办法。
+    """
+    if not _OWN_PIDS:
+        try:
+            info = _browser_call("SystemInfo.getProcessInfo", {}).get("processInfo") or []
+            for p in info:
+                if p.get("type") == "browser" and p.get("id"):
+                    _OWN_PIDS.append(p["id"])
+        except Exception as e:
+            log("查不到这个豆包的进程编号，还原窗口时按程序名判断：%r" % (e,))
+    return _OWN_PIDS
+
+
+_UNMINIMIZED = []       # 这一轮里被本脚本从最小化还原出来的窗口，用完要放回去
+
+
+def put_back_windows():
+    """这一轮结束后，把脚本自己还原过的窗口重新最小化，别停在屏幕上挡人。
+
+    用户正在看这个窗口时（它是前台窗口）就不动。
+    """
+    if os.name != "nt" or not _UNMINIMIZED:
+        return
+    try:
+        import ctypes
+
+        u32 = ctypes.windll.user32
+        front = u32.GetForegroundWindow()
+        for hwnd in _UNMINIMIZED:
+            if hwnd != front and u32.IsWindow(hwnd) and not u32.IsIconic(hwnd):
+                u32.ShowWindow(hwnd, 7)          # SW_SHOWMINNOACTIVE：最小化，不激活别的窗口
+    except Exception:
+        pass
+    del _UNMINIMIZED[:]
 
 
 def restore_doubao_window():
@@ -228,24 +292,25 @@ def restore_doubao_window():
 
         u32 = ctypes.windll.user32
         k32 = ctypes.windll.kernel32
+        own = _own_pids()
         hits = []
 
-        def _owner_exe(hwnd) -> str:
-            """窗口属主的 exe 名（小写）。标题里带「豆包」的可能是 Edge/GitHub 页面，
+        def _owner(hwnd):
+            """窗口属主的（进程编号, 程序名）。标题里带「豆包」的可能是 Edge/GitHub 页面，
             必须按进程判定，否则会把浏览器还原、豆包本体仍留在最小化里。"""
             pid = wintypes.DWORD(0)
             u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
             if not pid.value:
-                return ""
+                return 0, ""
             h = k32.OpenProcess(0x1000, False, pid.value)  # QUERY_LIMITED_INFORMATION
             if not h:
-                return ""
+                return pid.value, ""
             try:
                 size = wintypes.DWORD(1024)
                 buf = ctypes.create_unicode_buffer(size.value)
                 if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
-                    return os.path.basename(buf.value).lower()
-                return ""
+                    return pid.value, os.path.basename(buf.value).lower()
+                return pid.value, ""
             finally:
                 k32.CloseHandle(h)
 
@@ -256,8 +321,11 @@ def restore_doubao_window():
                 return True
             buf = ctypes.create_unicode_buffer(n + 1)
             u32.GetWindowTextW(hwnd, buf, n + 1)
-            exe = _owner_exe(hwnd)
-            if exe.startswith("doubao") or "豆包" in exe:
+            pid, exe = _owner(hwnd)
+            # 只还原「本脚本连的那个豆包」的窗口：主豆包的桥不去动分身的窗口，分身也不去动主豆包的。
+            # 查不到自己豆包的进程编号时，退回按程序名判断。
+            mine = (pid in own) if own else (exe.startswith("doubao") or "豆包" in exe)
+            if mine:
                 hits.append((hwnd, buf.value))
             return True
 
@@ -270,6 +338,7 @@ def restore_doubao_window():
                 u32.ShowWindow(hwnd, 4)
                 u32.SetWindowPos(hwnd, 1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
                 restored.append(title)
+                _UNMINIMIZED.append(hwnd)        # 这一轮结束后由 put_back_windows 放回最小化
         return restored
     except Exception:
         return []
@@ -1310,7 +1379,7 @@ def with_lock(fn):
 
 
 @with_lock
-def ask(args) -> int:
+def _ask(args) -> int:
     cdp = Cdp()
 
     if args.stop:
@@ -1579,6 +1648,14 @@ def ask(args) -> int:
         print("\n===== 豆包回复（%d 字，补了 %d 次） =====" % (len(final or ""), rounds))
         print(final)
     return 0 if (final or "").strip() else 3
+
+
+def ask(args) -> int:
+    """发问、等答案。外面这层只做一件事：这一轮结束时把脚本自己还原过的窗口放回最小化。"""
+    try:
+        return _ask(args)
+    finally:
+        put_back_windows()
 
 
 def main() -> int:
