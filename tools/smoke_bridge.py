@@ -151,6 +151,8 @@ def doubao_status(dbask):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bridge", choices=sorted(BRIDGES), default="doubao")
+    ap.add_argument("--agent-id", default="doubao",
+                    help="常驻设定外面那个名字（智能体在 Orca 里的编号）；测豆包分身时填分身自己的，如 doubao4")
     ap.add_argument("--full", action="store_true", help="加「长任务 → 暂停 → 下一轮首发」回归（仅豆包）")
     ap.add_argument("--debug", action="store_true", help="打印每条收发消息的时间戳，桥的 stderr 另存到临时目录")
     a = ap.parse_args()
@@ -172,7 +174,9 @@ def main():
         cwd = tempfile.mkdtemp(prefix="smoke-")
         params = {"cwd": cwd, "mcpServers": []}
         if a.bridge == "doubao":
-            params["_meta"] = {"doubao": {"systemPrompt": SOUL}}
+            # 和 Orca 实际发的一样：设定外面那个名字就是智能体的编号。分身的桥如果收不到设定，
+            # 就算首轮问答通过，也只是因为它报的是豆包默认的身份，不代表设定生效了。
+            params["_meta"] = {a.agent_id: {"systemPrompt": SOUL}}
         sid = b.call("session/new", params, timeout=60).get("sessionId")
         check("新建会话", bool(sid), sid or "")
 

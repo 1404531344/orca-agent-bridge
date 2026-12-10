@@ -800,6 +800,32 @@ def write_settings_file(cwd, text):
         return None
 
 
+def meta_system_prompt(meta):
+    """从会话请求的 _meta 里取出 Orca 给的常驻设定。
+
+    Orca 把设定放在 _meta 里，外面的名字就是智能体在 Orca 里的编号：主豆包是 doubao，
+    豆包分身是 doubao4、doubao5……以前这里只认 doubao 一个名字，分身的桥收不到设定，
+    分身机器人就一直不知道自己是谁，只会报豆包默认的身份（12-10 实测）。
+    """
+    if not isinstance(meta, dict):
+        return ""
+    picked = ""
+    for key, val in meta.items():
+        if not isinstance(val, dict):
+            continue
+        try:
+            text = (val.get("systemPrompt") or "").strip()
+        except Exception:
+            text = ""
+        if not text:
+            continue
+        if key == "doubao":
+            return text
+        if not picked:
+            picked = text
+    return picked
+
+
 # ---------------------------------------------------------------- dbask 调用
 
 PROFILE_DB = os.path.join(os.environ.get("APPDATA", ""), "orca", "profiles",
@@ -1370,11 +1396,7 @@ class AcpServer:
         if method == "session/new":
             sid = "doubao-%s" % uuid.uuid4().hex[:16]
             meta = params.get("_meta") or {}
-            sys_prompt = ""
-            try:
-                sys_prompt = ((meta.get("doubao") or {}).get("systemPrompt") or "").strip()
-            except Exception:
-                sys_prompt = ""
+            sys_prompt = meta_system_prompt(meta)
             cwd = params.get("cwd") or os.getcwd()
             settings_file = write_settings_file(cwd, sys_prompt) if sys_prompt else None
             with self.lock:
@@ -1398,10 +1420,7 @@ class AcpServer:
             # 豆包会话，不要新开任务（新开就等于把之前的对话全忘了）。
             sid = params.get("sessionId") or ("doubao-%s" % uuid.uuid4().hex[:16])
             meta = params.get("_meta") or {}
-            try:
-                sys_prompt = ((meta.get("doubao") or {}).get("systemPrompt") or "").strip()
-            except Exception:
-                sys_prompt = ""
+            sys_prompt = meta_system_prompt(meta)
             cwd = params.get("cwd") or os.getcwd()
             settings_file = write_settings_file(cwd, sys_prompt) if sys_prompt else None
             _old_chat = _load_chat_map().get(sid)
