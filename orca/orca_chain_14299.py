@@ -220,6 +220,25 @@ def start_orca():
         os.startfile(os.path.expandvars(r"%LOCALAPPDATA%\Programs\orca\Orca.exe"))
 
 
+def renderer_booted(live):
+    """这次启动以后，Orca 的界面有没有加载出来（主进程日志里有「界面已显示」那一条）。
+
+    12-10 实测：登记的文件里有写错的变量名时，Orca 主进程能起来、界面却一直白屏。
+    光看「有几个进程」看不出来，要看日志里有没有这一条。
+    """
+    try:
+        p = os.path.join(os.environ.get("APPDATA", ""), "orca", "logs", "main.trace.ndjson")
+        with open(p, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - 1500000))
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+        start = max(i for i, x in enumerate(lines) if "main_process_lifecycle_started" in x)
+        return any("renderer_bootstrap_rendered" in x for x in lines[start:])
+    except Exception:
+        return True   # 日志读不到时不误判，按正常处理
+
+
 def swap(stage, pristine, live, agents, restart, dry):
     res = os.path.join(stage, "resources")
     changed = diff_files(pristine, res)       # 补丁改动或新增的文件
@@ -259,6 +278,8 @@ def swap(stage, pristine, live, agents, restart, dry):
             src = os.path.join(backup, rel)
             if os.path.isfile(src):
                 shutil.copy2(src, os.path.join(live, rel))
+            elif os.path.isfile(os.path.join(live, rel)):
+                os.remove(os.path.join(live, rel))    # 换之前没有这个文件：删掉它才是换回原样
         if restart:
             start_orca()
         return False
@@ -275,6 +296,19 @@ def swap(stage, pristine, live, agents, restart, dry):
         start_orca()
         time.sleep(6)
         say("Orca 进程 %d 个" % orca_count())
+        for _ in range(8):
+            if renderer_booted(live):
+                break
+            time.sleep(3)
+        if not renderer_booted(live):
+            say("界面没有加载出来（白屏），把文件换回备份并重启 …")
+            for rel in changed + stale:
+                src = os.path.join(backup, rel)
+                if os.path.isfile(src):
+                    shutil.copy2(src, os.path.join(live, rel))
+            start_orca()
+            say("已换回换之前的文件并重启 Orca；这次登记没有生效")
+            return False
     return True
 
 

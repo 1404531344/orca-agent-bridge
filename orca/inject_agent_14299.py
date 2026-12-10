@@ -140,7 +140,7 @@ def sites():
             ("codebuddy:`CodeBuddy`,", "openclaude:`OpenClaude`,", "%s:`%s`," % (W, L)),
             ("`dsh`,`qoder-cn`", ("],er=", "],ln={claude:A,"), ",`%s`" % W),
             (("dsh:A,\"qoder-cn\":A", "dsh:j,\"qoder-cn\":j"), ("};function tr(e)", "};function un(e){return cn.some("),
-             ",%s:A" % W),
+             ",{W}:{v}" % {"W": W}),
             ("\"qoder-cn\":`--dangerously-skip-permissions`,", "", "%s:`--dangerously-skip-permissions`," % W)]),
         ("main/chunks/node-workers-zod-startup-*.js", "后台任务 bot 可用智能体", [(
             "`codebuddy`,`dsh`,`qoder-cn`", ("],xl=", "],Mc=jc.flatMap("), ",`%s`" % W)]),
@@ -157,7 +157,7 @@ def sites():
              "%s:`--dangerously-skip-permissions`," % W),
             ("`codebuddy`,`dsh`,`qoder-cn`", ("],FCe=", "],GSe={claude:"), ",`%s`" % W),
             (("dsh:vv,\"qoder-cn\":vv", "dsh:zy,\"qoder-cn\":zy"), ("};function ICe(e)", "};function Vy(e){return WSe.some("),
-             ",%s:vv" % W),
+             ",{W}:{v}" % {"W": W}),
             ("`codebuddy`,`dsh`,`qoder-cn`", ("],GIe=", "],kIe=r6.flatMap("), ",`%s`" % W),
             ("muse.dsh.reasonix.qoder.qoder-cn", ".zcode.pi", ".%s" % W),
             ("qoder:`qoder`,\"qoder-cn\":`qoder-cn`,", "gemini:`gemini`,", "%s:`%s`," % (W, C)),
@@ -381,6 +381,12 @@ def main():
             # 智能体目录那条里「取显示名的函数」各版本名字不同，跟着原文里用的那个走
             m_fn = re.search(r"label:(\w+)\(", h)
             fn = m_fn.group(1) if m_fn else "u"
+            # 「权限档」这两处，新条目要跟着原文里用的那个变量走（各版本压缩后的名字不同：
+            # 1.4.299 是 A / vv，1.4.302 是 j / zy）。12-10 实测：写死旧名字会让界面一加载就报
+            # 「变量不存在」，Orca 白屏。
+            m_v = re.search(r'dsh:([\w$]+),"qoder-cn":\1', h)
+            if m_v:
+                piece = piece.replace("{v}", m_v.group(1))
             middle = ""
             for x in agents:
                 text = piece.replace("{spec_name}", spec_name_of(x["id"])).replace("{spec}", spec_text(x, names)) \
