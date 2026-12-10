@@ -40,7 +40,7 @@ Orca  ──▶  桥  ──▶  桌面窗口（填字 → 发送 → 等答完 
 | 软件 | 要求 | 实测版本 | 去哪下 |
 |---|---|---|---|
 | Windows | Windows 10 / 11，64 位 | Windows 10 | 系统自带，不用另外装 |
-| [Orca](https://onorca.dev) | 1.4.299 或 1.4.302 | 1.4.299、1.4.302 | [官网下载](https://onorca.dev/download) · [GitHub Releases](https://github.com/stablyai/orca/releases/latest) |
+| [Orca](https://onorca.dev) | 1.4.299 或 1.4.302 | 1.4.299、1.4.302 | [Orca 1.4.302](https://github.com/stablyai/orca/releases/tag/v1.4.302)（[1.4.299](https://github.com/stablyai/orca/releases/tag/v1.4.299) 也可以） | [官网](https://onorca.dev) · [全部版本](https://github.com/stablyai/orca/releases) |
 | Python | 3.10 或更高 | 3.12 | [python.org](https://www.python.org/downloads/) |
 | 豆包电脑版 | 装好后登录一次 | 2.39.16 | [官网下载](https://www.doubao.com/download/desktop) |
 | WorkBuddy | 装好后登录一次 | 5.12.3 | [官网](https://www.workbuddy.cn) |
@@ -56,7 +56,8 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 **关于 Orca 的版本：**
 
 - 这套脚本在 **1.4.299** 和 **1.4.302**（2026-12-09 发布）上实测通过；1.4.290 上用的是另一套登记脚本，也保留在仓库里。
-- 1.4.300、1.4.301 和以后的新版本**还没有在这套桥上试过**。想少踩坑，可以到 [Releases 页](https://github.com/stablyai/orca/releases) 装 1.4.302。
+- 1.4.300、1.4.301 和以后的新版本**还没有在这套桥上试过**。想少踩坑，请装上面链接的 **1.4.302**：打开它的发布页，下载 `orca-windows-setup.exe`（约 217 MB）。
+- 官网的下载按钮和「最新版」链接给的都是当时最新的版本，Orca 一更新就会变成没验证过的新版本，所以这里给的是固定到某个版本的链接。更早的版本在[全部版本](https://github.com/stablyai/orca/releases)里能找到。
 - Orca 升级以后，这三个条目可能会从下拉框里消失。重新运行一次 `install.cmd`，再用桌面工具把显示「还没加入」的各点一次「加入」即可；机器人和聊天记录不受影响。
 
 ## 怎么装
@@ -135,6 +136,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 | 豆包分身里写死了作者电脑上的路径 | 豆包程序、桥、登记表、默认目录都按 `D:\Tools`、`D:\doubao` 写死，换电脑要先改代码 → 全部按部署目录推算或运行时查找；新建的分身拿到的是现用的最新豆包桥；端口没改成功时直接报错停下，避免和主豆包抢窗口 |
 | Orca 升级到 1.4.302 以后，豆包、千问办公、WorkBuddy 加不回去 | 登记脚本是按 1.4.299 的程序原文写的，1.4.302 里条目定义换到了别的文件、压缩后的短名也变了，脚本直接报「不适用」→ 这些位置和名字改为运行时自己认，1.4.299、1.4.302 用同一套；已在 1.4.302 上实测，界面正常，三个都能正常回话 |
 | 加回 1.4.302 以后 Orca 白屏（已修） | 脚本里有两处还写着 1.4.299 的内部名字，新版里这个名字变了，界面一加载就出错 → 改成跟着 Orca 自己的写法走；另外换完文件重启后会自动确认界面有没有显示出来，没出来就立刻换回备份并重启 |
+| README 里 Orca 的下载链接 | 指向「最新版」，Orca 一更新就会变成没验证过的新版本 → 改为固定指向 1.4.302（另附 1.4.299 和全部版本的链接） |
 | 千问办公只回「收到」这种短回答时，Orca 里一直转圈到超时 | 短回答下面没有「任务已完成」状态行，桥只认状态行，就一直当成还在写 → 回答下面出现「重新生成」按钮也算答完（实测 10 秒内结束） |
 
 </details>
