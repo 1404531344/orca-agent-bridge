@@ -27,6 +27,15 @@ import os
 import subprocess
 import sys
 
+# 这些脚本由 pythonw 在后台运行；它们再去调命令行程序（orca.exe 等）时，
+# 不加这个开关就会弹出一个黑色窗口。
+NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+# orca.exe 自己会再申请一个新的命令行窗口，光有上面这个开关还不够；
+# 再告诉它「窗口按隐藏方式显示」，双保险。
+NO_WIN_SI = subprocess.STARTUPINFO()
+NO_WIN_SI.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+NO_WIN_SI.wShowWindow = 0          # SW_HIDE
+
 try:
     import psutil
 except ImportError:  # pragma: no cover
@@ -137,7 +146,8 @@ def main() -> int:
             argv.append("--json")
 
     r = subprocess.run(argv, env=child, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace")
+                       encoding="utf-8", errors="replace",
+                         creationflags=NO_WIN, startupinfo=NO_WIN_SI)
     out = "\n".join(l for l in (r.stdout or "").splitlines() if "crashpad" not in l).strip()
     err = "\n".join(l for l in (r.stderr or "").splitlines() if "crashpad" not in l).strip()
     if out:
@@ -162,7 +172,8 @@ def main() -> int:
             argv2.append("--json")
         sys.stderr.write("[orca_send] orchestration 被拒，回退 agent send（目标 %s）\n" % a.fallback_agent)
         r2 = subprocess.run(argv2, env=child, capture_output=True, text=True,
-                            encoding="utf-8", errors="replace")
+                            encoding="utf-8", errors="replace",
+                         creationflags=NO_WIN, startupinfo=NO_WIN_SI)
         o2 = "\n".join(l for l in (r2.stdout or "").splitlines() if "crashpad" not in l).strip()
         e2 = "\n".join(l for l in (r2.stderr or "").splitlines() if "crashpad" not in l).strip()
         if o2:
