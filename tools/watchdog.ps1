@@ -29,6 +29,7 @@
 param(
     [string]$Root = 'D:\WorkBuddy\2026-12-04-03-20-16',
     [int]$SilenceMinutes = 20,
+    [int]$BotIdleMinutes = 5,
     [int]$CooldownMinutes = 15,
     [string[]]$Sessions = @(
         '978fe66b-a1d3-4dcf-8469-b6c7e8fafc51',   # 豆包（手A，2026-12-08 重建后新会话）
@@ -55,6 +56,35 @@ function L($m) {
         $line | Out-File -LiteralPath $logPath -Append -Encoding utf8
     }
     Write-Host $line
+}
+
+# orca CLI 的 stdout 前面会混进 crashpad 噪声行（例如
+# "[1210/192529.988:ERROR:...registration_protocol_win.cc:136] ..."），
+# 直接 ConvertFrom-Json 会整轮解析失败，导致「按 bot 判」整段被 catch 吞掉。
+# 这里先把 JSON 块从首尾噪声里切出来再解析（12-10 修）。
+function Get-OrcaAgents($exe) {
+    # 12-10 二次修：上一版在交互式 PS 里全绿，但计划任务（wscript -> powershell.exe 5.1）
+    # 从 19:27 起连续 7 轮全红「传入的对象无效」。PS 5.1 的 ConvertFrom-Json 对 orca 输出
+    # 不认前缀噪声、也认不准字符串里的 `//`，继续调它性价比太低。
+    # 解析改由 python 垫片做（agent_state.py），PS 只读它落下的规范 JSON。
+    $py  = 'C:\Users\fz\AppData\Local\Programs\Python\Python312\python.exe'
+    $gen = 'D:\Tools\orca-env\agent_state.py'
+    $out = 'D:\Tools\orca-env\agent_state.json'
+    if ((Test-Path -LiteralPath $py) -and (Test-Path -LiteralPath $gen)) {
+        & $py $gen 2>$null | Out-Null
+        if (Test-Path -LiteralPath $out) {
+            try { return @((Get-Content -LiteralPath $out -Raw -Encoding UTF8 | ConvertFrom-Json)) } catch { }
+        }
+    }
+    # 兜底：直接调 CLI，尽力剥掉前缀噪声（可能失败，失败就返回空）
+    $raw = (& $exe agent list --json 2>$null | Out-String)
+    if (-not $raw) { return @() }
+    $i = $raw.IndexOf('{')
+    if ($i -lt 0) { return @() }
+    $json = $raw.Substring($i)
+    $last = $json.LastIndexOf('}')
+    if ($last -ge 0) { $json = $json.Substring(0, $last + 1) }
+    try { return @((($json | ConvertFrom-Json).result.agents)) } catch { return @() }
 }
 
 if (-not (Test-Path -LiteralPath $Root)) { L ("ERROR 项目根不存在: $Root"); exit 2 }
@@ -126,6 +156,69 @@ if (-not $orcaProc -or $bridgeAlive -eq 0) {
     exit 0
 }
 
+# ---------- 按 bot 分别判（12-10）：整体还在落盘时，也可能有一支援着单却停了 ----------
+# 做法：队列里没关的单按「负责」归到各 bot；该 bot 在 Orca 里所有会话都不是 working、
+# 且最近一次活动已超过 $BotIdleMinutes（默认 5 分钟，与整体静默阈值 $SilenceMinutes 分开），就单独叫它（各自冷却 $CooldownMinutes）。
+# 大脑（doubao）只在「队列有待领单、且三支执行 bot 都没在 working」时才叫——那是派活失灵。
+$perbotLog = @()
+$pbSave = $false
+$queueFile = Join-Path $Root 'reports\待派队列.md'
+$openRows = @()
+if (Test-Path -LiteralPath $queueFile) {
+    $openRows = @(Get-Content -LiteralPath $queueFile -Encoding UTF8 | Where-Object { $_ -match '^\s*\|' } | ForEach-Object {
+        $c = $_.Trim().Trim('|').Split('|')
+        if ($c.Count -ge 4) { [pscustomobject]@{ num = $c[0].Trim(); status = $c[1].Trim(); owner = $c[3].Trim() } }
+    } | Where-Object { $_.num -match '^\d+$' -and $_.status -notmatch '^(完成|留档)' })
+}
+$orca = Join-Path $env:LOCALAPPDATA 'Programs\orca\resources\bin\orca.exe'
+if (-not (Test-Path -LiteralPath $orca)) { $orca = (Get-Command orca.exe -ErrorAction SilentlyContinue).Source }
+if ($orca) {
+    try {
+        $all = @(Get-OrcaAgents $orca)
+        $pbPath = Join-Path $wdDir 'perbot-state.json'
+        $pb = @{}
+        if (Test-Path -LiteralPath $pbPath) {
+            try { (Get-Content -LiteralPath $pbPath -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $pb[$_.Name] = $_.Value } } catch { }
+        }
+        $nowMs = [int64]([DateTime]::UtcNow - (Get-Date '1970-01-01')).TotalMilliseconds
+        $anyWorkerBusy = @($all | Where-Object { $_.agent -ne 'doubao' -and $_.state -eq 'working' }).Count -gt 0
+        foreach ($grp in ($all | Group-Object agent)) {
+            $key = $grp.Name
+            $isBrain = ($key -eq 'doubao')
+            if ($isBrain) { $mine = @($openRows | Where-Object { $_.status -like '待领*' }) }
+            else {
+                $ownerPat = switch ($key) { 'qwenwork' { '千问' } 'workbuddy' { '监工|workbuddy' } 'doubao4' { '分身' } default { '' } }
+                if (-not $ownerPat) { continue }
+                $mine = @($openRows | Where-Object { $_.owner -imatch $ownerPat })
+            }
+            if ($mine.Count -eq 0) { continue }
+            $isWorking = @($grp.Group | Where-Object { $_.state -eq 'working' }).Count -gt 0
+            $lastMs = [int64](($grp.Group | Measure-Object updatedAt -Maximum).Maximum)
+            $idleMin = [math]::Round(($nowMs - $lastMs) / 60000, 1)
+            $nums = ($mine | ForEach-Object { $_.num }) -join ','
+            $perbotLog += ('{0}={1}' -f $key, $(if ($isWorking) { 'working' } else { 'idle ' + $idleMin + 'm open#' + $nums }))
+            if ($isWorking -or $idleMin -lt $BotIdleMinutes) { continue }
+            if ($isBrain -and $anyWorkerBusy) { $perbotLog[-1] += ' 有bot在做,不叫'; continue }
+            $la = $null
+            if ($pb[$key]) { try { $la = [datetime]$pb[$key] } catch { } }
+            if ($la -and ((Get-Date) - $la).TotalMinutes -lt $CooldownMinutes) { $perbotLog[-1] += ' cooldown'; continue }
+            $live = @($grp.Group | Where-Object { $_.orcaSessionId -notlike 'bot-group-member-*' -and $_.title -ne 'Home' } | Sort-Object updatedAt -Descending)
+            if ($live.Count -eq 0) { $perbotLog[-1] += ' no-session'; continue }
+            if ($isBrain) { $w = ('看门狗：队列有待领单（#{0}），三支执行 bot 都闲着，但 {1} 分钟没人动。请立刻跑 D:\Tools\orca-env\queue_dispatch.py 派单；派不出去就看 dispatch.log。' -f $nums, [int]$idleMin) }
+            else { $w = ('看门狗：你名下的工单 #{0} 还没收工，但你已 {1} 分钟没有动静。还在做就继续做完并落盘；卡住了就投 handoff 说明卡在哪一步。' -f $nums, [int]$idleMin) }
+            if ($DryRun) { $perbotLog[-1] += ' DRY'; continue }
+            $r = & $orca agent send $live[0].orcaSessionId $w --now --json 2>&1
+            $ok = ($r | Out-String) -match '"ok"\s*:\s*true'
+            L ('  PERBOT ALERT {0} idle {1}min open#{2} -> wake {3} {4}' -f $key, $idleMin, $nums, $live[0].orcaSessionId.Substring(0, 8), $(if ($ok) { 'ok' } else { 'failed' }))
+            ('## 单 bot 停警 {0}：{1} 名下 #{2} 未收工，已 {3} 分钟无动静' -f (Get-Date -Format 'yyyy-MM-dd HH:mm'), $key, $nums, $idleMin) | Out-File -LiteralPath $alertPath -Append -Encoding utf8
+            $pb[$key] = (Get-Date).ToString('s')
+            $pbSave = $true
+        }
+        if ($pbSave) { $pb | ConvertTo-Json | Set-Content -LiteralPath $pbPath -Encoding utf8 }
+    } catch { L ('  按 bot 判失败：' + $_.Exception.Message) }
+}
+if ($perbotLog.Count -gt 0) { L ('perbot ' + ($perbotLog -join '　')) }
+
 if ($silent -lt $SilenceMinutes) {
     L 'OK 还在动，不用管'
     # 记录一次「动过」的时间，供人工核对
@@ -162,8 +255,26 @@ $orca = Join-Path $env:LOCALAPPDATA 'Programs\orca\resources\bin\orca.exe'
 if (-not (Test-Path -LiteralPath $orca)) { $orca = (Get-Command orca.exe -ErrorAction SilentlyContinue).Source }
 $wakeText = ('看门狗：项目 {0} 分钟没有新落盘（最后 {1:HH:mm}）。若你这一轮已经结束，请立刻说明卡在哪；若还有活，继续做完并落卡。' -f [int]$silent, $last)
 if ($orca) {
-    foreach ($sid in $Sessions) {
-        $r = & $orca agent send $sid $wakeText --now --json 2>&1
+    # 12-10 订正：写死的 $Sessions 是 12-08 的旧会话，叫了也到不了现在的 bot（日志却记 ok）。
+    # 改为每次现查：每个 bot 取最近活跃的普通会话（排除 bot-group-member-* 与标题 Home）。
+    $targets = @()
+    try {
+        $agents = @(Get-OrcaAgents $orca)
+        $targets = @($agents | Where-Object { $_.orcaSessionId -notlike 'bot-group-member-*' -and $_.title -ne 'Home' } |
+            Sort-Object updatedAt -Descending | Group-Object agent | ForEach-Object { $_.Group[0] })
+    } catch { L ('  会话现查失败，退回写死名单：' + $_.Exception.Message) }
+    if ($targets.Count -eq 0) { $targets = @($Sessions | ForEach-Object { [pscustomobject]@{ agent = ''; orcaSessionId = $_ } }) }
+    # 队列里没有「待领」时叫大脑没有意义（它只会白耗积分），只在有待领单时才叫它
+    $queueHasTodo = $false
+    $queueFile = Join-Path $Root 'reports\待派队列.md'
+    if (Test-Path -LiteralPath $queueFile) { $queueHasTodo = [bool](Select-String -LiteralPath $queueFile -Pattern '\|\s*待领' -Quiet) }
+    foreach ($t in $targets) {
+        $sid = $t.orcaSessionId
+        $isBrain = ($t.agent -eq 'doubao')
+        if ($isBrain -and -not $queueHasTodo) { L ('  skip 大脑 ' + $sid.Substring(0, 8) + '：队列无待领，不叫'); continue }
+        $msg = $wakeText
+        if ($isBrain) { $msg = ('看门狗：队列有待领单，但项目 {0} 分钟没有新落盘（最后 {1:HH:mm}）。请立刻跑 D:\Tools\orca-env\queue_dispatch.py 派单；派不出去就看 dispatch.log。' -f [int]$silent, $last) }
+        $r = & $orca agent send $sid $msg --now --json 2>&1
         $ok = ($r | Out-String) -match '"ok"\s*:\s*true'
         L ('  wake {0} -> {1}' -f $sid.Substring(0, 8), $(if ($ok) { 'ok' } else { 'failed: ' + (($r | Out-String).Trim() -replace "`r?`n", ' ').Substring(0, [Math]::Min(90, (($r | Out-String).Trim()).Length)) }))
     }
@@ -193,7 +304,7 @@ $body = @"
 - 判定：$reason
 - 应用：$($appState -join '　')
 - 端口：$($portState -join '　')
-- 已尝试叫醒：$($Sessions.Count) 个会话（见 watchdog.log）
+- 已尝试叫醒：$($targets.Count) 个会话（现查，见 watchdog.log）
 - 自动重启：$(if ($AutoRestart) { '已开' } else { '未开（需手动）' })
 
 处理建议：先看 ``reports\.watchdog\watchdog.log``，再决定是重启对应应用，还是让 bot 继续。

@@ -222,6 +222,14 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 | 窗口抢前台 | `Page.bringToFront` → 改 `Emulation.setFocusEmulationEnabled` |
 | 新 bot 没模型 | `launch` 为空、写库会被覆盖 → 桥每轮按族继承 |
 | 重启后误报停摆 | 拿重启前的落盘当静默起点、还不看队列 → 队列里没有「待领」就不报「没人派活」 |
+| 看门狗叫错人 | `watchdog.ps1` 写死的三个会话是旧会话，日志记 `ok` 但没有一个到得了现在的 bot → 每次现查 `orca agent list`，每个 bot 取最近活跃的普通会话（排除 `bot-group-member-*` 与标题 `Home`）；现查失败才退回写死名单 |
+| 叫大脑白耗积分 | 队列里没有「待领」时也叫大脑，它醒来无事可做 → 只在队列有待领单时才叫大脑（`doubao`），并把提示改成「跑 `queue_dispatch.py` 派单」；其余 bot 仍收「继续做完并落卡」 |
+| 一支闲着看不出 | 只看整个目录有没有新落盘，一支在写文件就盖住另一支援着单停了 → **按 bot 分别判**：队列里没关的单（状态不是「完成/留档」）按「负责」归到各 bot；该 bot 所有会话都不是 `working` 且最近活动超过静默阈值，就单独叫它（每支各自冷却，记在 `perbot-state.json`，日志行以 `perbot` 开头）。大脑只在「有待领单且三支执行 bot 都没在 working」时才叫。注意：队列里状态没写成「完成」的旧单会让对应 bot 被反复叫，关单要把状态改成「完成」 |
+| 5 分钟不干活就叫 | 按 bot 判沿用整体静默阈值 20 分钟，一支停了要等 20 分钟才被叫 → 新增参数 `-BotIdleMinutes`（默认 5），只管按 bot 判；整体静默 `-SilenceMinutes`（默认 20）和冷却 `-CooldownMinutes`（默认 15）不变。看门狗每 5 分钟跑一次，所以停了 5 到 10 分钟内会被叫（改动前备份：`watchdog.ps1.20D6A89B.bak`） |
+| 看门狗只会说「还在动」 | 12-10 17:57 起连续 20 多轮日志都是「按 bot 判失败：传入的对象无效」，整段被 `catch` 吞掉，于是永远不点名单支 bot → 真因是 `orca agent list --json` 的 stdout 前面混了 crashpad 噪声行（`[1210/19xxxx:ERROR:...registration_protocol_win.cc:136] TransactNamedPipe`），`ConvertFrom-Json` 从第 1 个字符就炸。**第一次修**：在 PS 里切出首 `{` 到末 `}` 再解析（`AE7D6BBD…` → `63DE7B6C…`）—— 交互式 PowerShell 里全绿，但**计划任务里从 19:27 起又连续 7 轮全红**。**第二次修（当前）**：计划任务经 `wscript` 调的是 `powershell.exe` = Windows PowerShell 5.1，它的 `ConvertFrom-Json` 既不认前缀噪声、也认不准字符串值里的 `//`，继续调它性价比太低 → 解析交给 python 垫片 `D:\Tools\orca-env\agent_state.py`（先剥前缀噪声再 `json.loads`，落 `agent_state.json`），PS 侧只读结果文件；PS 内解析只留作兜底（`63DE7B6C…` → `C73201ED…`，备份 `watchdog.ps1.AE7D6BBD.bak`）。**验证方式**：必须用 `wscript.exe watchdog.vbs` 跑，不能用交互式 `-File` 跑 —— 两者 PS 版本不同，后者会骗你 |
+| 作废单被当成没关 | 队列状态只认「完成/留档」为已收工，写成「作废」的旧单会让 owner 被反复催 → 作废/暂缓也统一写成「留档（作废 …）」 |
+| 双实例抢 8770 | 手工 `restart_server.ps1` 起 `python.exe`、keepalive 起 `pythonw.exe`；重启是「先杀后起」，那 1–2 秒空窗落进探测 → 判 MISS 再起一个，两个实例抢端口，后起的变假活，**双写 `server.log` 让行号证据全部失真**（12-10 一天撞三次） → `Invoke-Probe` 在 MISS 前先查「本机有没有别的解释器跑着 server.py」，有就先记 `BOOTING n/3` 不抢；连 3 轮（≈30 秒）还不起才按 MISS 处理（备份 `server_keepalive.ps1.47A3183A.bak`，md5 `47A3183A…` → `0FEC0D1F…`） |
+| bot 弹选择题卡住 | 千问做完 #68 弹四选一卡片问主人，界面「等待回复」；Orca 的 agent 列表里它仍是 `done`，与真做完完全一样 → 看门狗只按 idle 叫醒一次，叫醒点不了卡片，进冷却后循环叫。队列派活侧已加硬约束：每张单末尾附「不许用选择题/提问卡片问主人，要拍板的事写进交付末尾『待大脑拍板』，照常收工」（`D:\Tools\orca-env\queue_dispatch.py` 的 `NO_ASK`，对应项目 `reports\纪律.md` 第 26 条）。看门狗侧**暂不改**：没有可靠信号能区分「等人点选」与「已完成」 |
 
 新增踩坑记录：`PITFALLS.md` **第 33–60 条**。
 
