@@ -95,6 +95,18 @@ class DoubaoShim
             @"Programs\Python\Python312\python.exe");
         string script = Environment.GetEnvironmentVariable("DOUBAO_ACP");
         if (string.IsNullOrEmpty(script)) script = @"D:\Tools\doubao-agent\doubao_acp.py";
+        // 豆包分身：每个分身一个垫片（doubao2.exe、doubao3.exe …），和这个垫片放在一起的
+        // <名字>.exe.txt 写着这个分身自己的桥在哪。没设 DOUBAO_ACP 时才读它。
+        try
+        {
+            string hint = System.Reflection.Assembly.GetExecutingAssembly().Location + ".txt";
+            if (Environment.GetEnvironmentVariable("DOUBAO_ACP") == null && File.Exists(hint))
+            {
+                string s = File.ReadAllText(hint).Trim();
+                if (s.Length > 0) script = s;
+            }
+        }
+        catch { }
 
         var sb = new StringBuilder();
         sb.Append(Quote(python));
