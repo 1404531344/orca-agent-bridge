@@ -679,6 +679,32 @@ def _user_after_first_run_rules(text: str) -> str:
     return "\n".join(rest).strip()
 
 
+def _wait_idle(cdp, cancelled, max_wait, name, emit) -> bool:
+    """应用里有没有任务正在生成；有就先等它做完。True = 可以发了，False = 等不到。"""
+    try:
+        if not cdp.busy():
+            return True
+    except Exception:
+        return True
+    t0 = time.time()
+    log("%s 正在处理另一个任务，等它做完再发（最多 %d 秒）" % (name, max_wait))
+    emit("（%s 正在处理另一个任务，这条等它做完再发……）\n\n" % name)
+    while time.time() - t0 < max_wait:
+        if cancelled.is_set():
+            return False
+        time.sleep(2.0)
+        try:
+            if not cdp.busy():
+                time.sleep(1.5)
+                log("另一个任务做完了，用了 %.0f 秒" % (time.time() - t0))
+                return True
+        except Exception:
+            return True
+    log("等了 %d 秒还在忙，这一条不发出" % max_wait)
+    emit("（%s 正在处理另一个任务，等了 %d 秒还没做完，这一条没有发出；稍后重发。）" % (name, max_wait))
+    return False
+
+
 def _is_ping(text: str) -> bool:
     """只有一个问号/句号这类标点：没有可答的内容，不值得开一轮豆包。"""
     t = (text or "").strip()
@@ -1312,6 +1338,13 @@ class LocalAcp:
             before = 0
             before_ans = ""
             before_imgs = set()
+            # 2026-12-10：应用里另有一个任务正在生成时，这时发进去的话可能被应用排队，
+            # 等它做完才发出；桥容易在这中间判成「没发出去」。所以先等它做完再发。
+            # 豆包那边当天踩过（PITFALLS 第 77 条）。
+            if not _wait_idle(cdp, cancelled, int(os.environ.get("QW_BUSY_WAIT", "600")),
+                              "千问办公", emit):
+                self.reply(rid, {"stopReason": "end_turn"})
+                return
             if not cdp.send(question):
                 self.reply(rid, {"stopReason": "end_turn"})
                 emit("（千问办公 没发出去：%s）" % (getattr(cdp, "last_error", "") or "未知原因"))
