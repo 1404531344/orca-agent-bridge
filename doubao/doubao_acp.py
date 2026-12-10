@@ -686,11 +686,16 @@ def load_catalog(force=False):
         if len(efforts) >= 2:
             data["efforts"] = efforts
         cur = (res.get("current") or "").split("|")
+        efforts = data.get("efforts") or []
         if cur:
-            data["current_model"] = cur[0].strip() or None
+            # 窗口太窄时按钮上只显示推理强度（「高」「快速」），没有模型名字。
+            # 这不是模型名，不能当成「当前模型」报给 Orca，否则 Orca 的下拉会乱。
+            first = cur[0].strip()
+            data["current_model"] = None if first in efforts else (first or None)
         if len(cur) > 1:
             data["current_effort"] = cur[1].strip() or None
-        data["efforts_model"] = data["current_model"]
+        if data["current_model"]:
+            data["efforts_model"] = data["current_model"]
         log("catalog refreshed: %d models, %d efforts, current=%s/%s"
             % (len(data["models"]), len(data["efforts"]),
                data["current_model"], data["current_effort"]))
@@ -739,7 +744,42 @@ def live_current():
     parts = [p.strip() for p in (res.get("info") or "").split("|")]
     model = parts[0] if parts and parts[0] else None
     effort = parts[1] if len(parts) > 1 and parts[1] else None
+    if model and model in list(FALLBACK_EFFORTS) + ["自动"]:
+        # 窄窗口的按钮只显示推理强度，读不到模型名字：按「不知道」处理，别把「高」当成模型
+        return None, effort or model
     return model, effort
+
+
+# Orca 上次给这个机器人选的模型 / 推理强度，记在本桥自己的目录里。
+# 为什么要记：Orca 只在「你选的值和桥上报的值不一样」时才发一次改模型；桥进程重启后
+# 内存里的记录就没了，Orca 记录里也不一定存着（豆包的机器人就没有）。不记下来的话，
+# 下一轮新建工作任务把豆包的模型重置成默认值以后，就没人把它切回去了。
+CHOICE_FILE = os.path.join(HERE, "orca_choice.json")
+
+
+def save_choice(model=None, effort=None):
+    try:
+        data = {}
+        if os.path.exists(CHOICE_FILE):
+            with open(CHOICE_FILE, encoding="utf-8") as fh:
+                data = json.load(fh) or {}
+        if model:
+            data["model"] = model
+        if effort:
+            data["effort"] = effort
+        data["ts"] = time.time()
+        with open(CHOICE_FILE, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+def load_choice():
+    try:
+        with open(CHOICE_FILE, encoding="utf-8") as fh:
+            return json.load(fh) or {}
+    except Exception:
+        return {}
 
 
 
@@ -1129,7 +1169,9 @@ class AcpServer:
                 if effort:
                     cat["current_effort"] = effort
                 persist_current(cat)
-        cur_model = cat.get("current_model") or models[0]
+        # 读不到真实模型时（窄窗口），报 Orca 给这个机器人选的那个，别随便报列表第一个
+        cur_model = (cat.get("current_model") or self.intended.get("model")
+                     or load_choice().get("model") or models[0])
         cur_effort = cat.get("current_effort") or efforts[min(2, len(efforts) - 1)]
         if cur_effort not in efforts:
             efforts = list(efforts) + [cur_effort]
@@ -1183,6 +1225,9 @@ class AcpServer:
         self.intended[cfg_id] = val
         if cfg_id == "model":
             self.model_ack_at = time.time()
+        # 记下 Orca 给这个机器人选的值：桥重启、Orca 不再重发时，下一轮仍按它对齐
+        save_choice(model=val if cfg_id == "model" else None,
+                    effort=val if cfg_id == "effort" else None)
         # 连点两次下拉时，旧结果不能盖掉新结果
         gen = self._cfg_gen = getattr(self, "_cfg_gen", 0) + 1
         threading.Thread(target=self._apply_config_worker,
@@ -1204,7 +1249,8 @@ class AcpServer:
         cat = self.get_catalog()
         if info:
             parts = info.split("|")
-            if parts[0].strip():
+            efforts = cat.get("efforts") or list(FALLBACK_EFFORTS)
+            if parts[0].strip() and parts[0].strip() not in efforts:
                 cat["current_model"] = parts[0].strip()
             if len(parts) > 1 and parts[1].strip():
                 cat["current_effort"] = parts[1].strip()
@@ -1231,15 +1277,26 @@ class AcpServer:
         模型对齐本身也搬进 dbask 了（在它 new_task 之后切，否则会被重置），
         这里只负责把真实值写进缓存、推给 Orca 的下拉。
         """
-        if not model:
-            return
         cat = self.get_catalog()
-        cat["current_model"] = model
+        efforts = cat.get("efforts") or list(FALLBACK_EFFORTS)
+        if model in efforts:
+            # 「高」「快速」是推理强度，不是模型名：窗口太窄时按钮上只显示它，读不到模型。
+            # 这时按「不知道真实模型」处理：沿用上一次读到的真实值，没有就读 Orca 选的那个，
+            # 绝不把「高」当成模型名。
+            effort = effort or model
+            model = (cat.get("current_model") or self.intended.get("model")
+                     or load_choice().get("model"))
+            if model in efforts:
+                model = None
+        if model:
+            cat["current_model"] = model
         if effort:
             cat["current_effort"] = effort
         persist_current(cat)
-        self.reported = {"model": model, "effort": effort or cat.get("current_effort")}
-        log("model: %r/%r%s" % (model, effort, "（本轮回切过）" if switched else ""))
+        if cat.get("current_model"):
+            self.reported = {"model": cat["current_model"], "effort": cat.get("current_effort")}
+            log("model: %r/%r%s" % (cat["current_model"], cat.get("current_effort"),
+                                    "（本轮回切过）" if switched else ""))
         self.notify("session/update", {
             "sessionId": sid,
             "update": {
@@ -1827,13 +1884,25 @@ class AcpServer:
         want_model = (self.intended.get("model")
                       if (time.time() - float(getattr(self, "model_ack_at", 0) or 0)) <= 10
                       else None)
+        want_effort = self.intended.get("effort") or bot_setting(sid, "effort")
+        if first:
+            # 第一轮会「新建工作任务」，豆包会把模型重置成默认值。这一轮不管隔了多久，
+            # 都按 Orca 给这个机器人选的模型切回去：先看 Orca 刚发的，再看本桥记下的，
+            # 最后看 Orca 机器人记录里的。不这样做的话，改完模型隔一会儿再发第一句，
+            # 这一轮就用默认模型跑完了（用户在 Orca 里改的等于白改）。
+            choice = load_choice()
+            want_model = (want_model or self.intended.get("model") or choice.get("model")
+                          or bot_setting(sid, "model"))
+            want_effort = want_effort or choice.get("effort") or bot_setting(sid, "effort")
+            if want_model:
+                log("第一轮按 Orca 选的模型对齐：%r/%r" % (want_model, want_effort))
         if not want_model:
             # Orca 不再推模型时（上报值对不上），按 bot 记录兜底，避免死循环。
             want_model = bot_setting(sid, "model")
         ok, answer, err = run_dbask_stream(
             question, new_task=first,
             want_model=want_model,
-            want_effort=(self.intended.get("effort") or bot_setting(sid, "effort")),
+            want_effort=want_effort,
 
             on_event=on_event, cancel_flag=sess["cancelled"],
             chat_id=pin_chat)
