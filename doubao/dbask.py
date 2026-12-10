@@ -114,6 +114,38 @@ OWN_WINDOW = os.environ.get("DOUBAO_OWN_WINDOW", "1").strip().lower() not in (
     "0", "false", "no", "off")
 WIN_FILE = os.path.join(DIR, "bridge_window.json")
 WIN_NAME = "db-bridge-window"
+# ---- 每个会话一个窗口（2026-12-10）-------------------------------------------------
+# 上面说的「桥专用窗口」整条线只有一个，几个桥（机器人的对话、群对话）轮流用它。
+# 实测同一份豆包可以开多个窗口、同时生成，所以改成：桥用 --win-key 告诉本轮属于哪个
+# 会话，每个会话各开、各认各的窗口，锁和停止标记也按会话分开，互不排队。
+# 没传 --win-key（人工运行、旧版桥）时一切照旧：共用原来那一个窗口、原来那把锁。
+WIN_KEY = ""                                   # 本轮属于哪个会话；空 = 共用方式
+WIN_DIR = os.path.join(DIR, "bridge_windows")  # 各会话窗口的登记，一个会话一个文件
+
+
+def _safe_key(key=None) -> str:
+    """会话键只留文件名能用的字符。不传就用本轮的 WIN_KEY。"""
+    k = WIN_KEY if key is None else key
+    return re.sub(r"[^A-Za-z0-9_-]", "_", str(k or ""))
+
+
+def _win_file(key=None) -> str:
+    k = _safe_key(key)
+    return os.path.join(DIR, "bridge_window.json") if not k else os.path.join(WIN_DIR, k + ".json")
+
+
+def _win_name(key=None) -> str:
+    k = _safe_key(key)
+    return WIN_NAME if not k else "%s:%s" % (WIN_NAME, k)
+
+
+def _side_file(name: str, key=None) -> str:
+    """按会话分开的文件（锁、停止标记）。共用方式用原名；分会话的在扩展名前加会话键。"""
+    k = _safe_key(key)
+    if not k:
+        return os.path.join(DIR, name)
+    root, ext = os.path.splitext(name)
+    return os.path.join(DIR, "%s-%s%s" % (root, k, ext))
 
 
 def _is_clone() -> bool:
@@ -163,17 +195,59 @@ def _browser_call(method, params):
         ws.close()
 
 
-def _save_win(tid: str, hwnd: int | None = None) -> None:
+def _save_win(tid: str, hwnd: int | None = None, key=None) -> None:
+    """记下这个会话的窗口。pid 是拉起本轮的桥：桥不在了、又没人用着，这个窗口就可以收掉。"""
+    path = _win_file(key)
     try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         old = {}
-        if os.path.exists(WIN_FILE):
-            with open(WIN_FILE, encoding="utf-8") as f:
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
                 old = json.load(f) or {}
-        data = {"targetId": tid, "hwnd": old.get("hwnd") if hwnd is None else hwnd}
-        with open(WIN_FILE, "w", encoding="utf-8") as f:
+        try:
+            owner = int(os.environ.get("DBASK_PARENT_PID") or 0) or os.getpid()
+        except Exception:
+            owner = os.getpid()
+        data = {"targetId": tid, "hwnd": old.get("hwnd") if hwnd is None else hwnd, "pid": owner}
+        with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f)
     except Exception:
         pass
+
+
+def _sweep_dead_windows(pages) -> None:
+    """收掉已经没人用的会话窗口。
+
+    一个会话窗口登记里的桥已经退出、而且没有哪一轮正在用它（它自己的锁没人握着），
+    就把这个窗口关掉、登记删掉。Orca 重启后同一个会话会换一个新的桥进程，
+    这种窗口会被当成没人用而关掉，下次发问再开一个，不影响使用。
+    """
+    if not _safe_key():
+        return
+    try:
+        names = os.listdir(WIN_DIR)
+    except Exception:
+        return
+    by_id = {t.get("id"): t for t in pages}
+    for fn in names:
+        try:
+            if fn == _safe_key() + ".json":
+                continue                        # 自己的这个不动
+            with open(os.path.join(WIN_DIR, fn), encoding="utf-8") as f:
+                rec = json.load(f) or {}
+            tid = rec.get("targetId") or ""
+            if not tid or tid not in by_id:
+                os.remove(os.path.join(WIN_DIR, fn))   # 窗口早就没了，只清登记
+                continue
+            if os.path.exists(os.path.join(DIR, "dbask-%s.lock" % fn[:-5])):
+                continue                        # 有一轮正在用它
+            if _pid_alive(int(rec.get("pid") or 0)):
+                continue                        # 它的桥还在
+            _browser_call("Target.closeTarget", {"targetId": tid})
+            os.remove(os.path.join(WIN_DIR, fn))
+            log("收掉没人用的会话窗口：%s" % fn[:-5])
+        except Exception as e:
+            log("收会话窗口 %s 没成功：%r" % (fn, e))
 
 
 def _win_hwnds():
@@ -210,12 +284,17 @@ def _app_busy(cdp) -> bool:
     cdp.busy() 只看桥连着的那个页面。生成中的任务如果显示在别的窗口（用户自己开的
     那个），桥这个页面上就没有停止按钮，会被当成空闲。所以再把这个豆包的其他对话页
     也看一遍（只读）。
+
+    本轮有自己的会话窗口时不用看别的窗口：别的窗口在生成，不影响这一轮（实测两边
+    可以同时生成）；照老办法看的话，会把「别的会话在忙」错当成「我这句话被排队了」。
     """
     try:
         if cdp.busy():
             return True
     except Exception:
         pass
+    if _safe_key():
+        return False
     try:
         mine = getattr(cdp, "tid", "") or ""
         for t in _chat_pages():
@@ -256,7 +335,8 @@ def _own_hwnd(cdp) -> int | None:
     try:
         import ctypes
 
-        saved = json.load(open(WIN_FILE, encoding="utf-8")) or {}
+        with open(_win_file(), encoding="utf-8") as f:
+            saved = json.load(f) or {}
         tid = saved.get("targetId") or ""
         if not tid or tid != (getattr(cdp, "tid", "") or ""):
             return None
@@ -266,10 +346,17 @@ def _own_hwnd(cdp) -> int | None:
         return None
 
 
-def own_window(pages):
-    """返回桥专用窗口对应的页面；还没有就新开一个（后台打开，不抢焦点）。"""
+def own_window(pages, key=None, create=True):
+    """返回这个会话专用窗口对应的页面；还没有就新开一个（后台打开，不抢焦点）。
+
+    key：会话键（桥用 --win-key 传来的 Orca 会话编号）。空 = 共用方式，用原来那一个。
+    create=False 时只找不开（按停用：正在生成的那一轮一定已经有窗口了）。
+    """
+    k = _safe_key(key)
+    name = _win_name(key)
     try:
-        saved = json.load(open(WIN_FILE, encoding="utf-8")).get("targetId") or ""
+        with open(_win_file(key), encoding="utf-8") as f:
+            saved = (json.load(f) or {}).get("targetId") or ""
     except Exception:
         saved = ""
     if saved:
@@ -278,15 +365,20 @@ def own_window(pages):
                 return t
     for t in pages:
         try:
-            if _eval_on(t, "window.name") == WIN_NAME:
-                _save_win(t["id"])
+            if _eval_on(t, "window.name") == name:
+                _save_win(t["id"], key=key)
                 return t
         except Exception:
             pass
+    if not create:
+        raise RuntimeError("这个会话还没有自己的窗口")
 
+    if k:
+        _sweep_dead_windows(pages)
     # 分身的专用窗口不占用用户正在看的那个窗口（否则用户点开别的会话会被桥切回、整页刷新）。
-    clone = _is_clone()
-    size = {"width": 1180, "height": 800, "left": 40, "top": 40} if clone else \
+    # 分身、以及按会话新开的窗口，都最小化：不在屏幕上露面。
+    clone = _is_clone() or bool(k)
+    size = {"width": 1180, "height": 800, "left": 40, "top": 40} if _is_clone() else \
         {"width": 760, "height": 560, "left": 60, "top": 60}
     before = set(_win_hwnds())       # 用来认出新窗口的系统句柄
     tid = _browser_call("Target.createTarget",
@@ -294,7 +386,8 @@ def own_window(pages):
                          **size}).get("targetId")
     if not tid:
         raise RuntimeError("新开窗口没有返回 targetId")
-    log("已为桥新开一个豆包窗口%s" % ("（最小化，发问时才悄悄还原）" if clone else ""))
+    log("已为桥新开一个豆包窗口%s%s" % ("（会话 %s）" % k if k else "",
+                                    "（最小化，发问时才悄悄还原）" if clone else ""))
     t0 = time.time()
     while time.time() - t0 < 15:
         time.sleep(0.5)
@@ -309,14 +402,14 @@ def own_window(pages):
         else:
             continue
         try:
-            _eval_on(t, "window.name=%r" % WIN_NAME)
+            _eval_on(t, "window.name=%r" % name)
         except Exception:
             pass
         new = [h for h in _win_hwnds() if h not in before]
         hwnd = new[0] if len(new) == 1 else 0
-        _save_win(tid, hwnd)
+        _save_win(tid, hwnd, key=key)
         if clone:
-            # 分身的专用窗口最小化：不在屏幕上露面。发问时由 restore_doubao_window 只把它
+            # 专用窗口最小化：不在屏幕上露面。发问时由 restore_doubao_window 只把它
             # 还原到最底层，这一轮结束后 put_back_windows 再放回最小化。
             # 注意一：最小化状态下改窗口大小会自动变成非最小化，所以先按正常大小创建。
             # 注意二：刚创建就最小化，会被随后的「页面加载完、窗口显示出来」冲掉，
@@ -326,13 +419,15 @@ def own_window(pages):
     raise RuntimeError("新开的豆包窗口 15 秒内没有加载出来")
 
 
-def pick_page(pages=None):
-    """桥该连哪个豆包页面：优先桥专用窗口，退而求其次用原来的那个页面。"""
+def pick_page(pages=None, key=None, create=True):
+    """桥该连哪个豆包页面：优先这个会话的专用窗口，退而求其次用原来的那个页面。"""
     pages = _chat_pages() if pages is None else pages
     if OWN_WINDOW and pages:
         try:
-            return own_window(pages)
+            return own_window(pages, key, create)
         except Exception as e:
+            if not create:
+                raise
             log("桥专用窗口不可用，退回共用窗口（发问时仍会切回桥的会话）：%r" % (e,))
     if not pages:
         log("这个豆包（或分身）里没有打开着的对话页，没法发问：先把它的窗口打开")
@@ -362,6 +457,7 @@ def _own_pids():
 
 
 _UNMINIMIZED = []       # 这一轮里被本脚本从最小化还原出来的窗口，用完要放回去
+_UNMINIMIZED_CDP = []   # 认不出系统句柄、改用调试接口还原的会话窗口，用完同样放回去
 
 
 def put_back_windows():
@@ -369,6 +465,9 @@ def put_back_windows():
 
     用户正在看这个窗口时（它是前台窗口）就不动。
     """
+    for tid in _UNMINIMIZED_CDP:
+        _minimize_own_window(tid, 0)
+    del _UNMINIMIZED_CDP[:]
     if os.name != "nt" or not _UNMINIMIZED:
         return
     try:
@@ -384,16 +483,32 @@ def put_back_windows():
     del _UNMINIMIZED[:]
 
 
-def restore_doubao_window(own_hwnd: int | None = None):
+def restore_doubao_window(own_hwnd: int | None = None, tid: str = ""):
     """豆包窗口最小化时 Chromium 会停止渲染：send 按钮消失、DOM 不刷新，
     等待循环会把「页面没人动」误判成「一直在 thinking」。动手前先把窗口还原。
 
     own_hwnd：桥有自己专用窗口时传它的系统窗口句柄，只还原这一个窗口，不动用户
     自己最小化的那个豆包窗口（窗口标题会撞名，只能按句柄认）。传了句柄但窗口已经
     不在了，就什么都不还原。
+    tid：这一轮连的会话专用窗口。有专用窗口但认不出系统句柄时（两个会话同时新开
+    窗口就分不清谁是谁），只通过调试接口还原这一个窗口，不去动别的窗口。
 
     返回被还原的窗口标题列表（空列表 = 本来就没最小化 / 不是 Windows）。
     """
+    if tid and not own_hwnd:
+        try:
+            wid = _browser_call("Browser.getWindowForTarget", {"targetId": tid}).get("windowId")
+            if not wid:
+                return []
+            b = _browser_call("Browser.getWindowBounds", {"windowId": wid}).get("bounds") or {}
+            if b.get("windowState") != "minimized":
+                return []
+            _browser_call("Browser.setWindowBounds", {"windowId": wid, "bounds": {"windowState": "normal"}})
+            _UNMINIMIZED_CDP.append(tid)
+            return ["桥的会话窗口"]
+        except Exception as e:
+            log("还原会话窗口（调试接口）没成功：%r" % (e,))
+            return []
     if os.name != "nt":
         return []
     try:
@@ -500,16 +615,17 @@ def norm(s: str) -> str:
 
 
 class Cdp:
-    def __init__(self):
+    def __init__(self, key=None, create=True):
         self.i = 0
-        _page = self._pick()
+        self.key = _safe_key(key)          # 空 = 共用方式
+        _page = self._pick(self.key, create)
         self.tid = (_page or {}).get("id") or ""       # 这次连的是哪个页面
         self.ws = websocket.create_connection(
             _page["webSocketDebuggerUrl"], max_size=None,
             suppress_origin=True, timeout=20)
 
     @staticmethod
-    def _pick():
+    def _pick(key=None, create=True):
         def find():
             for t in requests.get(CDP + "/json/list", timeout=3).json():
                 if t.get("type") == "page" and "doubao-chat" in (t.get("url") or ""):
@@ -520,7 +636,7 @@ class Cdp:
         try:
             t = find()
             if t:
-                return pick_page(_chat_pages())
+                return pick_page(_chat_pages(), key, create)
         except Exception as e:
             last = repr(e)[:140]
 
@@ -540,7 +656,7 @@ class Cdp:
             try:
                 t = find()
                 if t:
-                    return pick_page(_chat_pages())
+                    return pick_page(_chat_pages(), key, create)
             except Exception as e:
                 last = repr(e)[:140]
             time.sleep(0.6)
@@ -836,6 +952,16 @@ class Cdp:
             "r.selectNodeContents(e);s.removeAllRanges();s.addRange(r);"
             "document.execCommand('delete',false,null);return 1})()" % SEL_EDITOR)
 
+    def _draft_gone(self, seconds: float) -> bool:
+        """等草稿从输入框消失。刚还原的最小化窗口里，豆包处理发送要慢一些，
+        只等零点几秒会误判成「没发出去」（2026-12-10 23:46 实测：判了放弃，那句话却发出去并生成了）。"""
+        t0 = time.time()
+        while time.time() - t0 < seconds:
+            if not (self.draft() or "").strip():
+                return True
+            time.sleep(0.2)
+        return False
+
     def send(self, text: str) -> str:
         self._focus_editor()
         self.clear_editor()
@@ -852,8 +978,7 @@ class Cdp:
             if r == "clicked":
                 # 点了不等于发出去了：实测按钮 click 后草稿仍留在输入框（ProseMirror），
                 # 桥却当成功，于是每轮都「已发送 → 等 0 字 → 超时」。这里必须核对草稿。
-                time.sleep(0.6)
-                if not (self.draft() or "").strip():
+                if self._draft_gone(2.0):
                     return "clicked"
                 log("点了发送但草稿还在，改按 Enter")
                 break
@@ -865,8 +990,7 @@ class Cdp:
                           {"type": _t, "key": "Enter", "code": "Enter",
                            "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13})
                 time.sleep(0.05)
-            time.sleep(0.35)
-            if not self.draft():
+            if self._draft_gone(4.0):
                 log("没找到发送按钮，已用 Enter 提交")
                 return "clicked"
         except Exception as e:
@@ -1222,8 +1346,13 @@ def sync_model(cdp, want_model=None, want_effort=None):
     return model, effort, switched
 
 
-STOP_FLAG = os.path.join(DIR, "dbask.stop")
+STOP_FLAG = os.path.join(DIR, "dbask.stop")      # 共用方式的停止标记
 STOP_FLAG_TTL = 15.0   # 停止标记只在这段时间内有效，过期即视为上一轮遗留
+
+
+def _stop_flag() -> str:
+    """这一轮该看的停止标记：按会话分开，别的会话被按停不会误停这一轮。"""
+    return _side_file("dbask.stop")
 DRAFTS_DIR = os.path.join(DIR, "drafts")
 
 
@@ -1303,7 +1432,7 @@ def goto_chat(cdp: "Cdp", cid: str, timeout: float = 15.0) -> bool:
     return False
 
 
-def click_stop(cdp: "Cdp | None" = None, chat_id: str | None = None) -> str:
+def click_stop(cdp: "Cdp | None" = None, chat_id: str | None = None, key=None) -> str:
     """点掉豆包里的「停止生成」。
 
     2026-12-05 两个坑：
@@ -1315,7 +1444,8 @@ def click_stop(cdp: "Cdp | None" = None, chat_id: str | None = None) -> str:
     """
     own = cdp is None
     if own:
-        cdp = Cdp()
+        # 只找这个会话已有的窗口，不为按停新开窗口；没有就返回，剩下的事交给停止标记
+        cdp = Cdp(key=key, create=False)
     try:
         if chat_id:
             # 正在生成的那一轮在它自己的会话里；点之前必须切回去。
@@ -1364,19 +1494,20 @@ def _take_stop_flag() -> bool:
     必须比时间戳：上一轮留下的标记文件（那个进程已经退出了，没人消费它）
     不能让这一轮一启动就自杀 —— 2026-12-05 踩过，首轮设定刚发出去就被自己按停。
     """
+    flag = _stop_flag()
     try:
-        if time.time() - os.path.getmtime(STOP_FLAG) > STOP_FLAG_TTL:
+        if time.time() - os.path.getmtime(flag) > STOP_FLAG_TTL:
             try:
-                os.remove(STOP_FLAG)
+                os.remove(flag)
             except OSError:
                 pass
             return False
     except OSError:
         return False
-    if not os.path.exists(STOP_FLAG):
+    if not os.path.exists(flag):
         return False
     try:
-        os.remove(STOP_FLAG)
+        os.remove(flag)
     except OSError:
         pass
     return True
@@ -1428,18 +1559,19 @@ def _parent_gone() -> bool:
         return False
 
 
-LOCK = os.path.join(DIR, "dbask.lock")
+LOCK = os.path.join(DIR, "dbask.lock")       # 共用方式的锁；分会话的见 _side_file()
 
 def with_lock(fn):
-    """豆包只有一个对话，两个调用方同时发会把面板刷乱：串行化。"""
+    """同一扇窗口里两个调用方同时发会把面板刷乱：按窗口（会话）分别排队。"""
     import functools
 
     @functools.wraps(fn)
     def wrapper(args):
+        lock = _side_file("dbask.lock")
         t0 = time.time()
         while True:
             try:
-                fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
                 os.write(fd, str(os.getpid()).encode())
                 os.close(fd)
                 break
@@ -1449,20 +1581,20 @@ def with_lock(fn):
                 # 10 分钟。改成认 pid：锁里的进程已经不在了就当陈旧锁清掉。
                 pid = 0
                 try:
-                    with open(LOCK, encoding="utf-8", errors="replace") as lf:
+                    with open(lock, encoding="utf-8", errors="replace") as lf:
                         pid = int((lf.read().strip() or "0"))
                 except Exception:
                     pid = 0
                 if pid and pid != os.getpid() and not _pid_alive(pid):
                     log("清掉已经死掉的 dbask 留下的锁（pid %d）" % pid)
                     try:
-                        os.remove(LOCK)
+                        os.remove(lock)
                     except OSError:
                         pass
                     continue
                 try:
-                    if time.time() - os.path.getmtime(LOCK) > 1800:  # 陈旧锁
-                        os.remove(LOCK)
+                    if time.time() - os.path.getmtime(lock) > 1800:  # 陈旧锁
+                        os.remove(lock)
                         continue
                 except OSError:
                     pass
@@ -1472,7 +1604,7 @@ def with_lock(fn):
                 waited = time.time() - t0
                 if waited > 600:
                     try:
-                        age = time.time() - os.path.getmtime(LOCK)
+                        age = time.time() - os.path.getmtime(lock)
                     except OSError:
                         age = -1
                     log("等锁超过 10 分钟，放弃（持有者 pid=%s，锁已存在 %.0fs）" % (pid, age))
@@ -1484,7 +1616,7 @@ def with_lock(fn):
             return fn(args)
         finally:
             try:
-                os.remove(LOCK)
+                os.remove(lock)
             except OSError:
                 pass
 
@@ -1529,7 +1661,7 @@ def _ask(args) -> int:
     # 清掉上一轮遗留的停止标记：那个进程已经退出，没人消费它，
     # 留着会让这一轮刚发出去就被自己按停（2026-12-05 踩过）。
     try:
-        os.remove(STOP_FLAG)
+        os.remove(_stop_flag())
     except OSError:
         pass
 
@@ -1549,7 +1681,7 @@ def _ask(args) -> int:
         path = save_draft(draft)
         log("输入框里有草稿，已备份到 %s（%d 字），继续发送" % (path, len(draft)))
 
-    for _t in restore_doubao_window(_own_hwnd(cdp)):
+    for _t in restore_doubao_window(_own_hwnd(cdp), tid=cdp.tid if cdp.key else ""):
         log("窗口原先最小化，已还原：%s" % _t)
         time.sleep(1.5)
 
@@ -1617,9 +1749,17 @@ def _ask(args) -> int:
         # 12-07 10:03 实测：窗口被最小化或被别的窗口挡住时 send 返回非 clicked，
         # 桥直接报「没找到发送按钮」，整轮白丢。这里还原窗口后再试两次。
         log("发送键没点上（%s），还原窗口后重试" % st)
-        for _t in restore_doubao_window(_own_hwnd(cdp)):
+        for _t in restore_doubao_window(_own_hwnd(cdp), tid=cdp.tid if cdp.key else ""):
             log("窗口原先最小化，已还原：%s" % _t)
         time.sleep(2.0)
+        # 重试前再看一眼：上一下 Enter 可能只是慢，其实已经发出去了（再发一遍就成了重复提问）。
+        try:
+            if not (cdp.draft() or "").strip():
+                log("重试前发现草稿已经不在，说明上一下其实发出去了，不再重发")
+                st = "clicked"
+                break
+        except Exception:
+            pass
         st = cdp.send(q)
     log("已发送（%s）：%s" % (st, q[:60]))
     if st != "clicked":
@@ -1818,13 +1958,16 @@ def main() -> int:
     p.add_argument("--want-model", default=None, help="发问前把豆包切到这个模型")
     p.add_argument("--want-effort", default=None, help="发问前把推理强度切到这一档")
     p.add_argument("--chat-id", default=None, help="钉在哪条豆包会话里（发问/按停前先切回去）")
+    p.add_argument("--win-key", default=None,
+                   help="这一轮属于哪个 Orca 会话：每个会话各用各的豆包窗口、各排各的队（不传 = 共用一个窗口）")
     args = p.parse_args()
-    global STREAM
+    global STREAM, WIN_KEY
     STREAM = bool(args.stream)
+    WIN_KEY = _safe_key(getattr(args, "win_key", None)) if OWN_WINDOW else ""
     try:
         if args.stop:
             # 不走 ask()/with_lock：锁此刻正被「正在生成的那一轮」握着，排队=永远等不到
-            click_stop(chat_id=getattr(args, "chat_id", None))
+            click_stop(chat_id=getattr(args, "chat_id", None), key=WIN_KEY or None)
             return 0
         return ask(args)
     except SystemExit as e:

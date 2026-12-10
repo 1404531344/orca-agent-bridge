@@ -55,32 +55,49 @@ def _pick(env_name, *candidates):
 DBASK = _pick("DOUBAO_DBASK", os.path.join(HERE, "dbask.py"), r"D:\Tools\db\v2\dbask.py")
 PYTHON = os.environ.get("DOUBAO_PYTHON") or sys.executable or "python"
 
-# 「停止」标记文件：桥收到 cancel 时先 touch 它（1 毫秒，写完就算桥被连锅端也无所谓），
+# 「停止」标记文件：桥收到 cancel 时先写它（1 毫秒，写完就算桥被连锅端也无所谓），
 # 正在生成的那个 dbask 会自己轮询到、自己点停止。
-STOP_FLAG = os.path.join(os.path.dirname(DBASK), "dbask.stop")
+STOP_FLAG = os.path.join(os.path.dirname(DBASK), "dbask.stop")      # 不分会话时的标记
+# 2026-12-10 起每个 Orca 会话各用各的豆包窗口（见 dbask.py 的「每个会话一个窗口」）。
+# 会话键就是 Orca 的会话编号（sessionId）。锁和停止标记都按它分开，文件名的拼法
+# 两边必须一致：原名在扩展名前加上「-会话键」，例如 dbask-doubao-1a2b.lock。
+# 不带会话键的调用（人工运行、旧版桥）一切照旧。
 
-# 预热的 CDP 连接（dbask.Cdp 实例）。cancel 之后 Orca 往往一秒内就把桥杀掉，
-# 现连（~0.8s）+ 起进程（~1.5s）都来不及，只有这条热连接能在几十毫秒内点下去。
-_stop_client = None
-_stop_client_lock = threading.Lock()
+
+def _safe_key(key=None) -> str:
+    """会话键只留文件名能用的字符。"""
+    return re.sub(r"[^A-Za-z0-9_-]", "_", str(key or ""))
+
+
+def _side_path(base: str, key=None) -> str:
+    k = _safe_key(key)
+    if not k:
+        return base
+    root, ext = os.path.splitext(base)
+    return "%s-%s%s" % (root, k, ext)
+
+
+def _write_stop_flag(key=None) -> None:
+    """给这个会话写下停止标记（不带会话键 = 共用方式的那一个）。"""
+    try:
+        with open(_side_path(STOP_FLAG, key), "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+    except Exception:
+        pass
 
 
 def _warm_stop_client():
-    """后台把按停用的 CDP 连接建好，别挡 serve 的主流程。"""
+    """后台先把取字脚本读进来（只读模块，不开窗口），按停时能快一点。"""
     def run():
-        global _stop_client
         try:
             d = os.path.dirname(os.path.abspath(DBASK))
             if d not in sys.path:
                 sys.path.insert(0, d)
             import dbask as _db
             _db.STREAM = True          # 让它的 log 走 stderr，别污染 ACP 的 stdout
-            c = _db.Cdp()
-            with _stop_client_lock:
-                _stop_client = (_db, c)
-            log("按停热连接已就绪")
+            log("按停用的取字脚本已读入")
         except Exception as e:
-            log("按停热连接预热失败：%r" % (e,))
+            log("预读取字脚本失败（按停时再读）：%r" % (e,))
     threading.Thread(target=run, name="warm-stop", daemon=True).start()
 
 # 一次问句最多等多久（秒）；dbask 自己还会补「继续」
@@ -127,11 +144,17 @@ WINDOW_LOCK = os.environ.get(
     "DOUBAO_WINDOW_LOCK", os.path.join(os.path.dirname(os.path.abspath(__file__)), "window.lock"))
 
 
+def _window_lock_path(key=None) -> str:
+    """这一轮排哪条队。带会话键时用这个会话自己的锁：每个会话各有一个豆包窗口，
+    不同会话不用互相等；同一个会话（比如它被重复打开）仍然一轮一轮来。"""
+    return _side_path(WINDOW_LOCK, key)
+
+
 class WindowLock:
     """跨进程独占豆包窗口。拿不到就等，等的时候回调一次提示。"""
 
     def __init__(self, path=WINDOW_LOCK):
-        self.path = path
+        self.path = _window_lock_path(path) if path == WINDOW_LOCK else path
         self.fh = None
 
     def acquire(self, on_wait=None, poll=2.0):
@@ -1058,11 +1081,13 @@ def run_dbask(question: str, new_task: bool, on_chunk=None, cancel_flag=None):
 
 
 def run_dbask_stream(question: str, new_task: bool, want_model=None, want_effort=None,
-                     on_event=None, cancel_flag=None, chat_id=None):
+                     on_event=None, cancel_flag=None, chat_id=None, win_key=None):
     """调 dbask --stream：边收事件边回调，返回 (ok, answer, error)。
 
     跟 run_dbask 的区别只有一个但很要命：不再等整段答案生成完才拿到文本，
     豆包每吐几个字就有一条 progress，桥立刻转给 Orca。
+
+    win_key：Orca 的会话编号。取字脚本按它给这个会话单独开一个豆包窗口、单独排队。
     """
     if not os.path.exists(PYTHON):
         PY = "python"
@@ -1080,6 +1105,8 @@ def run_dbask_stream(question: str, new_task: bool, want_model=None, want_effort
         args += ["--want-effort", str(want_effort)]
     if chat_id:
         args += ["--chat-id", str(chat_id)]
+    if win_key:
+        args += ["--win-key", _safe_key(win_key)]
     log("ask(stream): %s%s" % (question[:80], " (new task)" if new_task else ""))
     t0 = time.time()
     try:
@@ -1130,11 +1157,8 @@ def run_dbask_stream(question: str, new_task: bool, want_model=None, want_effort
         if cancel_flag is not None and cancel_flag.is_set():
             # 暂停要真的传到豆包桌面端：写停止标记 → 等正在跑的 dbask 自己去按停/刷新
             # （它拿到标记后 0.5 秒内动手，整条链路一般 3~5 秒收尾）→ 超时才强杀兜底。
-            try:
-                with open(STOP_FLAG, "w", encoding="utf-8") as f:
-                    f.write(str(os.getpid()))
-            except Exception:
-                pass
+            # 标记按会话分开：只让这一轮停，别的会话照常干活。
+            _write_stop_flag(win_key)
             give = time.time() + 12
             while proc.poll() is None and time.time() < give:
                 time.sleep(0.2)
@@ -1163,7 +1187,8 @@ class AcpServer:
         self.sessions = {}          # sessionId -> dict
         self.lock = threading.Lock()
         self.write_lock = threading.Lock()
-        self.prompt_lock = threading.Lock()   # 豆包只有一个窗口：一轮一轮来
+        # 每个 Orca 会话一把：同一个会话一轮一轮来；不同会话各有各的豆包窗口，可以同时跑
+        self.prompt_locks = {}
         self.current = None         # 正在跑的 prompt 线程信息
         self.active = 0             # 正在跑的轮数（stdin EOF 时据此决定要不要按停）
         self.mode = "default"       # 当前上报给 Orca 的权限模式（agent 侧取值）
@@ -1333,43 +1358,50 @@ class AcpServer:
             },
         })
 
-    def stop_generation(self, chat_id=None):
-        global _stop_client
+    def stop_generation(self, chat_id=None, win_key=None):
         """同步按停豆包桌面版里正在跑的那一轮。
 
         Orca 点暂停/停止时会发 session/cancel，但豆包自己不会停 —— 早先桥只是
         结束等待，桌面版还在那儿接着生成。**必须同步做**：Orca 发完 cancel 常常
         一秒内就断开 stdin，桥跟着退出，后台线程根本来不及跑。
+
+        win_key：哪个会话要停。每个会话各有各的豆包窗口和停止标记，只停它那一个。
         """
-        py = PYTHON if os.path.exists(PYTHON) else "python"
         # ① 先写停止标记（毫秒级）：正在跑的 dbask 会自己轮询到并点停止
+        _write_stop_flag(win_key)
+        py = PYTHON if os.path.exists(PYTHON) else "python"
+        # ② 直接连这个会话的窗口点一下（只找已经开着的窗口，不为按停新开）。
+        #    先切回这条会话，否则点的是「当前显示的那个对话」，不是正在生成的那个。
         try:
-            with open(STOP_FLAG, "w", encoding="utf-8") as f:
-                f.write(str(os.getpid()))
-        except Exception:
-            pass
-        # ② 有热连接就直接点（几十毫秒，赶在桥被杀之前）；先切回这条会话，
-        #    否则点的是「当前显示的那个对话」，不是正在生成的那个。
-        with _stop_client_lock:
-            pair = _stop_client
-        if pair:
-            db, c = pair
+            d = os.path.dirname(os.path.abspath(DBASK))
+            if d not in sys.path:
+                sys.path.insert(0, d)
+            import dbask as _db
+            _db.STREAM = True
+            c = None
             try:
+                c = _db.Cdp(key=_safe_key(win_key) or None, create=False)
                 # dbask 的 emit() 会往 stdout 写内部事件（{"type":"stopped",...}），
                 # 那不是 ACP 消息，混进协议流会让宿主读到无法识别的行。改道到 stderr。
                 with redirect_stdout(sys.stderr):
-                    v = db.click_stop(c, chat_id=chat_id)
-                log("已请求豆包停止生成（热连接）：%r" % (v,))
+                    v = _db.click_stop(c, chat_id=chat_id)
+                log("已请求豆包停止生成（直接连接）：%r" % (v,))
                 return True
-            except Exception as e:
-                log("热连接点击失败：%r（退回起进程）" % (e,))
-                with _stop_client_lock:
-                    _stop_client = None
-        # ③ 兜底：起一个 dbask --stop（已不抢锁）
+            finally:
+                if c is not None:
+                    try:
+                        c.ws.close()
+                    except Exception:
+                        pass
+        except Exception as e:
+            log("直接按停没成功（%r），退回起进程" % (e,))
+        # ③ 兜底：起一个 dbask --stop（不抢锁，也不新开窗口）
         try:
             cmd = [py, DBASK, "--stop"]
             if chat_id:
                 cmd += ["--chat-id", str(chat_id)]
+            if win_key:
+                cmd += ["--win-key", _safe_key(win_key)]
             r = subprocess.run(cmd, env=_utf8_env(),
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, timeout=10,
@@ -1578,18 +1610,15 @@ class AcpServer:
             # 所以不能只在 sess 存在时才动手 —— 按停豆包是全局动作，谁收到都该执行。
             log("cancel: %s（本进程%s该会话）" % (sid, "有" if sess else "没有"))
             # 先把停止标记落下：正在跑的 dbask（可能在别的进程里）看到就会去按停/刷新。
-            try:
-                with open(STOP_FLAG, "w", encoding="utf-8") as f:
-                    f.write(str(os.getpid()))
-            except Exception:
-                pass
-            # 再用热连接直接点一次（这条不依赖 dbask 活着，几十毫秒）
+            # 按会话分开写，只停这一个会话的那一轮。
+            _write_stop_flag(sid)
+            # 再直接连它的窗口点一次（不依赖 dbask 活着）
             # 新拉起的桥进程里没有 sess —— 那就回落到 chat_sessions.json 里钉住的会话，
             # 否则 chat_id=None 会去点「当前显示的对话」，把用户正看的那一轮误停掉。
             cancel_chat = (sess or {}).get("chat_id") or _load_chat_map().get(sid)
             if not cancel_chat:
-                log("cancel: 没有钉住的豆包会话，按停只作用于正在生成的那条")
-            self.stop_generation(cancel_chat)
+                log("cancel: 没有钉住的豆包会话，按停只作用于这个会话窗口里正在生成的那条")
+            self.stop_generation(cancel_chat, win_key=sid)
             # 关键：不能立刻 return —— Orca 发完 cancel 一秒内就关 stdin，桥跟着退出，
             # 而刷新会话要几秒钟才落地。这里守着等 dbask 把停止动作做完（最多 15 秒）。
             if self.active > 0:
@@ -1726,23 +1755,23 @@ class AcpServer:
             question = question + REPLY_RULE_TEXT
 
         def worker():
-            # 豆包只有一个对话窗口：两个 session 同时发问会把面板刷乱。
-            # 排队（先给个提示），而不是让两边互相踩。
-            if not self.prompt_lock.acquire(blocking=False):
-                self.send_chunk(sid, "（豆包上一个任务还没结束，这条排队等待…）\n\n")
-                self.prompt_lock.acquire()
-            # 跨进程锁：Orca 里别的豆包机器人（比如「豆包-手」）是另一个进程，
-            # 上面那把锁管不到它。整轮独占窗口，轮到谁谁才切会话、发问。
-            wl = WindowLock()
+            # 同一个会话一轮一轮来（它只有一个豆包窗口）。
+            plock = self.prompt_locks.setdefault(sid, threading.Lock())
+            if not plock.acquire(blocking=False):
+                self.send_chunk(sid, "（这个会话的上一条还没结束，这条排队等待…）\n\n")
+                plock.acquire()
+            # 跨进程锁：按会话分开。每个 Orca 会话各有各的豆包窗口，不同会话可以同时
+            # 干活，不用互相等；同一个会话如果被重复打开（两个进程），仍然一轮一轮来。
+            wl = WindowLock(_window_lock_path(sid))
             noted = []
 
             def _wait_note():
                 noted.append(1)
                 try:
-                    self.send_chunk(sid, "（豆包窗口正被另一个机器人占用，这条排队等它跑完…）\n\n")
+                    self.send_chunk(sid, "（这个会话的豆包窗口正被另一轮占用，这条排队等它跑完…）\n\n")
                 except Exception:
                     pass
-                log("跨进程锁：豆包窗口被别的机器人占用，排队等待（pid=%d）" % os.getpid())
+                log("跨进程锁：这个会话的豆包窗口被占用，排队等待（pid=%d）" % os.getpid())
 
             got = wl.acquire(on_wait=_wait_note)
             self.active += 1
@@ -1752,7 +1781,7 @@ class AcpServer:
                 self.active -= 1
                 if got:
                     wl.release()
-                self.prompt_lock.release()
+                plock.release()
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1933,7 +1962,7 @@ class AcpServer:
             want_effort=want_effort,
 
             on_event=on_event, cancel_flag=sess["cancelled"],
-            chat_id=pin_chat)
+            chat_id=pin_chat, win_key=sid)
         # 用户在桌面版换过模型（超过 10 秒）→ 不强制切回，改为读真实值回推给 Orca
         if (time.time() - float(getattr(self, "model_ack_at", 0) or 0)) > 10:
             try:
@@ -2004,15 +2033,11 @@ class AcpServer:
                 log("stdin EOF -> exit（在跑 %d 轮）" % self.active)
                 if self.active > 0:
                     # Orca 关掉桥时豆包不会自己停，走之前先按停，别留个孤儿在写
-                    cid = None
-                    for s in list(self.sessions.values()):
-                        cid = cid or s.get("chat_id")
-                    try:
-                        with open(STOP_FLAG, "w", encoding="utf-8") as f:
-                            f.write(str(os.getpid()))
-                    except Exception:
-                        pass
-                    self.stop_generation(cid)
+                    for _s, _st in list(self.sessions.items()):
+                        try:
+                            self.stop_generation(_st.get("chat_id"), win_key=_s)
+                        except Exception as e:
+                            log("退出前按停 %s 失败：%r" % (_s, e))
                     # 守着等刷新落地（最多 15 秒），否则进程一退动作就白做了
                     deadline = time.time() + 15
                     while self.active > 0 and time.time() < deadline:
