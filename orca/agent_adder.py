@@ -285,7 +285,7 @@ def add_to_orca(agent_id, label, command, args, home="", icon=""):
         if agent_id not in ("doubao", "qwenwork", "workbuddy"):
             more += ["--label", json.dumps(label, ensure_ascii=False), "--command", "%s=%s" % (agent_id, command)]
         if not icon and agent_id not in ("doubao", "qwenwork", "workbuddy"):
-            return False, "1.4.299 上新加的智能体需要图标（--icon 选一个 png 文件）"
+            return False, "现在的 Orca（1.4.299 / 1.4.302）还不能从这里加别的程序，目前只能加豆包、WorkBuddy、千问办公"
         return run_orca_tool("把「%s」加入 Orca" % label, "orca_chain_14299.py", more)
     # 参数是 JSON 数组。经过 cmd 再到 python，双引号会被吃掉一层，所以写成 \" 形式
     more = ["--id", json.dumps(agent_id), "--label", json.dumps(label, ensure_ascii=False),
@@ -693,7 +693,9 @@ HELP_TEXT = (
     "• 显示「还没加入」：选中它，点右下角「加入」。过程中 Orca 会自动重启，等它回来即可。\n"
     "• 想去掉某个：选中它，点「卸载」。\n"
     "• 「自检」：检查这三个应用能不能连上。有问题的行是红色的，按那一行的说明处理。\n"
-    "• 想加别的程序，或者想再复制出一个独立的豆包（分身）：点左下角「添加其他程序…」。\n"
+    "• 目前只能加这三个应用。想再复制出一个独立的豆包（分身）：点左下角「添加其他程序…」→「创建豆包分身…」。"
+    "分身现在只能创建，还不能加进 Orca。\n"
+    "• 「其他程序的路径」是给以后加别的程序准备的，现在填了也加不进 Orca。\n"
     "• 想反悔：「复原…」可以把 Orca 还原到上一次操作之前的状态。\n\n"
     "每次加入或卸载之前都会自动备份，机器人和聊天记录不受影响。"
 )
@@ -731,7 +733,7 @@ def run_gui():
 
     top = ttk.Frame(root, padding=(12, 10, 12, 2))
     top.pack(fill="x")
-    ttk.Label(top, text="把豆包、WorkBuddy、千问办公加进 Orca 的智能体下拉框，或者从里面去掉。").pack(side="left")
+    ttk.Label(top, text="目前支持把豆包、WorkBuddy、千问办公加进 Orca，也可以从 Orca 里去掉。加进去以后，在 Orca 里新建机器人时就能选它。").pack(side="left")
 
     # 「添加其他程序」平时收起来：多数人只用上面这三个
     adv = ttk.Frame(root, padding=(12, 6, 12, 4))
@@ -887,6 +889,7 @@ def run_gui():
                     post("")
                     post("完成：%s（端口 %s）" % (res.get("name"), res.get("port")))
                     post("启动：%s" % res.get("starter"))
+                    post("注意：分身现在只能创建，还不能加进 Orca，所以在 Orca 里暂时选不到它。")
                 except Exception as exc:
                     post("失败：%r" % (exc,))
                 finally:
