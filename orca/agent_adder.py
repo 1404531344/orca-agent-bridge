@@ -899,12 +899,26 @@ def run_gui():
         name_var = tk.StringVar(value="豆包分身")
         ttk.Entry(frm, textvariable=name_var, width=28).grid(row=0, column=1, padx=8, sticky="w")
 
-        ttk.Label(frm, text="目录").grid(row=1, column=0, sticky="w", pady=(6, 0))
-        dir_var = tk.StringVar(value=cd.default_clone_dir())
+        # 目录跟着名字走：固定是「存放位置\名字」，所以这里只填存放位置，目录只显示、不能单独改
+        ttk.Label(frm, text="存放位置").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        dir_var = tk.StringVar(value=os.path.dirname(cd.default_clone_dir()))
         ttk.Entry(frm, textvariable=dir_var, width=42).grid(row=1, column=1, padx=8, pady=(6, 0), sticky="w")
 
+        ttk.Label(frm, text="目录").grid(row=2, column=0, sticky="w", pady=(6, 0))
+        full_var = tk.StringVar()
+
+        def sync_dir(*_a):
+            full_var.set(os.path.join(dir_var.get().strip() or "?", name_var.get().strip() or "豆包分身"))
+
+        name_var.trace_add("write", sync_dir)
+        dir_var.trace_add("write", sync_dir)
+        sync_dir()
+        ttk.Label(frm, textvariable=full_var, width=42).grid(row=2, column=1, padx=8, pady=(6, 0), sticky="w")
+        ttk.Label(frm, text="目录和名字总是一样的。名字已经被别的分身用了，会自动改成「名字2」「名字3」。",
+                  foreground="#666", wraplength=430).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
         log_box = tk.Text(frm, height=10, width=66, wrap="word")
-        log_box.grid(row=3, column=0, columnspan=2, pady=(10, 0))
+        log_box.grid(row=4, column=0, columnspan=2, pady=(10, 0))
 
         def append(msg):
             log_box.insert("end", str(msg) + "\n")
@@ -918,22 +932,23 @@ def run_gui():
 
             def work():
                 try:
-                    res = cd.create_clone(dir_var.get().strip(), name_var.get().strip(),
+                    res = cd.create_clone(full_var.get().strip(), name_var.get().strip(),
                                           do_bridge=True, log=post)
                     post("")
                     post("完成：%s（端口 %s）" % (res.get("name"), res.get("port")))
+                    post("目录：%s" % res.get("target"))
                     post("启动：%s" % res.get("starter"))
                     post("接着：关掉这个窗口，在主窗口点「重新扫描」，列表里会多出「%s」一行，选中它点「加入」。" % res.get("name"))
                 except Exception as exc:
-                    post("失败：%r" % (exc,))
+                    post("失败：%s" % (exc,))
                 finally:
                     root.after(0, lambda: btn.state(["!disabled"]))
 
             threading.Thread(target=work, daemon=True).start()
 
         btn = ttk.Button(frm, text="创建", command=do_create)
-        btn.grid(row=2, column=0, pady=(10, 0), sticky="w")
-        ttk.Button(frm, text="关闭", command=dlg.destroy).grid(row=2, column=1, pady=(10, 0), sticky="w")
+        btn.grid(row=5, column=0, pady=(10, 0), sticky="w")
+        ttk.Button(frm, text="关闭", command=dlg.destroy).grid(row=5, column=1, pady=(10, 0), sticky="w")
 
     def open_restore():
         """列出每次操作之前留下的备份，选一个就把 Orca 还原成那时的状态。"""
