@@ -512,6 +512,8 @@ def _why_no_answer(err: str) -> str:
     是草稿挡着、窗口被挡住、还是会话被切走——重发一百次也是同一个结果。
     """
     e = err or ""
+    if "queued-unsent" in e:
+        return "豆包正在处理另一个任务，这一条已排在它后面，但等了很久还没轮到；稍后在这里重发一次"
     if "草稿" in e:
         return "豆包输入框里有没发出去的草稿，桥已经把它存进 drafts/ 了，正在覆盖重试"
     if "chat-switch" in e or "left-chat" in e:

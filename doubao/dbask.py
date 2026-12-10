@@ -204,6 +204,31 @@ def _win_hwnds():
         return []
 
 
+def _app_busy(cdp) -> bool:
+    """这个豆包里有没有任务正在生成。
+
+    cdp.busy() 只看桥连着的那个页面。生成中的任务如果显示在别的窗口（用户自己开的
+    那个），桥这个页面上就没有停止按钮，会被当成空闲。所以再把这个豆包的其他对话页
+    也看一遍（只读）。
+    """
+    try:
+        if cdp.busy():
+            return True
+    except Exception:
+        pass
+    try:
+        mine = getattr(cdp, "tid", "") or ""
+        for t in _chat_pages():
+            if t.get("id") == mine:
+                continue
+            if _eval_on(t, "!![...document.querySelectorAll(%r)].filter(b=>b.offsetParent!==null).length"
+                        % SEL_STOP):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def _minimize_own_window(tid: str, hwnd: int) -> None:
     """把桥自己的专用窗口最小化，不激活、不抢前台。"""
     try:
@@ -1623,11 +1648,37 @@ def _ask(args) -> int:
                 break
         except Exception:
             pass
+    if not acked and _app_busy(cdp):
+        # 2026-12-10 19:08 实测：豆包里另有一个任务正在生成时（比如它自己的定时任务），
+        # 发出去的这句话不会立刻出现在气泡里，而是被豆包「排队」—— 显示在输入框上方
+        # 那一条，等当前任务做完才真正发出。桥等了 4 秒就放弃，报的却是「没找到发送按钮」，
+        # 而那句话稍后真的会发出去，回答却没人收。所以这里改成：确认是在排队就继续等。
+        log("豆包正在处理另一个任务，这句话已排队，等它做完再发出（最多等 %d 秒）" % args.queue_wait)
+        emit({"type": "queued"})
+        _tq = time.time()
+        _free_at = 0
+        while time.time() - _tq < args.queue_wait:
+            time.sleep(1.5)
+            try:
+                if qk and qk in re.sub(r"\s+", "", cdp.last_bubble() or ""):
+                    acked = True
+                    break
+            except Exception:
+                pass
+            if not _app_busy(cdp):
+                # 另一个任务做完了：再给 20 秒让排队的话发出来
+                _free_at = _free_at or time.time()
+                if time.time() - _free_at > 20:
+                    break
+            else:
+                _free_at = 0
+        log("排队等待结束：已发出=%s，用了 %.0f 秒" % (acked, time.time() - _tq))
     if not acked:
         # 没确认到气泡就往下走，会在空窗期把上一条回答当成本轮产出（实测串过）。
-        log("发送后 4 秒没在气泡里确认到这句话，本轮放弃")
+        log("发送后没在气泡里确认到这句话，本轮放弃")
         emit({"type": "final", "ok": False, "question": q, "answer": "",
-              "chars": 0, "continued": 0, "error": "send-unconfirmed"})
+              "chars": 0, "continued": 0,
+              "error": "queued-unsent" if _app_busy(cdp) else "send-unconfirmed"})
         return 5
     emit({"type": "sent", "round": 0, "chars": len(q)})
 
@@ -1757,6 +1808,8 @@ def main() -> int:
     p.add_argument("--max-continue", type=int, default=3)
     p.add_argument("--timeout", type=int, default=240, help="每轮等待上限（秒）")
     p.add_argument("--busy-wait", type=int, default=180, help="豆包在输出时最多等它多久（秒）")
+    p.add_argument("--queue-wait", type=int, default=900,
+                   help="豆包在处理别的任务、这句话被排队时，最多等它多久（秒）")
     p.add_argument("--idle", type=int, default=8, help="连续多少秒无变化算停（秒）")
     p.add_argument("--force", action="store_true", help="覆盖输入框里的草稿")
     p.add_argument("--force-busy", action="store_true", help="豆包正在输出也强插")
