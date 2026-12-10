@@ -351,6 +351,83 @@ def do_action(row):
     return False, "这一项没有可执行的操作"
 
 
+def _safe_to_wipe(path):
+    """彻底删除前的一道保险：只删足够深的具体目录，不碰盘符根目录、用户目录、桌面和本工具所在的地方。"""
+    try:
+        p = os.path.normcase(os.path.abspath(path))
+    except Exception:
+        return False
+    if not os.path.isabs(path) or len(p) < 12 or p == os.path.normcase(os.path.abspath(os.sep)):
+        return False
+    desktop = os.path.expanduser("~/Desktop")
+    try:
+        import clone_doubao as _cd
+        desktop = _cd.DESKTOP or desktop
+    except Exception:
+        pass
+    for keep in (os.path.expanduser("~"), desktop, HERE):
+        if os.path.normcase(os.path.abspath(keep)) == p:
+            return False
+    return not os.path.normcase(os.path.abspath(HERE)).startswith(p)
+
+
+def _wipe_dir(path, log=print):
+    """彻底删除一个目录，偶尔有程序占着里面的文件，所以重试几次。"""
+    if not path or not os.path.isdir(path):
+        return True
+    for i in range(4):
+        shutil.rmtree(path, ignore_errors=True)
+        if not os.path.exists(path):
+            log("已彻底删除：%s" % path)
+            return True
+        time.sleep(1 + i)
+    log("没删干净（可能还有程序占着），可以稍后手动删除：%s" % path)
+    return False
+
+
+def remove_clone(entry, wipe=False, log=print):
+    """删一个豆包分身（「豆包分身」窗口里的「删除选中的分身」用）。
+
+    做的事：关掉它的豆包窗口和桥 → 加进过 Orca 的从 Orca 里移除（Orca 会重启）→
+    移走桌面快捷方式 → 从分身列表里去掉。
+    wipe=False：数据目录改名封存，没有真删，以后还能找回；
+    wipe=True：数据目录和它自己的那套桥彻底删除。
+    返回：删除前它在不在 Orca 里。
+    """
+    import clone_doubao as cd
+    if not entry.get("agent"):
+        # 传进来的是创建时的返回结果（里面没有 id）：按数据目录在登记表里找回那一条
+        found = next((c for c in cd.load_clones()
+                      if entry.get("user_data") and c.get("user_data") == entry.get("user_data")), None)
+        if found:
+            entry = found
+    aid = entry.get("agent") or ""
+    was_in = bool(in_orca(aid)) if aid else False
+    name = entry.get("name") or aid
+    cd.delete_clone(entry, not wipe, log)
+    if wipe:
+        for d in (entry.get("user_data") or "", entry.get("bridge") or ""):
+            if d and _safe_to_wipe(d):
+                _wipe_dir(d, log)
+            elif d:
+                log("这个路径不像分身自己的目录，没有删：%s" % d)
+    # 启动脚本；分身文件夹空了就一并去掉（里面还有东西就留着）
+    target = os.path.dirname(entry.get("user_data") or "")
+    if target and os.path.isdir(target):
+        starter = os.path.join(target, "启动%s.bat" % name)
+        try:
+            if os.path.exists(starter):
+                os.remove(starter)
+        except OSError:
+            pass
+        try:
+            if not os.listdir(target):
+                os.rmdir(target)
+        except OSError:
+            pass
+    return was_in
+
+
 # ---------------------------------------------------------------- 体检（只读）
 # 「加入 / 卸载」之后自动跑一遍，窗口里就能看到结果，用户不用再去敲 bridge-doctor.ps1
 # 或 orca_send.py --probe。这里只读：不启停任何进程、不改任何文件。
@@ -960,8 +1037,23 @@ def run_gui():
         ttk.Label(frm, text="目录和名字总是一样的。名字已经被别的分身用了，会自动改成「名字2」「名字3」。",
                   foreground="#666", wraplength=430).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
-        log_box = tk.Text(frm, height=10, width=66, wrap="word")
-        log_box.grid(row=4, column=0, columnspan=2, pady=(10, 0))
+        log_box = tk.Text(frm, height=8, width=66, wrap="word")
+        log_box.grid(row=7, column=0, columnspan=2, pady=(10, 0))
+
+        # 已创建的分身：每个一行，选中后可以删除
+        ttk.Label(frm, text="已创建的分身", foreground="#666").grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(14, 2))
+        clone_box = tk.Listbox(frm, height=4, width=66, font=("Microsoft YaHei UI", 10))
+        clone_box.grid(row=5, column=0, columnspan=2, sticky="we")
+
+        def refresh_clones():
+            clone_box.delete(0, "end")
+            for c in cd.load_clones():
+                # 名字后面带上文件夹名：以前建的分身，名字和文件夹可能不一样
+                folder = os.path.basename(os.path.dirname(str(c.get("user_data") or "").rstrip("\\/")))
+                clone_box.insert("end", "%s    ·    %s" % (c.get("name") or c.get("agent"), folder or "（没有目录）"))
+            if not cd.load_clones():
+                clone_box.insert("end", "（还没有分身）")
 
         def append(msg):
             log_box.insert("end", str(msg) + "\n")
@@ -969,6 +1061,51 @@ def run_gui():
 
         def post(msg):
             root.after(0, lambda m=msg: append(m))
+
+        def do_delete():
+            sel = clone_box.curselection()
+            items = cd.load_clones()
+            if not sel or sel[0] >= len(items) or not items:
+                messagebox.showinfo("请选择", "先在「已创建的分身」里点一个要删除的分身", parent=dlg)
+                return
+            entry = items[sel[0]]
+            name = entry.get("name") or entry.get("agent")
+            joined = in_orca(entry.get("agent") or "")
+            how = "从 Orca 里移除（Orca 会自动重启，要等一会儿）" if joined else "它没有加进 Orca，Orca 不会重启"
+            if not messagebox.askyesno(
+                    "确认删除", "删除分身「%s」？\n\n会做这几件事：\n"
+                    "1. 关掉它的豆包窗口和桥\n2. %s\n3. 移走它的桌面快捷方式\n"
+                    "4. 从分身列表里去掉\n\n是否继续？" % (name, how), parent=dlg):
+                return
+            wipe = messagebox.askyesnocancel(
+                "它的数据怎么处理",
+                "「%s」的登录信息、聊天记录和它自己的那套桥：%s\n\n"
+                "选「是」：彻底删除，以后找不回来\n"
+                "选「否」：改名封存，不真删，以后还能找回\n"
+                "选「取消」：不删这个分身" % (name, os.path.dirname(entry.get("user_data") or "")), parent=dlg)
+            if wipe is None:
+                return
+            del_btn.state(["disabled"])
+
+            def work():
+                try:
+                    remove_clone(entry, bool(wipe), log=post)
+                    post("")
+                    post("完成：「%s」已删除。" % name)
+                    if joined:
+                        post("Orca 正在按新的名单重启，稍等一会儿；主窗口点「重新扫描」可以看到最新状态。")
+                except Exception as exc:
+                    post("删除过程中出错：%s" % (exc,))
+                finally:
+                    def done():
+                        refresh_clones()
+                        del_btn.state(["!disabled"])
+                        run_scan()
+                        if joined:
+                            health_after_action()
+                    root.after(0, done)
+
+            threading.Thread(target=work, daemon=True).start()
 
         def do_create():
             btn.state(["disabled"])
@@ -990,8 +1127,13 @@ def run_gui():
             threading.Thread(target=work, daemon=True).start()
 
         btn = ttk.Button(frm, text="创建", command=do_create)
-        btn.grid(row=5, column=0, pady=(10, 0), sticky="w")
-        ttk.Button(frm, text="关闭", command=dlg.destroy).grid(row=5, column=1, pady=(10, 0), sticky="w")
+        btn.grid(row=8, column=0, pady=(10, 0), sticky="w")
+        del_row = ttk.Frame(frm)
+        del_row.grid(row=8, column=1, pady=(10, 0), sticky="w")
+        del_btn = ttk.Button(del_row, text="删除选中的分身", command=do_delete)
+        del_btn.pack(side="left")
+        ttk.Button(del_row, text="关闭", command=dlg.destroy).pack(side="left", padx=(10, 0))
+        refresh_clones()
 
     def open_restore():
         """列出每次操作之前留下的备份，选一个就把 Orca 还原成那时的状态。"""
