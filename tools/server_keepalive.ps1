@@ -156,6 +156,26 @@ function Invoke-Probe {
     $cooling = $false
     if ($st.lastStartAt -and ((Get-Date) - $st.lastStartAt).TotalSeconds -lt $CooldownSec) { $cooling = $true }
 
+    # 12-10 订正（#64 第三次撞）：手工 restart_server.ps1 起的是 python.exe，keepalive 起的是 pythonw.exe，
+    # 重启脚本「先杀后起」的空窗正好落进本轮探测 → 判 MISS 再起一个 → 两个实例抢 8770，
+    # 后起的变假活，双实例同时写 server.log 会让行号证据全部失真。
+    # 只要本机还有「别的解释器跑着 server.py」，就先当启动中不抢；连 3 轮（约 30 秒）还不起才按 MISS 处理。
+    if (-not $listen -and $procs.Count -eq 0) {
+        $anySrv = @()
+        foreach ($p in (Get-CimInstance Win32_Process -Filter "Name='python.exe' or Name='pythonw.exe'" -ErrorAction SilentlyContinue)) {
+            if ($p.CommandLine -and $p.CommandLine -match 'server\.py') { $anySrv += $p.ProcessId }
+        }
+        if ($anySrv.Count -gt 0) {
+            if ($st.misses -lt 3) {
+                $st.misses = $st.misses + 1
+                L ("BOOTING {0}/3 other-interp server.py alive pid={1}, 本轮不抢起" -f $st.misses, ($anySrv -join ','))
+                Save-State @{ misses = $st.misses; fakeAlive = 0; alert = $st.alert; lastOkAt = (FmtT $st.lastOkAt); lastStartAt = (FmtT $st.lastStartAt) }
+                return 0
+            }
+            L ("BOOTING-STUCK pid={0} 已连 3 轮未见 LISTEN，改按 MISS 处理" -f ($anySrv -join ','))
+        }
+    }
+
     if ($procs.Count -gt 0) {
         $fa = $st.fakeAlive + 1
         $pids = ($procs | ForEach-Object { $_.ProcessId }) -join ','
