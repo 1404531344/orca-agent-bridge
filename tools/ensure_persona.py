@@ -9,7 +9,9 @@ SOUL.md（每轮会话都会读，且不会被 Orca 覆写）。新建的 bot �
     `.orca\\bots` 下几十个历史目录一律不碰；
   - 只改「还是默认模板」的 SOUL.md（短、且含默认句），已自定义的一律不碰；
   - 改写前备份 SOUL.md.bak-<时分秒>；
-  - 按 agent 选角色模板：doubao/doubao2 → 干活的手；qwenwork → 大脑；codebuddy → 监工。
+  - 按 agent 选角色模板：doubao、doubao2、doubao3…（豆包分身）→ 干活的手，设定里用
+    机器人自己的名字，所以新建的豆包分身机器人不用再手动写设定；
+    qwenwork → 大脑；codebuddy / workbuddy → 监工。
 
 用法：
   python ensure_persona.py --dry-run     # 只看会改哪些
@@ -20,6 +22,7 @@ import argparse
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -116,18 +119,31 @@ def active_folders():
 
 def pick_role(agent):
     a = (agent or "").lower()
-    if a in ("doubao", "doubao2"):
+    if a == "doubao" or re.fullmatch(r"doubao\d+", a):
+        # doubao2、doubao3… 是豆包分身：和主豆包一样是干活的手，设定里用它自己的名字
         return "hand"
     if a == "qwenwork":
         return "brain"
-    if a == "codebuddy":
+    if a in ("codebuddy", "workbuddy"):
+        # 这个智能体早先叫 codebuddy，现在叫 workbuddy，都是监工
         return "supervisor"
     return "hand"
 
 
 def is_default(text):
+    """还是不是 Orca 新建机器人时自带的那份空设定。
+
+    Orca 换过默认模板：旧的一份里有「until my owner says I can」，
+    新的一份是「Describe 某某 here: what it is for…」。两种都认，否则新建的机器人
+    （包括新建的豆包分身机器人）会被当成「已自定义」，一直没有人设。
+    """
     t = (text or "").strip()
-    return len(t) < 420 and DEFAULT_MARK in t
+    if len(t) >= 420:
+        return False
+    if DEFAULT_MARK in t:
+        return True
+    head = t.split("\n", 1)[-1].strip() if t else ""
+    return bool(re.match(r"^Describe .+ here: what it is for", head))
 
 
 def main():
