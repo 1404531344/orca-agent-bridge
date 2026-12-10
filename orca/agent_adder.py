@@ -688,7 +688,7 @@ IDLE_OK = {"千问办公"}
 
 def health_summary(rows=None, minutes=HEALTH_MINUTES, ops=False):
     """把明细压成大白话：{level, item, state, why}，level = ok / warn / bad。只读。
-    ops=True 时再带上整体运转的三项检查（定时任务、两个桥抢窗口、活堆着没人管）。"""
+    ops=True 时再带上整体运转的三项检查（定时任务、多余的桥、活堆着没人管）。"""
     rows = rows if rows is not None else health_rows(minutes)
     out = []
 
@@ -765,13 +765,11 @@ def clone_summary():
         else:
             out.append({"level": "ok", "item": item, "state": "没打开", "why": where})
     return out
-# 原来由「自检.cmd」负责，现在并进工具里的「自检」：定时任务、两个桥抢窗口、活堆着没人管。
+# 原来由「自检.cmd」负责，现在并进工具里的「自检」：定时任务、多余的桥、活堆着没人管。
 # 全部只读：不登记任务、不结束进程、不写任何文件。
 
 # 会定时做事的计划任务。这台电脑上没有这些任务时就整项跳过。
 TASKS = ("Cave2-Watchdog", "Cave2-ServerKeepalive", "Cave2-StallJudge", "Cave2-QueueDispatch", "OrcaBotPersona")
-# 桥连应用窗口用的调试端口（豆包分身用 9227）
-DUP_PORTS = (9222, 9225, 9227)
 
 
 def _run_hidden(argv, timeout):
@@ -832,40 +830,39 @@ def stall_rows():
 
 
 def dup_bridge_rows():
-    """有没有两个桥同时连着同一个应用窗口（会互相抢窗口、丢消息）。"""
+    """有没有多余的桥连着同一个应用窗口。
+
+    每个机器人在 Orca 里有两个对话（它自己的对话、群对话），各带一个桥，所以同一条线有 2 个桥进程是正常的。
+    超过 2 个才可能是 Orca 重启前留下的旧进程（会抢窗口、丢消息）。
+    按「桥脚本所在的目录」分组：一个目录就是一条线（主豆包、每个分身、WorkBuddy、千问办公各一个目录）。"""
     try:
         import psutil
     except ImportError:
         return []
-    groups, unknown = {}, 0
+    groups = {}
     for p in psutil.process_iter(["pid", "cmdline"]):
         try:
             argv = p.info.get("cmdline") or []
-            scripts = [os.path.basename(a) for a in argv if str(a).lower().endswith("_acp.py")]
+            scripts = [a for a in argv if str(a).lower().endswith("_acp.py")]
             if not scripts:
                 continue
-            port = None
-            try:
-                for c in p.net_connections(kind="tcp4"):
-                    if c.raddr and c.raddr.port in DUP_PORTS:
-                        port = c.raddr.port
-                        break
-            except Exception:  # noqa: BLE001
-                unknown += 1
-            groups.setdefault((scripts[0], port), []).append(p.info["pid"])
+            line = os.path.dirname(os.path.normcase(os.path.abspath(scripts[0])))
+            groups.setdefault(line, []).append(p.info["pid"])
         except Exception:  # noqa: BLE001
             continue
     if not groups:
         return []
-    if unknown:
-        # 读不到端口时不猜：豆包分身本来就有两个同名桥，按脚本名分组会误报
-        return []
-    dups = [(k, v) for k, v in groups.items() if len(v) > 1]
+    dups = [(k, v) for k, v in groups.items() if len(v) > 2]
     if dups:
         k, v = dups[0]
-        return [{"level": "bad", "item": "两个桥抢窗口", "state": "有 %d 个桥连着同一个窗口" % len(v),
-                 "why": "「%s」有多个进程（端口 %s），会互相抢窗口、丢消息。运行 tools\\bridge_doctor.ps1 -Fix 可清掉多余的" % (k[0], k[1])}]
-    return [{"level": "ok", "item": "两个桥抢窗口", "state": "没有", "why": ""}]
+        return [{"level": "warn", "item": "多余的桥", "state": "有一条线开了 %d 个桥" % len(v),
+                 "why": "「%s」正常是 2 个（机器人自己的对话、群对话各一个）。机器人如果只在一个群里，多出来的多半是 Orca "
+                        "重启前留下的旧进程，会抢窗口、丢消息：用 tools\\bridge_doctor.ps1 查看，确认后加 -Fix 清掉最旧的" % os.path.basename(k)}]
+    two = sorted(os.path.basename(k) for k, v in groups.items() if len(v) == 2)
+    if two:
+        return [{"level": "ok", "item": "多余的桥", "state": "没有",
+                 "why": "每条线 2 个桥属正常：一个管机器人自己的对话，一个管群对话"}]
+    return [{"level": "ok", "item": "多余的桥", "state": "没有", "why": ""}]
 
 
 def ops_rows():
