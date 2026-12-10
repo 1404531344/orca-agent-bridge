@@ -163,12 +163,82 @@ def _browser_call(method, params):
         ws.close()
 
 
-def _save_win(tid: str) -> None:
+def _save_win(tid: str, hwnd: int | None = None) -> None:
     try:
+        old = {}
+        if os.path.exists(WIN_FILE):
+            with open(WIN_FILE, encoding="utf-8") as f:
+                old = json.load(f) or {}
+        data = {"targetId": tid, "hwnd": old.get("hwnd") if hwnd is None else hwnd}
         with open(WIN_FILE, "w", encoding="utf-8") as f:
-            json.dump({"targetId": tid}, f)
+            json.dump(data, f)
     except Exception:
         pass
+
+
+def _win_hwnds():
+    """这个豆包（或分身）自己的所有顶层窗口句柄。查不到进程编号时返回空列表。"""
+    if os.name != "nt":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        u32 = ctypes.windll.user32
+        own = set(_own_pids())
+        if not own:
+            return []
+        out = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _cb(hwnd, _lp):
+            pid = wintypes.DWORD(0)
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value in own and u32.GetWindowTextLengthW(hwnd):
+                out.append(hwnd)
+            return True
+
+        u32.EnumWindows(_cb, 0)
+        return out
+    except Exception:
+        return []
+
+
+def _minimize_own_window(tid: str, hwnd: int) -> None:
+    """把桥自己的专用窗口最小化，不激活、不抢前台。"""
+    try:
+        wid = _browser_call("Browser.getWindowForTarget", {"targetId": tid}).get("windowId")
+        if wid:
+            _browser_call("Browser.setWindowBounds",
+                          {"windowId": wid, "bounds": {"windowState": "minimized"}})
+    except Exception as e:
+        log("最小化专用窗口（调试接口）没成功：%r" % (e,))
+    if hwnd and os.name == "nt":
+        try:
+            import ctypes
+
+            for _ in range(10):            # 窗口可能还没显示出来，最多等 3 秒
+                if ctypes.windll.user32.IsIconic(hwnd):
+                    return
+                ctypes.windll.user32.ShowWindow(hwnd, 7)      # SW_SHOWMINNOACTIVE
+                time.sleep(0.3)
+        except Exception as e:
+            log("最小化专用窗口没成功（会出现在屏幕上）：%r" % (e,))
+
+
+def _own_hwnd(cdp) -> int | None:
+    """桥专用窗口的系统窗口句柄；桥这次连的不是专用窗口时返回 None。"""
+    try:
+        import ctypes
+
+        saved = json.load(open(WIN_FILE, encoding="utf-8")) or {}
+        tid = saved.get("targetId") or ""
+        if not tid or tid != (getattr(cdp, "tid", "") or ""):
+            return None
+        hwnd = int(saved.get("hwnd") or 0)
+        return hwnd if hwnd and ctypes.windll.user32.IsWindow(hwnd) else None
+    except Exception:
+        return None
 
 
 def own_window(pages):
@@ -188,16 +258,18 @@ def own_window(pages):
                 return t
         except Exception:
             pass
-    if _is_clone() and pages:
-        # 分身里已经有打开的对话页：直接用它，不再另开一个窗口（另开的窗口会出现在屏幕上）。
-        log("分身里已有豆包对话页，直接用它，不另开窗口")
-        return pages[0]
+
+    # 分身的专用窗口不占用用户正在看的那个窗口（否则用户点开别的会话会被桥切回、整页刷新）。
+    clone = _is_clone()
+    size = {"width": 1180, "height": 800, "left": 40, "top": 40} if clone else \
+        {"width": 760, "height": 560, "left": 60, "top": 60}
+    before = set(_win_hwnds())       # 用来认出新窗口的系统句柄
     tid = _browser_call("Target.createTarget",
                         {"url": "doubao://doubao-chat/", "newWindow": True, "background": True,
-                         "width": 760, "height": 560, "left": 60, "top": 60}).get("targetId")
+                         **size}).get("targetId")
     if not tid:
         raise RuntimeError("新开窗口没有返回 targetId")
-    log("已为桥新开一个豆包窗口")
+    log("已为桥新开一个豆包窗口%s" % ("（最小化，发问时才悄悄还原）" if clone else ""))
     t0 = time.time()
     while time.time() - t0 < 15:
         time.sleep(0.5)
@@ -215,7 +287,16 @@ def own_window(pages):
             _eval_on(t, "window.name=%r" % WIN_NAME)
         except Exception:
             pass
-        _save_win(tid)
+        new = [h for h in _win_hwnds() if h not in before]
+        hwnd = new[0] if len(new) == 1 else 0
+        _save_win(tid, hwnd)
+        if clone:
+            # 分身的专用窗口最小化：不在屏幕上露面。发问时由 restore_doubao_window 只把它
+            # 还原到最底层，这一轮结束后 put_back_windows 再放回最小化。
+            # 注意一：最小化状态下改窗口大小会自动变成非最小化，所以先按正常大小创建。
+            # 注意二：刚创建就最小化，会被随后的「页面加载完、窗口显示出来」冲掉，
+            #        所以要等页面加载完（走到这里）再最小化。
+            _minimize_own_window(tid, hwnd)
         return t
     raise RuntimeError("新开的豆包窗口 15 秒内没有加载出来")
 
@@ -278,9 +359,13 @@ def put_back_windows():
     del _UNMINIMIZED[:]
 
 
-def restore_doubao_window():
+def restore_doubao_window(own_hwnd: int | None = None):
     """豆包窗口最小化时 Chromium 会停止渲染：send 按钮消失、DOM 不刷新，
     等待循环会把「页面没人动」误判成「一直在 thinking」。动手前先把窗口还原。
+
+    own_hwnd：桥有自己专用窗口时传它的系统窗口句柄，只还原这一个窗口，不动用户
+    自己最小化的那个豆包窗口（窗口标题会撞名，只能按句柄认）。传了句柄但窗口已经
+    不在了，就什么都不还原。
 
     返回被还原的窗口标题列表（空列表 = 本来就没最小化 / 不是 Windows）。
     """
@@ -325,8 +410,9 @@ def restore_doubao_window():
             # 只还原「本脚本连的那个豆包」的窗口：主豆包的桥不去动分身的窗口，分身也不去动主豆包的。
             # 查不到自己豆包的进程编号时，退回按程序名判断。
             mine = (pid in own) if own else (exe.startswith("doubao") or "豆包" in exe)
-            if mine:
-                hits.append((hwnd, buf.value))
+            if not mine or (own_hwnd and hwnd != own_hwnd):
+                return True
+            hits.append((hwnd, buf.value))
             return True
 
         u32.EnumWindows(_cb, 0)
@@ -391,8 +477,10 @@ def norm(s: str) -> str:
 class Cdp:
     def __init__(self):
         self.i = 0
+        _page = self._pick()
+        self.tid = (_page or {}).get("id") or ""       # 这次连的是哪个页面
         self.ws = websocket.create_connection(
-            self._pick()["webSocketDebuggerUrl"], max_size=None,
+            _page["webSocketDebuggerUrl"], max_size=None,
             suppress_origin=True, timeout=20)
 
     @staticmethod
@@ -1436,7 +1524,7 @@ def _ask(args) -> int:
         path = save_draft(draft)
         log("输入框里有草稿，已备份到 %s（%d 字），继续发送" % (path, len(draft)))
 
-    for _t in restore_doubao_window():
+    for _t in restore_doubao_window(_own_hwnd(cdp)):
         log("窗口原先最小化，已还原：%s" % _t)
         time.sleep(1.5)
 
@@ -1504,7 +1592,7 @@ def _ask(args) -> int:
         # 12-07 10:03 实测：窗口被最小化或被别的窗口挡住时 send 返回非 clicked，
         # 桥直接报「没找到发送按钮」，整轮白丢。这里还原窗口后再试两次。
         log("发送键没点上（%s），还原窗口后重试" % st)
-        for _t in restore_doubao_window():
+        for _t in restore_doubao_window(_own_hwnd(cdp)):
             log("窗口原先最小化，已还原：%s" % _t)
         time.sleep(2.0)
         st = cdp.send(q)
