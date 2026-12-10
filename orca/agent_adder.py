@@ -351,6 +351,46 @@ def do_action(row):
     return False, "这一项没有可执行的操作"
 
 
+def do_action_many(rows):
+    """一次处理选中的几项（都是「加入」，或都是「卸载」）。
+
+    Orca 1.4.299 / 1.4.302 上，加入或卸载几个都是改一次名单、重启一次 Orca，比一个一个来快得多。
+    更早的版本只能一个一个来，这里按顺序做。
+    """
+    rows = [r for r in rows if r.get("action") in ("add", "uninstall")]
+    if not rows:
+        return False, "选中的这几项现在没有可做的操作"
+    if len(rows) == 1:
+        return do_action(rows[0])
+    if not is_14299():
+        for r in rows:
+            ok, msg = do_action(r)
+            if not ok:
+                return False, msg
+        return True, ""
+    import clone_doubao as cd
+    if rows[0]["action"] == "add":
+        # 豆包分身：先确认它有自己的启动程序（<分身 id>.exe）
+        for r in rows:
+            if r.get("clone"):
+                ent = next((c for c in cd.load_clones() if c.get("agent") == r.get("agent")), {})
+                ok, msg = cd.ensure_shim(r.get("agent") or "", ent.get("bridge") or "")
+                if not ok:
+                    return False, msg
+        more = ["add"]
+        for r in rows:
+            more += ["--id", json.dumps(r["id"])]
+            if r["id"] not in BRIDGED:
+                label = r.get("label") or r["name"]
+                command = r.get("agent") if r.get("clone") else r["command"]
+                more += ["--label", "%s=%s" % (r["id"], label), "--command", "%s=%s" % (r["id"], command)]
+        return run_orca_tool("把 %d 个加入 Orca" % len(rows), "orca_chain_14299.py", more)
+    more = ["remove"]
+    for r in rows:
+        more += ["--id", json.dumps(r["id"])]
+    return run_orca_tool("卸载 %d 个" % len(rows), "orca_chain_14299.py", more)
+
+
 def _safe_to_wipe(path):
     """彻底删除前的一道保险：只删足够深的具体目录，不碰盘符根目录、用户目录、桌面和本工具所在的地方。"""
     try:
@@ -845,6 +885,7 @@ HELP_TEXT = (
     "这个工具用来把豆包、WorkBuddy、千问办公加进 Orca，或者从 Orca 里去掉。\n\n"
     "• 显示「已在 Orca 里」：新建机器人时，智能体下拉框里就能选它，不用再做什么。\n"
     "• 显示「还没加入」：选中它，点右下角「加入」。过程中 Orca 会自动重启，等它回来即可。\n"
+    "• 一次加几个：按住 Ctrl（或 Shift）点选多行，再点「加入」。Orca 只重启一次。卸载也可以多选。\n"
     "• 想去掉某个：选中它，点「卸载」。\n"
     "• 「自检」：检查这三个应用能不能连上。有问题的行是红色的，按那一行的说明处理。\n"
     "• 想让同一个豆包的几个机器人同时干活（不用排队）：点左下角「添加其他程序…」→「创建豆包分身…」，"
@@ -913,7 +954,7 @@ def run_gui():
     ttk.Label(adv, text="复制出一个独立的豆包，可以登录另一个账号，单独和 Orca 对话。").grid(
         row=3, column=1, columnspan=2, padx=(8, 0), sticky="w")
 
-    table = ttk.Treeview(root, columns=("name", "state", "note"), show="headings", selectmode="browse", height=3)
+    table = ttk.Treeview(root, columns=("name", "state", "note"), show="headings", selectmode="extended", height=3)
     for col, text, width in (("name", "应用", 140), ("state", "状态", 250), ("note", "说明", 500)):
         table.heading(col, text=text)
         table.column(col, width=width, anchor="w", stretch=(col == "note"))
@@ -1213,41 +1254,58 @@ def run_gui():
 
     rows_by_id = {}
 
+    def selected_rows():
+        """选中的行（可以按住 Ctrl 或 Shift 多选）。"""
+        return [rows_by_id[i] for i in table.selection() if i in rows_by_id]
+
     def selected_row():
-        sel = table.selection()
-        return rows_by_id.get(sel[0]) if sel else None
+        rows = selected_rows()
+        return rows[0] if rows else None
 
     def refresh_action(event=None):
-        row = selected_row()
-        if not row or not row.get("action"):
+        rows = selected_rows()
+        acts = {r.get("action") for r in rows}
+        if not rows or len(acts) != 1 or None in acts:
+            # 没选，或者选的里面有不能操作的行：按钮不亮
             action_btn.configure(state="disabled", text="加入 / 卸载")
-        elif row["action"] == "add":
-            action_btn.configure(state="normal", text="加入")
+            return
+        act_kind = acts.pop()
+        if act_kind not in ("add", "uninstall"):
+            action_btn.configure(state="disabled", text="加入 / 卸载")
         else:
-            action_btn.configure(state="normal", text="卸载")
+            word = "加入" if act_kind == "add" else "卸载"
+            action_btn.configure(state="normal", text=word if len(rows) == 1 else "%s（%d 个）" % (word, len(rows)))
 
     def act():
-        row = selected_row()
-        if not row:
+        rows = selected_rows()
+        if not rows:
             return
-        if row["action"] == "uninstall":
+        kinds = {r.get("action") for r in rows}
+        if len(kinds) != 1:
+            return
+        names = "、".join("「%s」" % r["name"] for r in rows)
+        many = len(rows) > 1
+        if rows[0]["action"] == "uninstall":
             if not messagebox.askyesno("确认卸载",
-                                       "将把「%s」从 Orca 的智能体下拉框里去掉，其余的智能体不受影响。\n\n"
-                                       "Orca 会自动关闭并重启，需要几分钟，期间请不要关 Orca。\n"
+                                       "将把 %s从 Orca 的智能体下拉框里去掉，其余的智能体不受影响。\n\n"
+                                       "Orca 会自动关闭并重启%s，需要几分钟，期间请不要关 Orca。\n"
                                        "卸载前的状态会留一份备份，反悔时可在「复原…」里找回。\n\n是否继续？"
-                                       % row["name"], parent=root):
+                                       % (names, "一次" if many else ""), parent=root):
                 return
-        elif row["action"] == "add":
+        elif rows[0]["action"] == "add":
             how = ""
-            if row.get("command"):
-                how = "\n\nOrca 以后会用这条命令启动它：\n%s %s" % (row["command"], " ".join(row["args"]))
+            cmds = [r for r in rows if r.get("command") and not r.get("clone")]
+            if cmds:
+                how = "\n\nOrca 以后会用这些命令启动它们：\n" + "\n".join(
+                    "%s：%s %s" % (r["name"], r["command"], " ".join(r["args"])) for r in cmds)
             if not messagebox.askyesno("确认加入 Orca",
-                                       "将把「%s」加入 Orca 的智能体下拉框。\n\n会先备份，过程中 Orca 会自动重启；"
-                                       "任何一步出错都会自动还原。%s\n\n是否继续？" % (row["name"], how), parent=root):
+                                       "将把 %s加入 Orca 的智能体下拉框。\n\n会先备份，过程中 Orca 会自动重启%s；"
+                                       "任何一步出错都会自动还原。%s\n\n是否继续？"
+                                       % (names, "一次" if many else "", how), parent=root):
                 return
         else:
             return
-        ok, msg = do_action(row)
+        ok, msg = do_action_many(rows)
         status.set(msg or "已在新的命令行窗口中开始，完成后点「重新扫描」。")
         if ok:
             health_after_action()
@@ -1317,7 +1375,7 @@ def run_gui():
         if missing:
             status.set("有 %d 项没装好：重新运行一次 install.cmd，再点「重新扫描」。" % missing)
         elif notin:
-            status.set("已加入 %d 个，还有 %d 个没加入：选中没加入的那一行，点「加入」。" % (added, notin))
+            status.set("已加入 %d 个，还有 %d 个没加入：选中没加入的那几行（按住 Ctrl 可以多选），点「加入」，Orca 只重启一次。" % (added, notin))
         elif added and added == len(rows):
             status.set("%d 个应用都已在 Orca 里，可以直接新建机器人使用。" % added)
         else:
