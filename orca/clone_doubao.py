@@ -397,6 +397,7 @@ def create_clone(target: str, name: str = "", do_bridge: bool = True, log=print,
         log("桥已复制到：%s" % bridge_dir)
 
     # 登记到 clones.json：orca 智能体增加工具靠它认识分身（按名字扫是扫不到的）
+    agent_id = ""
     try:
         # 必须和「orca智能体增加」扫描的是同一个文件，否则它看不到分身
         reg = clones_path()
@@ -440,7 +441,7 @@ def create_clone(target: str, name: str = "", do_bridge: bool = True, log=print,
     except Exception as exc:
         log("快捷键创建失败（可手动用启动脚本）：%r" % (exc,))
 
-    return {"target": target, "name": name, "port": port,
+    return {"target": target, "name": name, "port": port, "agent": agent_id,
             "user_data": user_data, "bridge": bridge_dir if do_bridge else "",
             "starter": starter, "lnk": lnk}
 
@@ -526,7 +527,19 @@ def delete_clone(entry: dict, remove_data: bool = True, log=print) -> None:
     _kill_clone(entry, log)
 
     if entry.get("agent"):
-        _uninstall_agent(entry["agent"], log)
+        # 没加进 Orca 的不用去移除：移除一次 Orca 就要重启一次，会白白打断正在干活的机器人。
+        # 读不到 Orca 主程序时没法确认，按老办法照常移除一次。
+        where = "不确定"
+        try:
+            import agent_adder
+            if agent_adder._asar_data():
+                where = "在 Orca 里" if agent_adder.in_orca(entry["agent"]) else "不在 Orca 里"
+        except Exception as exc:
+            log("查不到它在不在 Orca 里：%r" % (exc,))
+        if where == "不在 Orca 里":
+            log("它不在 Orca 里，不用从 Orca 移除（Orca 不会重启）")
+        else:
+            _uninstall_agent(entry["agent"], log)
         remove_shim(entry["agent"], log)
 
     if remove_data:
