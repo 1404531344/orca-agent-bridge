@@ -961,7 +961,10 @@ def run_gui():
     table.tag_configure("ok", foreground="#1a7f37")
     table.tag_configure("off", foreground="#a05a00")
     table.tag_configure("bad", foreground="#c00000")
-    table.pack(fill="both", expand=True, padx=12, pady=(6, 4))
+    table.pack(fill="both", expand=True, padx=12, pady=(6, 2))
+    # 多选的用法写在列表正下方：不写的话，没人知道可以一次加几个
+    ttk.Label(root, text="可以多选：按住 Ctrl 或 Shift 点选几行，再点右下角的「加入」或「卸载」，Orca 只重启一次。",
+              foreground="#666").pack(fill="x", padx=14, pady=(0, 4))
 
     # 自检面板：平时收起，点了「自检」或者查出问题时才展开
     health_box = ttk.LabelFrame(root, text="自检结果", padding=(8, 4, 8, 6))
