@@ -656,6 +656,14 @@ def _run_dbmodel(args, timeout=45):
         return None
 
 
+def _looks_like_efforts(names) -> bool:
+    """这份「模型清单」是不是其实全是推理强度档位（低 / 高 / 最高 / 自动）。"""
+    ns = [str(n).strip() for n in (names or []) if str(n).strip()]
+    if not ns:
+        return False
+    return all(n in list(FALLBACK_EFFORTS) + ["自动"] for n in ns)
+
+
 def load_catalog(force=False):
     """返回 {models, efforts, current_model, current_effort}，优先用缓存。
 
@@ -668,14 +676,29 @@ def load_catalog(force=False):
                 data = json.load(fh)
             if (time.time() - float(data.get("ts") or 0) < CATALOG_TTL and data.get("models")
                     and not data.get("fallback")
-                    and set(data.get("models") or []) != set(FALLBACK_MODELS)):
+                    and set(data.get("models") or []) != set(FALLBACK_MODELS)
+                    and not _looks_like_efforts(data.get("models"))):
                 return data
         except Exception:
             pass
     data = {"ts": time.time(), "models": list(FALLBACK_MODELS),
             "efforts": list(FALLBACK_EFFORTS), "current_model": None, "current_effort": None,
             "efforts_model": None}
-    res = _run_dbmodel(["--list"])
+    # 2026-12-10 22:35：Orca 重启后第一次读清单，豆包浮层还没展开完，读回来的「模型」
+    # 是「低 / 高 / 最高」三个档位。这份错清单被当成有效结果缓存 6 小时，Orca 里豆包的
+    # 模型下拉就只剩这三项 —— 用户在里面怎么选，豆包都不会换模型（当天日志可查）。
+    # 所以读回来先核对：像档位的不算数，隔一下再读，最多三次。
+    res = None
+    for _try in range(3):
+        res = _run_dbmodel(["--list"])
+        _ms = [m["name"] for m in (res or {}).get("models") or [] if m.get("name")]
+        if (res or {}).get("ok") and _ms and not _looks_like_efforts(_ms):
+            break
+        if _ms:
+            log("catalog: 读到的模型清单像档位（%s），第 %d 次不算，隔一下再读"
+                % ("/".join(_ms[:4]), _try + 1))
+        time.sleep(1.5)
+        res = None
     if res and res.get("ok"):
         models = [m["name"] for m in res.get("models") or [] if m.get("name")]
         efforts = []
@@ -683,8 +706,11 @@ def load_catalog(force=False):
             raw = (e.get("raw") or "").replace("推理强度", "").strip()
             if raw:
                 efforts.append(raw)
-        if models:
+        if models and not _looks_like_efforts(models):
             data["models"] = models
+        elif models:
+            data["fallback"] = True
+            log("catalog: 连读几次，模型清单都像档位，改用兜底清单（不写缓存，下次重读）")
         if len(efforts) >= 2:
             data["efforts"] = efforts
         cur = (res.get("current") or "").split("|")
