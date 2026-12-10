@@ -372,17 +372,24 @@ def _deploy_root():
     return os.environ.get("ORCA_BRIDGE_DEPLOY_ROOT") or os.path.dirname(HERE)
 
 
-def _bridge_proc(script):
-    """带 --acp 跑着的桥进程。返回 (pid, 起始时间, 脚本完整路径, env) 或 None。"""
+def _bridge_proc(script, home=""):
+    """带 --acp 跑着的桥进程。返回 (pid, 起始时间, 脚本完整路径, env) 或 None。
+
+    给了 home（这支桥自己的部署目录）就只认脚本在 home 下面的进程。豆包分身的桥和主豆包的桥
+    同名（都叫 doubao_acp.py），不按路径区分的话，分身的桥会被算到主豆包头上，连带窗口锁、
+    身份、日志都查到分身那边去。
+    """
     try:
         import psutil
     except ImportError:
         return None
+    home = os.path.normcase(os.path.abspath(home)) if home else ""
     best = None
     for p in psutil.process_iter(["pid", "cmdline", "create_time"]):
         try:
             argv = p.info.get("cmdline") or []
-            hit = [a for a in argv if os.path.basename(a) == script]
+            hit = [a for a in argv if os.path.basename(a) == script
+                   and (not home or os.path.normcase(os.path.abspath(a)).startswith(home))]
             if not hit:
                 continue
             cand = (p.info["create_time"], p.pid, os.path.abspath(hit[0]), p)
@@ -401,16 +408,20 @@ def _bridge_proc(script):
 
 
 def _bridge_dir(spec):
-    """这支桥的部署目录（window.lock / bridge.log 所在）。优先问运行中的进程。"""
-    found = _bridge_proc(spec[2])
-    if found:
-        return os.path.dirname(found[2])
+    """这支桥的部署目录（window.lock / bridge.log 所在）：部署目录候选里第一个存在的；
+    运行中的进程也只认这个目录下的（见 _bridge_proc）。"""
     root = _deploy_root()
+    home = ""
     for name in spec[4]:
         p = os.path.join(root, name)
         if os.path.isdir(p):
-            return p
-    return os.path.join(root, spec[4][0])
+            home = p
+            break
+    home = home or os.path.join(root, spec[4][0])
+    found = _bridge_proc(spec[2], home)
+    if found and os.path.normcase(os.path.dirname(found[2])) != os.path.normcase(os.path.abspath(home)):
+        return os.path.dirname(found[2])
+    return home
 
 
 def _port_open(port, timeout=0.4):
@@ -498,8 +509,8 @@ def health_rows(minutes=HEALTH_MINUTES):
 
     for key, name, script, port, _dirs in BRIDGES:
         spec = (key, name, script, port, _dirs)
-        found = _bridge_proc(script)
         where = _bridge_dir(spec)
+        found = _bridge_proc(script, where)
         if found:
             pid, started, path, _env = found
             add("ok", "%s · 桥进程" % name,
@@ -535,6 +546,8 @@ def health_rows(minutes=HEALTH_MINUTES):
         else:
             add("ok", "%s · 最近 %d 分钟日志" % (name, minutes), "无异常")
 
+    for r in clone_summary():
+        rows.append(r)
     bad = sum(1 for r in rows if r["level"] == "bad")
     add("ok" if bad == 0 else "bad", "结论",
         "全部正常" if bad == 0 else "%d 项需要处理" % bad,
@@ -593,6 +606,7 @@ def health_summary(rows=None, minutes=HEALTH_MINUTES, ops=False):
                 add("warn", "%s：日志" % name, lg["state"], "最后一行：" + last[-110:])
     if ops:
         out.extend(ops_rows())
+    out.extend(clone_summary())
     bad = sum(1 for r in out if r["level"] == "bad")
     warn = sum(1 for r in out if r["level"] == "warn")
     if bad:
@@ -604,7 +618,36 @@ def health_summary(rows=None, minutes=HEALTH_MINUTES, ops=False):
     return out
 
 
-# ---------------------------------------------------------------- 整体运转的三项检查（只读）
+def clone_summary():
+    """豆包分身在自检里每个一行：文件齐不齐、窗口开没开、加没加进 Orca。只读。"""
+    try:
+        import clone_doubao as cd
+        items = [c for c in cd.load_clones()
+                 if re.match(r"^[a-z][a-z0-9_]{1,31}$", c.get("agent") or "")]
+    except Exception:
+        return []
+    out = []
+    for c in items:
+        name = c.get("name") or c.get("agent")
+        item = "豆包分身「%s」" % name
+        if not os.path.exists(os.path.join(c.get("bridge") or "", "doubao_acp.py")):
+            out.append({"level": "bad", "item": item, "state": "分身文件不全",
+                        "why": "找不到它自己的桥；用不上了就在上面的列表里把它卸载，再删掉这个分身"})
+            continue
+        joined = in_orca(c.get("agent"))
+        where = "已加入 Orca" if joined else "还没加入 Orca（在列表里选中它，点「加入」）"
+        try:
+            port = int(c.get("port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if port and _port_open(port):
+            out.append({"level": "ok", "item": item, "state": "已连上", "why": where})
+        elif joined:
+            out.append({"level": "warn", "item": item, "state": "没打开",
+                        "why": "要用它时，双击桌面上的「%s」打开并登录；%s" % (name, where)})
+        else:
+            out.append({"level": "ok", "item": item, "state": "没打开", "why": where})
+    return out
 # 原来由「自检.cmd」负责，现在并进工具里的「自检」：定时任务、两个桥抢窗口、活堆着没人管。
 # 全部只读：不登记任务、不结束进程、不写任何文件。
 
