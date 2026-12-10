@@ -19,6 +19,15 @@ import subprocess
 import sys
 import time
 
+# 这些脚本由 pythonw 在后台运行；它们再去调命令行程序（orca.exe 等）时，
+# 不加这个开关就会弹出一个黑色窗口。
+NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+# orca.exe 自己会再申请一个新的命令行窗口，光有上面这个开关还不够；
+# 再告诉它「窗口按隐藏方式显示」，双保险。
+NO_WIN_SI = subprocess.STARTUPINFO()
+NO_WIN_SI.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+NO_WIN_SI.wShowWindow = 0          # SW_HIDE
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 QUEUE = os.environ.get("QUEUE_FILE", r"D:\WorkBuddy\2026-12-04-03-20-16\reports\待派队列.md")
 ORCA = os.environ.get("ORCA_CLI") or os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs", "orca", "resources", "bin", "orca.exe")
@@ -41,7 +50,8 @@ def agent_states() -> dict:
     """title -> state（working / done / ...）"""
     try:
         out = subprocess.run([ORCA, "agent", "list", "--json"], capture_output=True,
-                             text=True, encoding="utf-8", errors="replace", timeout=40).stdout
+                             text=True, encoding="utf-8", errors="replace", timeout=40,
+                         creationflags=NO_WIN, startupinfo=NO_WIN_SI).stdout
         data = json.loads(out)
         agents = (data.get("result") or {}).get("agents") or []
         return {a.get("title"): a.get("state") for a in agents if a.get("title")}
@@ -96,7 +106,8 @@ def main() -> int:
             out = subprocess.run(
                 [sys.executable, SEND, "--bridge", "qwen", "--to", "bot:" + target,
                  "--type", "handoff", "--subject", task[:40], "--body", body, "--json"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120).stdout
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+                         creationflags=NO_WIN, startupinfo=NO_WIN_SI).stdout
             mid = ""
             m = re.search(r'"messageId"\s*:\s*"([^"]+)"', out or "")
             if m:

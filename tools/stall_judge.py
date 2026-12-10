@@ -22,6 +22,15 @@ import os
 import subprocess
 import time
 
+# 这些脚本由 pythonw 在后台运行；它们再去调命令行程序（orca.exe 等）时，
+# 不加这个开关就会弹出一个黑色窗口。
+NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+# orca.exe 自己会再申请一个新的命令行窗口，光有上面这个开关还不够；
+# 再告诉它「窗口按隐藏方式显示」，双保险。
+NO_WIN_SI = subprocess.STARTUPINFO()
+NO_WIN_SI.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+NO_WIN_SI.wShowWindow = 0          # SW_HIDE
+
 ROOT_DEFAULT = r"D:\WorkBuddy\2026-12-04-03-20-16"
 WD = ".watchdog"
 ALERT_FILE = "alerts.log"
@@ -151,7 +160,8 @@ def notify(sid, text):
         return
     try:
         subprocess.run([orca, "agent", "send", sid, text, "--now"],
-                       capture_output=True, timeout=30)
+                       capture_output=True, timeout=30,
+                         creationflags=NO_WIN, startupinfo=NO_WIN_SI)
     except Exception as e:
         log("通知失败：%r" % (e,))
 
