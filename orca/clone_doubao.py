@@ -288,10 +288,13 @@ def remove_shim(agent_id: str, log=print) -> None:
             log("没删掉 %s：%r" % (p, exc))
 
 
-def unique_name(name: str) -> str:
+def unique_name(name: str, parent: str = "") -> str:
     """分身名字不能重复，冲突就把尾部数字往上加：豆包2 → 豆包3 → 豆包4。
 
     名字里没有数字，就从 2 开始接：豆包分身 → 豆包分身2 → 豆包分身3。
+
+    名字就是目录名，所以除了登记过的分身和桌面快捷方式，存放位置（parent）下已有的文件夹也算占用，
+    免得新分身写进旧分身留下的数据里。
     """
     import re as _re
     base = (name or "豆包分身").strip()
@@ -307,6 +310,13 @@ def unique_name(name: str) -> str:
                 used.add(os.path.splitext(fn)[0].strip())
     except Exception:
         pass
+    if parent and os.path.isdir(parent):
+        try:
+            for fn in os.listdir(parent):
+                if os.path.isdir(os.path.join(parent, fn)):
+                    used.add(fn.strip())
+        except Exception:
+            pass
     if base not in used:
         return base
     m = _re.search(r"^(.*?)(\d+)$", base)
@@ -326,11 +336,26 @@ def create_clone(target: str, name: str = "", do_bridge: bool = True, log=print,
     if not os.path.exists(exe):
         raise RuntimeError("找不到豆包程序（找不到时可以用环境变量 DOUBAO_EXE 指定）：%s" % exe)
     target = os.path.abspath(target)
-    name = (name or os.path.basename(target) or "豆包分身").strip()
-    _uniq = unique_name(name)
+    name = (name or "").strip()
+    if name:
+        bad = set('\\/:*?"<>|') & set(name)
+        if bad:
+            raise RuntimeError("名字里不能有这些字符（目录要用它命名）：%s" % "".join(sorted(bad)))
+        parent = os.path.dirname(target)
+    elif os.path.basename(target) == "doubao-clones":
+        # 只给了存放位置（…\doubao-clones），没给名字：按默认名字取一个没用过的
+        parent = target
+    else:
+        parent = os.path.dirname(target)
+        name = os.path.basename(target) or "豆包分身"
+    # 名字就是目录名：目录固定是「存放位置\名字」。名字已被别的分身、桌面快捷方式或已有的文件夹
+    # 占用时，自动改成「名字2」「名字3」，目录跟着名字变，不会出现名字一个样、目录另一个样。
+    _uniq = unique_name(name, parent)
     if _uniq != name:
         log("名字「%s」已被占用，改用「%s」" % (name, _uniq))
         name = _uniq
+    target = os.path.join(parent, name)
+    log("分身目录：%s" % target)
     user_data = os.path.join(target, "UserData")
     os.makedirs(user_data, exist_ok=True)
     log("数据目录：%s" % user_data)
@@ -375,6 +400,7 @@ def create_clone(target: str, name: str = "", do_bridge: bool = True, log=print,
     try:
         # 必须和「orca智能体增加」扫描的是同一个文件，否则它看不到分身
         reg = clones_path()
+        os.makedirs(os.path.dirname(reg), exist_ok=True)
         data = {"clones": []}
         if os.path.exists(reg):
             with open(reg, encoding="utf-8") as fh:
