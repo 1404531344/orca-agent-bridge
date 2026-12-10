@@ -261,7 +261,7 @@ def run_orca_tool(title, script, more=()):
 
 
 def is_14299():
-    """现用的 Orca 是不是 1.4.299 这一版的写法（智能体条目登记位置变了，要走另一套脚本）。"""
+    """现用的 Orca 是不是 1.4.299 / 1.4.302 这一版的写法（智能体条目登记位置变了，要走另一套脚本）。"""
     global _LAYOUT
     if _LAYOUT is None:
         try:
@@ -269,7 +269,7 @@ def is_14299():
                                   os.path.join(HERE, "orca_chain_14299.py"), "list"],
                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
                                   creationflags=NO_WINDOW).stdout
-            _LAYOUT = "是 1.4.299 的写法" in out
+            _LAYOUT = "写法是 1.4.299 / 1.4.302 这一版，本脚本适用" in out
         except Exception:
             _LAYOUT = False
     return _LAYOUT

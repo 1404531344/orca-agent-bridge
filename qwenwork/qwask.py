@@ -339,7 +339,9 @@ class Cdp:
           const n=t.cloneNode(true);n.querySelectorAll('style,script,button,svg').forEach(e=>e.remove());
           const stop=[...document.querySelectorAll('button')].some(x=>x.offsetParent!==null&&/停止/.test((x.getAttribute('aria-label')||'')+(x.innerText||'')));
           const st=b?(b.innerText||'').trim():'';
-          return {answer:(n.innerText||'').trim(),done:!stop&&/完成|已停止|已中断|出错|失败/.test(st),status:st};})()""" % q)
+          // 12-10：短回答答完后没有状态行，只有「重新生成」这排按钮，也算答完
+          const acts=[...box.querySelectorAll('button')].map(x=>x.getAttribute('aria-label')||'').join('|');
+          return {answer:(n.innerText||'').trim(),done:!stop&&(/完成|已停止|已中断|出错|失败/.test(st)||acts.includes('重新生成')),status:st};})()""" % q)
 
     def last_answer(self):
         """最后一条回答的正文（不带按钮、状态行和样式文字）。"""
@@ -378,16 +380,30 @@ class Cdp:
           const box=a[a.length-1].parentElement;const b=box?box.querySelector('button'):null;
           return b?(b.innerText||'').trim():''})()""") or ""
 
+    def turn_actions(self):
+        """最后一轮回答下面那排操作按钮的名字（复制、重新生成……）。答完以后才会出现。"""
+        return self.js("""(()=>{const a=[...document.querySelectorAll('[class~="group/session-turn-reply"]')];
+          if(!a.length)return [];const box=a[a.length-1].parentElement;
+          return box?[...box.querySelectorAll('button')].map(b=>b.getAttribute('aria-label')||''):[];})()""") or []
+
+    def turn_finished(self):
+        """最后一轮下面有没有「重新生成」按钮：有就是答完了（生成中不会有这个按钮）。"""
+        return any("重新生成" in x for x in self.turn_actions())
+
     def busy(self):
         """还在生成吗。
 
-        优先级：状态行 > 停止按钮。
+        优先级：状态行 > 「重新生成」按钮 > 停止按钮。
         12-08 实测：状态行已经写「任务已完成 1 分 41 秒」，界面上那个
         「停止生成」按钮仍留在 DOM 里（offsetParent 非空），老逻辑一看按钮
         就判 True，于是桥永远等到 stall 超时。
+        12-10 实测：短回答（如「收到」）答完后下面根本没有状态行，只有「复制」「重新生成」
+        这排按钮。只看状态行会一直当成「还在生成」，在 Orca 里就是转圈转到超时。
         """
         st = self.turn_status() or ""
         if any(k in st for k in ("完成", "已停止", "失败", "错误")):
+            return False
+        if self.turn_finished():
             return False
         if any("停止" in b for b in self.buttons()):
             return True
