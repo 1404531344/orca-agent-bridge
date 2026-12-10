@@ -209,6 +209,31 @@ def scan_custom(path, args=DEFAULT_ARGS, label=""):
                 action="add", agent=aid, label=shown, command=path, args=list(args))
 
 
+def scan_clones():
+    """已创建的豆包分身，每个一行。它们各有自己的窗口和桥，加入 Orca 以后和主豆包互不排队。"""
+    try:
+        import clone_doubao as cd
+        items = cd.load_clones()
+    except Exception:
+        return []
+    rows = []
+    for c in items:
+        aid, name = c.get("agent") or "", c.get("name") or ""
+        if not re.match(r"^[a-z][a-z0-9_]{1,31}$", aid):
+            continue
+        shown = "%s（豆包分身）" % name
+        acp = os.path.join(c.get("bridge") or "", "doubao_acp.py")
+        if not os.path.exists(acp):
+            rows.append(_row(aid, shown, "分身文件不全",
+                             "找不到这个分身自己的桥：%s。用不上了就把它删掉" % acp))
+        elif in_orca(aid):
+            rows.append(_row(aid, shown, "已在 Orca 里", aid, action="uninstall", clone=True))
+        else:
+            rows.append(_row(aid, shown, "不在 Orca 里",
+                             "选中它，点「加入」（Orca 会自动重启）", action="add", agent=aid, clone=True))
+    return rows
+
+
 def scan_all(path=None, args=DEFAULT_ARGS, label=""):
     if path and os.path.exists(path):
         stem = os.path.splitext(os.path.basename(path))[0].lower()
@@ -220,7 +245,7 @@ def scan_all(path=None, args=DEFAULT_ARGS, label=""):
             return [scan_qwenwork()]
         return [scan_custom(path, args, label)]
     # 只列 Orca 原本没有的；Orca 自带的（Claude、Codex、DeepSeek 等）不列
-    return [scan_doubao(), scan_workbuddy(), scan_qwenwork()]
+    return [scan_doubao(), scan_workbuddy(), scan_qwenwork()] + scan_clones()
 
 
 # ---------------------------------------------------------------- 动作
@@ -282,10 +307,11 @@ def add_to_orca(agent_id, label, command, args, home="", icon=""):
     if is_14299():
         # 1.4.299：从同一版本的原版副本重做一份，名单 = 已有的 + 这一个；会自动备份并重启 Orca
         more = ["add", "--id", json.dumps(agent_id)]
-        if agent_id not in ("doubao", "qwenwork", "workbuddy"):
-            more += ["--label", json.dumps(label, ensure_ascii=False), "--command", "%s=%s" % (agent_id, command)]
-        if not icon and agent_id not in ("doubao", "qwenwork", "workbuddy"):
-            return False, "现在的 Orca（1.4.299 / 1.4.302）还不能从这里加别的程序，目前只能加豆包、WorkBuddy、千问办公"
+        other = agent_id not in BRIDGED
+        if other:
+            more += ["--label", "%s=%s" % (agent_id, label), "--command", "%s=%s" % (agent_id, command)]
+        if other and not icon and not agent_id.startswith("doubao"):
+            return False, "现在的 Orca（1.4.299 / 1.4.302）还不能从这里加别的程序，目前只能加豆包、WorkBuddy、千问办公和豆包分身"
         return run_orca_tool("把「%s」加入 Orca" % label, "orca_chain_14299.py", more)
     # 参数是 JSON 数组。经过 cmd 再到 python，双引号会被吃掉一层，所以写成 \" 形式
     more = ["--id", json.dumps(agent_id), "--label", json.dumps(label, ensure_ascii=False),
@@ -313,6 +339,14 @@ def do_action(row):
         if agent in BRIDGED:  # 桥接接入的：参数是固定的
             label, command, home, icon = BRIDGED[agent]
             return add_to_orca(agent, label, command, list(DEFAULT_ARGS), home, icon)
+        if row.get("clone"):
+            # 豆包分身：先确认它有自己的启动程序（<分身 id>.exe），再按名字加进 Orca
+            import clone_doubao as cd
+            ent = next((c for c in cd.load_clones() if c.get("agent") == agent), {})
+            ok, msg = cd.ensure_shim(agent, ent.get("bridge") or "")
+            if not ok:
+                return False, msg
+            return add_to_orca(agent, row.get("label") or row["name"], agent, list(DEFAULT_ARGS))
         return add_to_orca(agent, row.get("label") or agent, row["command"], row["args"])
     return False, "这一项没有可执行的操作"
 
@@ -693,8 +727,8 @@ HELP_TEXT = (
     "• 显示「还没加入」：选中它，点右下角「加入」。过程中 Orca 会自动重启，等它回来即可。\n"
     "• 想去掉某个：选中它，点「卸载」。\n"
     "• 「自检」：检查这三个应用能不能连上。有问题的行是红色的，按那一行的说明处理。\n"
-    "• 目前只能加这三个应用。想再复制出一个独立的豆包（分身）：点左下角「添加其他程序…」→「创建豆包分身…」。"
-    "分身现在只能创建，还不能加进 Orca。\n"
+    "• 想让同一个豆包的几个机器人同时干活（不用排队）：点左下角「添加其他程序…」→「创建豆包分身…」，"
+    "可以创建多个。创建后点「重新扫描」，每个分身会在上面的列表里各占一行，选中它点「加入」。\n"
     "• 「其他程序的路径」是给以后加别的程序准备的，现在填了也加不进 Orca。\n"
     "• 想反悔：「复原…」可以把 Orca 还原到上一次操作之前的状态。\n\n"
     "每次加入或卸载之前都会自动备份，机器人和聊天记录不受影响。"
@@ -733,7 +767,7 @@ def run_gui():
 
     top = ttk.Frame(root, padding=(12, 10, 12, 2))
     top.pack(fill="x")
-    ttk.Label(top, text="目前支持把豆包、WorkBuddy、千问办公加进 Orca，也可以从 Orca 里去掉。加进去以后，在 Orca 里新建机器人时就能选它。").pack(side="left")
+    ttk.Label(top, text="目前支持把豆包、WorkBuddy、千问办公和豆包分身加进 Orca，也可以从 Orca 里去掉。加进去以后，在 Orca 里新建机器人时就能选它。").pack(side="left")
 
     # 「添加其他程序」平时收起来：多数人只用上面这三个
     adv = ttk.Frame(root, padding=(12, 6, 12, 4))
@@ -889,7 +923,7 @@ def run_gui():
                     post("")
                     post("完成：%s（端口 %s）" % (res.get("name"), res.get("port")))
                     post("启动：%s" % res.get("starter"))
-                    post("注意：分身现在只能创建，还不能加进 Orca，所以在 Orca 里暂时选不到它。")
+                    post("接着：关掉这个窗口，在主窗口点「重新扫描」，列表里会多出「%s」一行，选中它点「加入」。" % res.get("name"))
                 except Exception as exc:
                     post("失败：%r" % (exc,))
                 finally:

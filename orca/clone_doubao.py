@@ -236,6 +236,58 @@ def register_agent(agent_id: str, label: str, bridge_dir: str, log=print, dry: b
         except Exception:
             pass
 
+def csc_path() -> str:
+    """编译启动垫片用的 csc.exe（Windows 自带的 .NET Framework 里有）。"""
+    for p in (r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe",
+              r"C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe"):
+        if os.path.exists(p):
+            return p
+    return ""
+
+
+def ensure_shim(agent_id: str, bridge_dir: str, log=print, force: bool = False):
+    """给分身配一个自己的启动垫片：<agent_id>.exe，和主豆包的 doubao.exe 放在一起（%APPDATA%\npm）。
+
+    Orca 里这个分身的「启动程序」就写这个名字，和豆包、WorkBuddy、千问办公是同一种写法。
+    垫片旁边放一个 <agent_id>.exe.txt，写着这个分身自己的桥在哪；垫片启动时读它。
+    返回 (是否成功, 说明)。
+    """
+    import subprocess
+    acp = os.path.join(bridge_dir, "doubao_acp.py")
+    if not os.path.exists(acp):
+        return False, "分身自己的桥不在了：%s" % acp
+    src = _find_file("doubao_shim.cs", os.path.join(_deploy_root(), "doubao-agent"),
+                     os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "doubao"))
+    if not src:
+        return False, "找不到垫片源码 doubao_shim.cs"
+    csc = csc_path()
+    if not csc:
+        return False, "找不到编译垫片用的 csc.exe（.NET Framework 4）"
+    npm = os.path.join(os.environ.get("APPDATA", ""), "npm")
+    os.makedirs(npm, exist_ok=True)
+    exe = os.path.join(npm, agent_id + ".exe")
+    with open(exe + ".txt", "w", encoding="utf-8") as fh:
+        fh.write(acp)
+    if os.path.exists(exe) and not force:
+        return True, exe
+    r = subprocess.run([csc, "/nologo", "/target:exe", "/out:" + exe, src],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if os.path.exists(exe):
+        return True, exe
+    return False, "启动垫片编译失败：" + ((r.stdout or "") + (r.stderr or "")).strip()[:200]
+
+
+def remove_shim(agent_id: str, log=print) -> None:
+    npm = os.path.join(os.environ.get("APPDATA", ""), "npm")
+    for p in (os.path.join(npm, agent_id + ".exe"), os.path.join(npm, agent_id + ".exe.txt")):
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+                log("已删除：%s" % p)
+        except Exception as exc:
+            log("没删掉 %s：%r" % (p, exc))
+
+
 def unique_name(name: str) -> str:
     """分身名字不能重复，冲突就把尾部数字往上加：豆包2 → 豆包3 → 豆包4。
 
@@ -339,6 +391,9 @@ def create_clone(target: str, name: str = "", do_bridge: bool = True, log=print,
         with open(reg, "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False, indent=1)
         log("已登记：%s → %s（Orca 智能体 id=%s）" % (name, reg, agent_id))
+        if do_bridge and os.path.exists(acp):
+            ok, msg = ensure_shim(agent_id, bridge_dir, log)
+            log("Orca 用的启动程序：%s" % msg if ok else "启动程序没做好：%s" % msg)
         if do_register and do_bridge:
             register_agent(agent_id, name, bridge_dir, log)
     except Exception as exc:
@@ -401,7 +456,15 @@ def _kill_clone(entry: dict, log=print) -> None:
 
 
 def _uninstall_agent(agent_id: str, log=print) -> None:
-    """从 Orca 智能体名单里删掉（改 app.asar，要管理员，会重启 Orca）。"""
+    """从 Orca 智能体名单里删掉（会重启 Orca）。先按现用的 Orca 版本用对应的办法，不行再用 1.4.290 那套。"""
+    try:
+        import agent_adder
+        done, _ = agent_adder.uninstall(agent_id, agent_id)
+        if done:
+            log("已从 Orca 移除")
+            return
+    except Exception as exc:
+        log("按现用版本移除没成功，改用旧办法：%r" % (exc,))
     import subprocess
     import tempfile
     tool = _deploy_tool("uninstall_agent.py")
@@ -438,6 +501,7 @@ def delete_clone(entry: dict, remove_data: bool = True, log=print) -> None:
 
     if entry.get("agent"):
         _uninstall_agent(entry["agent"], log)
+        remove_shim(entry["agent"], log)
 
     if remove_data:
         ud = entry.get("user_data") or ""

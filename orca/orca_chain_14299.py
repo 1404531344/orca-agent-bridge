@@ -142,6 +142,74 @@ def node_exe():
         r"%USERPROFILE%\.workbuddy\binaries\node\versions\*\node.exe"))) or [""])[-1]
 
 
+CUSTOM = os.path.join(HERE, "custom_agents.json")
+BUILTIN = ("doubao", "qwenwork", "workbuddy")
+
+
+def load_custom():
+    """加过的其他条目（如豆包分身）的显示名、启动程序，记在脚本旁边的 custom_agents.json。
+
+    每次加入、移除都是从原版重做一遍，名单里已有的条目也要重新登记；它们的显示名和启动程序
+    不在原版里，只能从这里取。没有这份记录的话，加第二个分身时第一个会因为没有图标做不出来。
+    """
+    try:
+        with open(CUSTOM, encoding="utf-8") as fh:
+            return json.load(fh) or {}
+    except Exception:
+        return {}
+
+
+def save_custom(items):
+    with open(CUSTOM, "w", encoding="utf-8") as fh:
+        json.dump(items, fh, ensure_ascii=False, indent=1)
+
+
+def rm_tree(path, tries=6):
+    """删掉整个目录。偶尔会有别的程序（杀毒、索引）正好占着里面某个文件，删到一半失败，所以重试几次。"""
+    for i in range(tries):
+        try:
+            shutil.rmtree(path)
+            return True
+        except OSError as e:
+            last = e
+            time.sleep(1 + i)
+    say("删不掉旧目录 %s：%r" % (path, last))
+    return False
+
+
+def unquote(v):
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        return v[1:-1]
+    return v
+
+
+def parse_pairs(items, single=""):
+    """「id=值」的列表转成字典。值两头的引号去掉；只加一个条目时，值前面可以不写 id=。"""
+    out = {}
+    for item in items:
+        if "=" in item:
+            k, v = item.split("=", 1)
+            out[k.strip()] = unquote(v)
+        elif single:
+            out[single] = unquote(item)
+    return out
+
+
+def fresh_stage(stage):
+    """暂存目录每次都要从空的开始。旧目录被别的程序占着删不掉时（12-10 实测：有程序一直开着里面的
+    大文件，删了也还在），不卡在这里，换一个带时间的目录名接着做；旧的那个下次运行时再清。"""
+    for old in glob.glob(stage + "_[0-9]" * 6):
+        rm_tree(old, tries=1)
+    if not os.path.isdir(stage):
+        return stage
+    if rm_tree(stage, tries=3):
+        return stage
+    alt = "%s_%s" % (stage, time.strftime("%H%M%S"))
+    say("旧目录 %s 被别的程序占着，暂时删不掉；这次改用 %s" % (stage, alt))
+    return alt
+
+
 def build(stage, pristine, agents, cmds, labels, dry):
     """原版 → 暂存目录 → 登记 → 重新打包 → 核对。"""
     res = os.path.join(stage, "resources")
@@ -149,8 +217,8 @@ def build(stage, pristine, agents, cmds, labels, dry):
     if dry:
         say("演练：会从 %s 复制一份到 %s，再登记 %s" % (pristine, stage, "、".join(agents)))
         return True
-    if os.path.isdir(stage):
-        shutil.rmtree(stage)
+    if os.path.isdir(stage) and not rm_tree(stage):
+        return False
     shutil.copytree(pristine, res)
     cmd = [PY, os.path.join(HERE, "inject_agent_14299.py"), "--resources", res, "--packed-out", packed,
            "--agents", ",".join(agents)]
@@ -306,6 +374,8 @@ def swap(stage, pristine, live, agents, restart, dry):
                 src = os.path.join(backup, rel)
                 if os.path.isfile(src):
                     shutil.copy2(src, os.path.join(live, rel))
+                elif os.path.isfile(os.path.join(live, rel)):
+                    os.remove(os.path.join(live, rel))    # 换之前没有这个文件：删掉它才是换回原样
             start_orca()
             say("已换回换之前的文件并重启 Orca；这次登记没有生效")
             return False
@@ -358,22 +428,39 @@ def main():
     say("名单：%s → %s" % ("、".join(current) or "无", "、".join(agents) or "无"))
     say("原版副本：%s" % pristine)
 
-    def pairs(items):
-        out = {}
-        for item in items:
-            if "=" in item:
-                k, v = item.split("=", 1)
-                out[k.strip()] = v.strip()
-        return out
+    single = a.id[0] if len(a.id) == 1 else ""
 
+    def pairs(items):
+        return parse_pairs(items, single)
+
+    # 名单里已有的其他条目（豆包分身等）：显示名、启动程序取上一次记下的，这次命令行给了就用这次的
+    saved = load_custom()
+    if a.action != "build":
+        for i in a.id:
+            if i in BUILTIN:
+                continue
+            if a.action == "remove":
+                saved.pop(i, None)
+            elif i in agents:
+                old = saved.get(i) or {}
+                saved[i] = {"label": pairs(a.label).get(i) or old.get("label") or i,
+                            "command": pairs(a.command).get(i) or old.get("command") or i}
+        if not a.dry_run:
+            save_custom(saved)
+    cmds = dict((k, v.get("command") or k) for k, v in saved.items())
+    cmds.update(pairs(a.command))
+    labels = dict((k, v.get("label") or k) for k, v in saved.items())
+    labels.update(pairs(a.label))
     if a.dry_run:
         say("演练结束：没有改任何东西。去掉 --dry-run 才会真的做。")
         return 0
     if a.ready:
         say("使用已经做好的暂存目录：%s" % os.path.join(a.stage, "resources"))
-    elif not build(a.stage, pristine, agents, pairs(a.command), pairs(a.label), a.dry_run):
-        say("暂存目录没有做好，现用的 Orca 没有被改动")
-        return 1
+    else:
+        a.stage = fresh_stage(a.stage)
+        if not build(a.stage, pristine, agents, cmds, labels, a.dry_run):
+            say("暂存目录没有做好，现用的 Orca 没有被改动")
+            return 1
     if a.action == "build":
         say("暂存目录已做好：%s" % os.path.join(a.stage, "resources"))
         return 0

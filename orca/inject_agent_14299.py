@@ -241,7 +241,8 @@ def main():
         if not re.match(r"^[a-z][a-z0-9_]{1,31}$", id_):
             problems.append("id 只能用小写字母、数字、下划线：%r" % id_)
             continue
-        known = KNOWN.get(id_, {})
+        # 豆包分身（doubao2、doubao3 …）的图标和主页沿用豆包的
+        known = KNOWN.get(id_) or (KNOWN["doubao"] if id_.startswith("doubao") else {})
         cmd = cmds.get(id_) or default_command(id_)
         label = labels.get(id_) or known.get("label") or id_
         if any(ch in label + cmd for ch in "`$\\"):
