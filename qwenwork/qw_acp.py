@@ -1311,11 +1311,39 @@ class LocalAcp:
             emit("\n（附件：%s → %s）\n" % ((f.get("name") or "文件")[:60], f.get("url") or ""))
 
     def _ask(self, question, first, emit, cancelled, rid, sess=None):
+        """发问并等回答。等回答期间页面长时间不响应时，重新连接后接着等，不重复发。
+
+        2026-12-10：桥和页面之间只有一条连接，每次读取最多等 40 秒（连不上会再试一次）。
+        千问办公做长任务时，页面有时会一分多钟不回应，这时这一轮就被整轮放弃，
+        Orca 里看到「千问办公 没回话：Connection timed out」—— 可那句话已经发出去了，
+        千问办公也在做，只是回答没人取（当天日志里出现了十几次）。
+        现在：已经发出去的，读超时就重新连接接着等；连续几次都读不到才放弃，并说明话已发出。
+        """
+        state = {"sent": False}
+        for attempt in range(4):
+            try:
+                return self._ask_once(question, first, emit, cancelled, rid, sess, state)
+            except qwask.websocket.WebSocketTimeoutException:
+                if not state["sent"]:
+                    raise            # 还没发出去就断开了：照旧报错，这一轮没有发
+                reset_cdp()
+                if cancelled.is_set() or attempt == 3:
+                    break
+                log("等回答时页面没响应（第 %d 次），重新连接后接着等" % (attempt + 1))
+                time.sleep(3)
+        raise RuntimeError("这一条已经发给千问办公，但它的页面一直没响应，读不到回答；"
+                           "稍后到千问办公窗口里看结果，或等它空闲后重发")
+
+    def _ask_once(self, question, first, emit, cancelled, rid, sess, state):
+        _resume = bool(state.get("sent"))
         t0 = time.time()
-        log("ask(first=%s): %s" % (first, question[:80].replace("\n", " ")))
+        log("ask(first=%s)%s: %s" % (first, "（接着等）" if _resume else "",
+                                    question[:80].replace("\n", " ")))
         dump_orca_handle()
         with _CDP_LOCK:
             cdp = CDP()
+            if _resume:
+                first = False
             if first:
                 r = cdp.new_task()
                 # 「按钮还没出现」多半是界面没加载完，等一等人再点；其他失败不重复点
@@ -1341,18 +1369,24 @@ class LocalAcp:
             # 2026-12-10：应用里另有一个任务正在生成时，这时发进去的话可能被应用排队，
             # 等它做完才发出；桥容易在这中间判成「没发出去」。所以先等它做完再发。
             # 豆包那边当天踩过（PITFALLS 第 77 条）。
-            if not _wait_idle(cdp, cancelled, int(os.environ.get("QW_BUSY_WAIT", "600")),
-                              "千问办公", emit):
+            if _resume:
+                pass
+            elif not _wait_idle(cdp, cancelled, int(os.environ.get("QW_BUSY_WAIT", "600")),
+                                "千问办公", emit):
                 self.reply(rid, {"stopReason": "end_turn"})
                 return
-            if not cdp.send(question):
+            if _resume:
+                log("已重新连上千问办公，接着等这一轮的回答")
+            elif not cdp.send(question):
                 self.reply(rid, {"stopReason": "end_turn"})
                 emit("（千问办公 没发出去：%s）" % (getattr(cdp, "last_error", "") or "未知原因"))
                 return
-            log("sent in %.1fs" % (time.time() - t0))
+            else:
+                log("sent in %.1fs" % (time.time() - t0))
+            state["sent"] = True
             # 记下发出去那一刻的状态行：它属于上一轮。空正文收工必须
             # 看到状态行变了，否则会把上一条的「已完成」当成本条。
-            status_at_send = (cdp.turn_status() or "").strip()
+            status_at_send = "" if _resume else (cdp.turn_status() or "").strip()
             saw_busy = False   # 这一轮是否亲眼见过「生成中」
 
             sent_text = ""
