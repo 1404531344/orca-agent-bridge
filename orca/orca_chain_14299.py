@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""orca_chain_14299.py — 管理 Orca 1.4.299 名单里「后加的独立智能体条目」。
+"""orca_chain_14299.py — 管理 Orca 1.4.299 / 1.4.302 名单里「后加的独立智能体条目」。
 
 每次都是从同一版本的原版副本重新做一份（原版 → 按名单登记 → 重新打包 → 核对 → 换到现用的 Orca），
 所以加入、移除、复原走的是同一条路，结果只取决于「名单里要有哪些条目」。
@@ -31,7 +31,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 LIVE_DEFAULT = os.path.expandvars(r"%LOCALAPPDATA%\Programs\orca\resources")
 PY = sys.executable
 SPEC_RE = re.compile(r"(\w+)AgentSpecOrca=\{agent:`(\w+)`")
-LAYOUT_ANCHOR = b"aWr,CWr,HWr,QWr];function nGr(e){return tGr.find("
+# 条目定义所在的打包文件，各版本不同：1.4.299 在 main-startup，1.4.302 在 packed-backend-startup
+SPEC_PREFIXES = ("main-startup-", "packed-backend-startup-")
+# 「条目表」收尾那一句的写法（压缩后的短名各版本不同，所以用样式来认）
+LAYOUT_RE = re.compile(r"\];function [\w$]+\(e\)\{return [\w$]+\.find\(t=>t\.agent===e\)\?\?null\}")
 
 
 def say(msg):
@@ -51,12 +54,20 @@ def unpack(raw):
 
 
 def main_text(raw):
+    """包里「条目定义」所在的那个文件的正文。"""
     hdr, base = unpack(raw)
     for name, node in hdr["files"]["out"]["files"]["main"]["files"]["chunks"]["files"].items():
-        if name.startswith("main-startup-") and "offset" in node:
+        if name.startswith(SPEC_PREFIXES) and "offset" in node:
             off = base + int(node["offset"])
-            return raw[off:off + int(node["size"])].decode("utf-8")
+            text = raw[off:off + int(node["size"])].decode("utf-8")
+            if "eachStart:!1,launch" in text:
+                return text
     return ""
+
+
+def layout_ok(raw):
+    """现用的 Orca 是不是这一套脚本认得的写法（1.4.299、1.4.302）。"""
+    return bool(LAYOUT_RE.search(main_text(raw)))
 
 
 def tree(raw):
@@ -268,7 +279,7 @@ def swap(stage, pristine, live, agents, restart, dry):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="管理 Orca 1.4.299 名单里后加的独立智能体条目")
+    ap = argparse.ArgumentParser(description="管理 Orca 1.4.299 / 1.4.302 名单里后加的独立智能体条目")
     ap.add_argument("action", choices=["list", "add", "remove", "build", "rebuild"])
     ap.add_argument("--id", action="append", default=[], help="条目 id，可重复")
     ap.add_argument("--agents", default="", help="build 用：名单全表，逗号分隔")
@@ -286,12 +297,13 @@ def main():
     current = chain_ids(live_raw)
     pristine = find_pristine(live_raw, a.pristine)
     if a.action == "list":
-        say("现用的 Orca %s" % ("是 1.4.299 的写法" if LAYOUT_ANCHOR in live_raw or current else "不是 1.4.299 的写法，本脚本不适用"))
+        say("现用的 Orca %s" % ("写法是 1.4.299 / 1.4.302 这一版，本脚本适用" if layout_ok(live_raw) or current
+                                else "写法不是 1.4.299 / 1.4.302 这一版，本脚本不适用"))
         say("名单里的后加条目：%s" % ("、".join(current) or "无"))
         say("同一版本的原版副本：%s" % (pristine or "没找到（把原版 resources 放到脚本目录下的 pristine_<版本>/…/resources）"))
         return 0
-    if LAYOUT_ANCHOR not in live_raw and not current:
-        say("现用的 Orca 不是 1.4.299 的写法，本脚本不适用；什么都没改")
+    if not layout_ok(live_raw) and not current:
+        say("现用的 Orca 写法不是 1.4.299 / 1.4.302 这一版，本脚本不适用；什么都没改")
         return 2
     if a.action == "build":
         agents = [s.strip() for s in a.agents.split(",") if s.strip()]
