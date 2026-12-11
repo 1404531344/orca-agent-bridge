@@ -332,6 +332,11 @@ def _menu_choose(cdp, name):
 
 def read_model_menu():
     """打开模型菜单读一遍名单再关掉，返回 [(模型名, 显示名)]。"""
+    # 应用没开就不读：CDP() 连不上时会顺手把千问办公启动起来。Orca 一打开就会恢复
+    # 每个机器人的会话并来读模型，已经暂停的机器人不该因此被拉起来（2026-12-11）。
+    if not _port_up():
+        log("千问办公没开：不为了读模型菜单去启动它")
+        return []
     cdp = CDP()
     try:
         if not _open_menu(cdp):
@@ -425,6 +430,16 @@ def _has_port_arg():
     """已经在跑的主进程是否本来就带着调试端口参数。"""
     want = "--remote-debugging-port=%d" % CDP_PORT
     return any(want in ln for ln in _cmdlines())
+
+
+def _port_up():
+    """千问办公的调试端口现在通不通。只探一下，不启动应用。"""
+    import urllib.request
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/json/version" % CDP_PORT, timeout=2) as r:
+            return 200 <= r.status < 300
+    except Exception:
+        return False
 
 
 def _close_app():
@@ -540,7 +555,12 @@ def reset_cdp():
 
 
 def live_current():
-    """应用里当前选中的模型（输入框旁那个按钮上的字）；找不到按钮返回 None。"""
+    """应用里当前选中的模型（输入框旁那个按钮上的字）；找不到按钮返回 None。
+
+    应用没开时返回 None，不去启动它（原因见 read_model_menu）。
+    """
+    if not _port_up():
+        return None
     return CDP().js(_JS_MENU_CURRENT)
 
 
@@ -971,7 +991,14 @@ class LocalAcp:
         return True
 
     def _switch_model(self, value):
-        """打开千问办公的模型菜单点选 value，再读按钮上的字确认。"""
+        """打开千问办公的模型菜单点选 value，再读按钮上的字确认。
+
+        应用没开就不切、不启动：Orca 恢复会话时会补发一次「用某个模型」，
+        那不是真的要发消息，不值得为它把应用拉起来。
+        """
+        if not _port_up():
+            log("千问办公没开：不为了切模型 %r 去启动它" % (value,))
+            return False, "千问办公没开"
         with _CDP_LOCK:
             cdp = CDP()
             if not _open_menu(cdp):
