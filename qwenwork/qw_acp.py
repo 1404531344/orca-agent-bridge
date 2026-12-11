@@ -14,6 +14,7 @@ Orca 的 session/prompt → 往输入框打字 + 点发送 → 等回答 → 以
 from __future__ import annotations
 
 import glob
+import heapq
 import json
 import os
 import re
@@ -101,6 +102,137 @@ def _dump_long_answer(sess, text):
     except Exception as e:
         log("落盘超长回答失败：%r" % (e,))
         return ""
+
+
+class _TurnGate:
+    """这个应用一轮一轮来；本进程里的排队带优先级。
+
+    原来只靠跨进程的窗口锁，谁先抢到算谁的。大脑要纠错时，手那儿往往已经排了几条，
+    纠错只能跟着排。现在每条消息按优先级入队：【打断】>【加急】>普通，同级先来先办。
+    只管本进程内的排队；跨进程那一层（WindowLock）仍然先来后到。
+    与豆包桥里的同名类相同。
+    """
+
+    def __init__(self):
+        self.mu = threading.Lock()
+        self.busy = False
+        self.seq = 0
+        self.heap = []           # (优先级, 序号, Event)
+
+    def acquire(self, prio=9, on_wait=None):
+        with self.mu:
+            if not self.busy:
+                self.busy = True
+                return
+            self.seq += 1
+            me = (prio, self.seq, threading.Event())
+            heapq.heappush(self.heap, me)
+        if on_wait is not None:
+            try:
+                on_wait()
+            except Exception:
+                pass
+        me[2].wait()             # 被叫醒 = 轮到自己，名额已经交到自己手上
+
+    def release(self):
+        with self.mu:
+            if self.heap:
+                heapq.heappop(self.heap)[2].set()
+            else:
+                self.busy = False
+
+
+def _pid_alive(pid) -> bool:
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, int(pid))      # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            return bool(k.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259
+        finally:
+            k.CloseHandle(h)
+    except Exception:
+        return False
+
+
+_URGENT_TAG = re.compile(r"[\【\[](打断|加急)[\】\]]")
+_URGENT_PRE = re.compile(r"^(?:[ \t]*@\S+[ \t]+)*")            # 「@某某 【打断】…」
+_SUBJECT_TAG = re.compile(r"(?m)^[ \t]*Subject:[ \t]*(?:@\S+[ \t]+)*[\【\[](打断|加急)[\】\]]")
+_PRIO = {"break": 0, "rush": 1, "": 9}
+_QUEUE_NOTE = {
+    "break": "（打断：正在让正在跑的那一轮停下，随后立刻处理这条）\n\n",
+    "rush": "（加急：这条已排到队列最前面，当前这一轮结束后马上处理）\n\n",
+    "": "（上一条还没结束，这条排队等待…）\n\n",
+}
+
+
+def _urgent_kind(raw: str) -> str:
+    """这条消息有没有带「加急 / 打断」标记：返回 "break"（打断）、"rush"（加急）或 ""。
+
+    标记由发消息的一方写，两个地方认，别处写了不算：
+      - 机器人邮件：标题最前面，Subject: 【打断】xxx。回信的「Re:」不算，
+        否则对方一回「Re: 【打断】…」，自己这边就被打断了。
+      - 普通对话和群消息：单独一行最前面，或紧跟在 @某某 后面。
+    群历史里别的机器人的发言按发言人和原文逐条看，并且跳过自己发的，
+    这样大脑 @别人 时带的标记不会反过来把大脑自己打断。
+    与豆包桥里的同名函数相同。
+    """
+    found = set()
+    raw = raw or ""
+
+    def line_kind(line):
+        m = _URGENT_PRE.match(line)
+        if not m:
+            return
+        m2 = _URGENT_TAG.match(line, m.end())
+        if m2:
+            found.add(m2.group(1))
+
+    me = ""
+    m = re.search(r'as "([^"]+)"', raw)
+    if m:
+        me = m.group(1)
+
+    def room(m):
+        try:
+            data = json.loads((m.group(1) or "").strip())
+        except Exception:
+            return ""
+        if isinstance(data, dict):
+            data = [data]
+        for it in (data if isinstance(data, list) else []):
+            if not isinstance(it, dict):
+                continue
+            au = it.get("author") or {}
+            name = au.get("name") or au.get("id") or ""
+            if me and name == me and au.get("kind") != "owner":
+                continue                     # 自己说的，不算
+            for ln in str(it.get("text") or "").split("\n"):
+                line_kind(ln.strip())
+        return ""
+
+    if "──── From:" in raw or "\nSubject:" in raw or raw.startswith("Subject:"):
+        for m in _SUBJECT_TAG.finditer(raw):
+            found.add(m.group(1))
+    else:
+        rest = _ROOM_RE.sub(room, raw)
+        rest = re.sub(r"</?quoted_room_history>", "", rest)
+        for ln in rest.split("\n"):
+            line_kind(ln.strip())
+    return "break" if "打断" in found else ("rush" if "加急" in found else "")
+
+
+def _cdp_port_up():
+    """应用的调试端口现在通不通。只探一下，不启动应用。"""
+    import urllib.request
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/json/version" % CDP_PORT, timeout=2) as r:
+            return 200 <= r.status < 300
+    except Exception:
+        return False
 
 
 # 千问办公 桌面也只有一个窗口，Orca 里同一个应用加两个机器人就是两个进程，
@@ -909,6 +1041,9 @@ class LocalAcp:
         self.write_lock = threading.Lock()
         self.mode = "default"
         self.active = 0             # 正在跑的轮数（stdin EOF 时据此决定要不要按停）
+        # 排队闸门（见 _TurnGate）：【打断】【加急】排到普通消息前面
+        self.turn_gate = _TurnGate()
+        self.running = {}         # 正在跑的轮：会话 id -> 是否首轮（带着设定）
         self.catalog = None
         self.intended = {}
         self.reported = {}
@@ -1165,6 +1300,70 @@ class LocalAcp:
             self.reply(rid, {})
 
     # ---------------- 提问 ----------------
+    def _interrupt_running(self):
+        """【打断】：让这个应用里正在跑的那一轮停下，和 Orca 点暂停走同一条路。
+
+        返回有没有停掉一轮。没停过的话，后面那条消息就当普通消息发，不提「你被打断过」。
+        """
+        hit = False
+        with self.lock:
+            running = list(self.running)
+        for s in running:
+            with self.lock:
+                r = self.sessions.get(s)
+            if r is not None:
+                r["cancelled"].set()
+                r["_break_hit"] = True
+            hit = True
+        if not hit:
+            # 本进程没在跑。同一个应用被别的桥进程占着时，那一轮在别人手里：
+            # 看窗口锁上记的进程号，还活着就算有人在跑。
+            holder = 0
+            try:
+                with open(WINDOW_LOCK, "r", encoding="utf-8", errors="replace") as f:
+                    holder = int((f.read().split() or ["0"])[0])
+            except Exception:
+                holder = 0
+            if holder and holder != os.getpid() and _pid_alive(holder):
+                hit = True
+        if hit and _cdp_port_up():
+            # 应用没开就不去点停止（点了也没有，而且连接本身可能把应用拉起来）
+            self._stop_generation()
+        log("打断：%s" % ("已让正在跑的那一轮停下" if hit else "现在没有在跑的轮，按加急处理"))
+        return hit
+
+    def _before_turn(self, sess, prio, question, emit):
+        """排队入口：带优先级的闸门，【打断】的先去停掉正在跑的那一轮。
+
+        返回这一轮真正发出去的话（打断的会在开头加一句说明）。
+        """
+        hit = self._interrupt_running() if prio == "break" else False
+        if prio == "break":
+            self.turn_gate.acquire(_PRIO[prio], on_wait=lambda: emit(_QUEUE_NOTE["break"]))
+            # 上一轮是被上面按停的，停止位还留着；这一轮是新的，不能一上来就被停
+            sess["cancelled"].clear()
+        elif prio:
+            self.turn_gate.acquire(_PRIO[prio], on_wait=lambda: emit(_QUEUE_NOTE[prio]))
+        else:
+            self.turn_gate.acquire(_PRIO[""])
+        if hit:
+            return ("【打断】你正在做的那一轮已经被停下，没有做完。先按下面这条纠正处理，"
+                    "再决定原来的活接着做、重做还是作废。\n\n" + question)
+        return question
+
+    def _reply_cancelled(self, rid, emit, sess, first):
+        """这一轮被停掉了。是【打断】造成的就在 Orca 里说明一句；停在首轮的把设定放回去。"""
+        if (sess or {}).pop("_break_hit", False):
+            try:
+                emit("\n\n（这一轮被【打断】消息中止，没有做完；打断的内容马上到，按它处理后再决定这轮的活怎么接着做）")
+            except Exception:
+                pass
+            if first and sess.get("_sys_prompt_full"):
+                # 停在首轮：设定还没送进去，放回去，下一轮重新注入，否则它不知道自己是谁
+                sess["system_prompt"] = sess["_sys_prompt_full"]
+                sess["first"] = True
+        self.reply(rid, {"stopReason": "cancelled"})
+
     def _stop_generation(self):
         """按停 千问办公 桌面版里正在生成的那一轮（同步做）。
 
@@ -1210,6 +1409,11 @@ class LocalAcp:
         _dump_prompt(params)
         user_parts = [p for p in parts if not _is_sys_block(p)]
         # 与豆包桥同一段解析（见文件上方 orca-prompt 段）：先取出用户真正说的话
+        # 加急/打断标记要在剥离之前、从原始文本里认（群历史是 JSON，剥完就只剩纯文字）
+        prio = _urgent_kind(question)
+        if prio:
+            log("这条消息带【%s】标记，按优先级 %d 排队"
+                % ("打断" if prio == "break" else "加急", _PRIO[prio]))
         question, _kind = _extract_user_text(parts, user_parts)
         if _kind in ("sys_only", "ping", "onboarding"):
             if _kind == "sys_only":
@@ -1245,6 +1449,8 @@ class LocalAcp:
             log("首轮已注入常驻设定 %d 字（全文 %d 字，文件 %s）"
                 % (len(head), len(sys_prompt), sess.get("settings_path") or "无"))
 
+        if first and sys_prompt:
+            sess["_sys_prompt_full"] = sys_prompt     # 首轮被打断时要放回去
         def emit(text):
             if not text:
                 return
@@ -1259,9 +1465,11 @@ class LocalAcp:
 
         def worker():
             # 同一个应用加两个机器人时，窗口只能一轮一轮来（跨进程锁）
+            q = self._before_turn(sess, prio, question, emit)
             wl = WindowLock()
             got = wl.acquire(
                 on_wait=lambda: emit("（千问办公窗口正被另一个机器人占用，这条排队等它跑完…）\n\n"),
+                poll=(0.25 if prio else 2.0),
                 max_wait=BUSY_MAX_WAIT)
             if not got:
                 # 等不到锁：宁可明说没处理，也不要让消息悄悄消失
@@ -1269,15 +1477,17 @@ class LocalAcp:
                      % max(1, BUSY_MAX_WAIT // 60))
                 self.reply(rid, {"stopReason": "end_turn"})
                 log("等锁超时，已回执未处理 rid=%s" % rid)
+                self.turn_gate.release()
                 return
             self.active += 1
+            self.running[sid] = first
             try:
                 try:
                     self.sync_model(sid)
                 except Exception as e:
                     log("sync_model 失败：%r" % (e,))
                 try:
-                    self._ask(question, first, emit, sess["cancelled"], rid, sess)
+                    self._ask(q, first, emit, sess["cancelled"], rid, sess)
                 except Exception as e:
                     log("ask 异常：%r" % (e,))
                     reset_cdp()
@@ -1285,8 +1495,10 @@ class LocalAcp:
                     self.reply(rid, {"stopReason": "end_turn"})
             finally:
                 self.active -= 1
+                self.running.pop(sid, None)
                 if got:
                     wl.release()
+                self.turn_gate.release()
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1432,7 +1644,7 @@ class LocalAcp:
             held = False
             while time.time() < deadline:
                 if cancelled.is_set():
-                    self.reply(rid, {"stopReason": "cancelled"})
+                    self._reply_cancelled(rid, emit, sess, first)
                     return
                 if time.time() >= _hb_next:
                     _hb_next = time.time() + 30
@@ -1576,7 +1788,7 @@ class LocalAcp:
                     step = 400
                     for i in range(0, len(out_text), step):
                         if cancelled.is_set():
-                            self.reply(rid, {"stopReason": "cancelled"})
+                            self._reply_cancelled(rid, emit, sess, first)
                             return
                         emit(out_text[i:i + step])
                         time.sleep(0.02)
