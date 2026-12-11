@@ -33,6 +33,15 @@ BTN = '[data-testid="chat_input_action_model"]'
 
 
 def pick_page():
+    # 2026-12-11：桥可以用 DOUBAO_CATALOG_PAGE 指定去哪个页面读。
+    # 共用窗口停在一个空白的新对话页上时，模型按钮是「快速 / 专家」两个模式，
+    # 不是模型清单；桥会换到一个正在真实对话里的页面再读一次。
+    want = (os.environ.get("DOUBAO_CATALOG_PAGE") or "").strip()
+    if want:
+        tabs = json.load(urllib.request.urlopen(CDP + "/json"))
+        for t in tabs:
+            if t.get("id") == want and t.get("type") == "page":
+                return t
     # 跟 dbask 连同一个页面（正常是桥专用窗口），不要各挑各的。
     try:
         import dbask

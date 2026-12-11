@@ -783,12 +783,14 @@ def _utf8_env():
     return env
 
 
-def _run_dbmodel(args, timeout=45):
+def _run_dbmodel(args, timeout=45, extra_env=None):
     py = PYTHON if os.path.exists(PYTHON) else "python"
+    env = _utf8_env()
+    env.update(extra_env or {})
     try:
         proc = subprocess.run([py, DBMODEL] + args, stdin=subprocess.DEVNULL, creationflags=NO_WIN,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              env=_utf8_env(),
+                              env=env,
                               text=True, encoding="utf-8", errors="replace",
                               timeout=timeout)
     except Exception as e:
@@ -805,15 +807,43 @@ def _run_dbmodel(args, timeout=45):
         return None
 
 
+NOT_MODEL_WORDS = list(FALLBACK_EFFORTS) + ["自动", "快速", "专家"]
+
+
 def _looks_like_efforts(names) -> bool:
-    """这份「模型清单」是不是其实全是推理强度档位（低 / 高 / 最高 / 自动）。"""
+    """这份「模型清单」是不是其实一个模型名都没有，全是档位或模式。
+
+    推理强度档位是「低 / 中 / 高 / 极高 / 最高 / 自动」；空白的新对话页上，模型按钮
+    是「快速 / 专家」两个模式。2026-12-11 实测：共用的那个窗口停在一个空白新对话页上，
+    读回来的「模型」就是这两个，被当成有效清单存进缓存，Orca 里模型下拉只剩
+    「快速 / 专家」，怎么选都不是模型名。
+    """
     ns = [str(n).strip() for n in (names or []) if str(n).strip()]
     if not ns:
         return False
-    return all(n in list(FALLBACK_EFFORTS) + ["自动"] for n in ns)
+    return all(n in NOT_MODEL_WORDS for n in ns)
+
+
+CONV_URL = re.compile(r"doubao-chat/chat/\d+")
+
+
+def _conversation_pages():
+    """这个豆包里正在真实对话中的页面编号。空白的新对话页不算：那上面的模型按钮
+    是「快速 / 专家」两个模式，读不出模型清单。"""
+    cdp = (os.environ.get("DOUBAO_CDP") or "http://127.0.0.1:9222").rstrip("/")
+    try:
+        import urllib.request
+        with urllib.request.urlopen(cdp + "/json/list", timeout=3) as fh:
+            tabs = json.load(fh)
+    except Exception as e:
+        log("catalog: 列不出豆包的页面：%r" % (e,))
+        return []
+    return [t.get("id") for t in tabs
+            if t.get("type") == "page" and CONV_URL.search(t.get("url") or "")]
 
 
 def load_catalog(force=False):
+
     """返回 {models, efforts, current_model, current_effort}，优先用缓存。
 
     注意：推理强度档位是**跟着模型走的**（有的模型只有「自动」一档），
@@ -838,14 +868,25 @@ def load_catalog(force=False):
     # 模型下拉就只剩这三项 —— 用户在里面怎么选，豆包都不会换模型（当天日志可查）。
     # 所以读回来先核对：像档位的不算数，隔一下再读，最多三次。
     res = None
+    conv = None
     for _try in range(3):
-        res = _run_dbmodel(["--list"])
+        extra = None
+        if _try >= 1:
+            # 第 2 次起换到一个正在真实对话里的页面去读：空白新对话页上只有
+            # 「快速 / 专家」两个模式，在同一个页面上重读多少次结果都一样。
+            if conv is None:
+                conv = _conversation_pages()
+            if conv:
+                extra = {"DOUBAO_CATALOG_PAGE": conv[(_try - 1) % len(conv)]}
+        res = _run_dbmodel(["--list"], extra_env=extra)
         _ms = [m["name"] for m in (res or {}).get("models") or [] if m.get("name")]
         if (res or {}).get("ok") and _ms and not _looks_like_efforts(_ms):
             break
         if _ms:
-            log("catalog: 读到的模型清单像档位（%s），第 %d 次不算，隔一下再读"
-                % ("/".join(_ms[:4]), _try + 1))
+            log("catalog: 读到的模型清单像档位（%s），第 %d 次不算，%s"
+                % ("/".join(_ms[:4]), _try + 1,
+                   "隔一下再读" if extra is None
+                   else "换到对话页 %s 再读" % extra["DOUBAO_CATALOG_PAGE"][:8]))
         time.sleep(1.5)
         res = None
     if res and res.get("ok"):
@@ -868,7 +909,8 @@ def load_catalog(force=False):
             # 窗口太窄时按钮上只显示推理强度（「高」「快速」），没有模型名字。
             # 这不是模型名，不能当成「当前模型」报给 Orca，否则 Orca 的下拉会乱。
             first = cur[0].strip()
-            data["current_model"] = None if first in efforts else (first or None)
+            data["current_model"] = (None if first in efforts or first in NOT_MODEL_WORDS
+                                    else (first or None))
         if len(cur) > 1:
             data["current_effort"] = cur[1].strip() or None
         if data["current_model"]:
