@@ -332,6 +332,17 @@ STALL_TIMEOUT = int(os.environ.get("QW_STALL_TIMEOUT", "300"))   # 5 分钟无�
 # 90s 窗口会在「刚要出字」时把这一轮砍掉（Orca 里表现为「90 秒没取到正文」）。
 # 改成可配、放宽到 240s，并且必须「不忙」才收工——还在生成就不算空。
 HARD_EMPTY_TIMEOUT = int(os.environ.get("QW_HARD_EMPTY_TIMEOUT", "600"))
+# 12-11：发出去多久没见到「这条的用户消息」算没开始。应用刚写完一篇很长的回答时，
+# 下一条常常要等一两分钟才显示出来（实测加急那条它做了 1 分 54 秒），60 秒就放弃会把
+# 明明在办的消息说成「没发出去」。所以：状态行和发出去那一刻不一样了，就多等到这个上限。
+NOT_STARTED_TIMEOUT = int(os.environ.get("QW_NOT_STARTED_TIMEOUT", "60"))
+NOT_STARTED_BUSY_TIMEOUT = int(os.environ.get("QW_NOT_STARTED_BUSY_TIMEOUT", "300"))
+_STATUS_NUM = re.compile(r"\d+")
+
+
+def _status_phase(st):
+    """状态行去掉数字后的样子：「任务已完成 1 分 54 秒」和「任务已完成 3 分 02 秒」算同一种。"""
+    return _STATUS_NUM.sub("#", (st or "").strip())
 CDP_PORT = int(os.environ.get("QW_CDP_PORT", "9225"))
 
 # 读不到应用里的模型菜单时先用这份名单（2026-12-06 从千问办公 2.4.4 的菜单里抄下来的）
@@ -1639,6 +1650,7 @@ class LocalAcp:
             _want_chat = qwask.target_chat()
             _chat_next = time.time() + 5
             _chat_strikes = 0
+            _ns_note = False
             deadline = time.time() + ASK_TIMEOUT
             started = False
             held = False
@@ -1765,14 +1777,24 @@ class LocalAcp:
                     emit("（这一轮应用没有文字输出，已结束。）")
                     self.reply(rid, {"stopReason": "end_turn"})
                     return
-                elif idle_ok and not started and time.time() - t0 > int(os.environ.get("QW_NOT_STARTED_TIMEOUT", "60")):
-                    # 应用压根没开始这一轮（状态行还停在上一条）：消息可能没发出去。
-                    # 12-09：原来写死 25s，实测同一窗口里人也在打字时，25s 内界面还没回显
-                    # 就被判「没发出去」，锁一放，下一条 prompt 直接把输入框覆盖掉——这一轮就丢了。
-                    log("not-started in %.1fs, status=%r" % (time.time() - t0, cdp.turn_status()))
-                    emit("（千问办公 %.0f 秒还没开始回应这条，可能没发出去；请重发。）" % (time.time() - t0))
-                    self.reply(rid, {"stopReason": "end_turn"})
-                    return
+                elif idle_ok and not started and time.time() - t0 > NOT_STARTED_TIMEOUT:
+                    # 12-11 新增的例外：状态行和发出去那一刻相比变了样（比如从「任务已完成」
+                    # 变成「思考已完成」），说明应用接了新活、只是还没把这条显示出来。
+                    # 这时不放弃，最多再等到 NOT_STARTED_BUSY_TIMEOUT。
+                    if (_status_phase(cdp.turn_status()) != _status_phase(status_at_send)
+                            and time.time() - t0 <= NOT_STARTED_BUSY_TIMEOUT):
+                        if not _ns_note:
+                            _ns_note = True
+                            log("这条 %.0f 秒还没显示出来，但应用的状态行已经变了（%r），接着等（最多 %d 秒）"
+                                % (time.time() - t0, cdp.turn_status(), NOT_STARTED_BUSY_TIMEOUT))
+                    else:
+                        # 应用压根没开始这一轮（状态行还停在上一条）：消息可能没发出去。
+                        # 12-09：原来写死 25s，实测同一窗口里人也在打字时，25s 内界面还没回显
+                        # 就被判「没发出去」，锁一放，下一条 prompt 直接把输入框覆盖掉——这一轮就丢了。
+                        log("not-started in %.1fs, status=%r" % (time.time() - t0, cdp.turn_status()))
+                        emit("（千问办公 %.0f 秒还没开始回应这条，可能没发出去；请重发。）" % (time.time() - t0))
+                        self.reply(rid, {"stopReason": "end_turn"})
+                        return
                 elif idle_ok and fresh and sent_text.strip():
                     # 收工前再读一次：界面渐进渲染，状态先变「完成」、正文后补齐，
                     # 直接拿最后一次读到的 sent_text 会交出去半句（实测只交了 2 个字）。
