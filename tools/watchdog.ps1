@@ -243,6 +243,17 @@ if ($orca) {
 }
 if ($perbotLog.Count -gt 0) { L ('perbot ' + ($perbotLog -join '　')) }
 
+# 12-11：队列里没有未完成的工单时，项目安静是正常的，不告警、不叫人。
+# 以前只看「多久没落盘」：活全干完后项目不再落盘，每 25 分钟就叫醒一次 workBuddy 和豆包分身，
+# 它们回一句「没有卡住」又被算成一次落盘，然后循环下去（12-11 上午叫了 14 次）。
+# 队列文件找不到时不走这条，照旧按落盘判。
+if (Test-Path -LiteralPath $queueFile) {
+    if ($openRows.Count -eq 0) {
+        L ('QUIET 队列里没有未完成的工单，静默 {0} 分钟是正常的，本轮不告警' -f $silent)
+        exit 0
+    }
+}
+
 if ($silent -lt $SilenceMinutes) {
     L 'OK 还在动，不用管'
     # 记录一次「动过」的时间，供人工核对
