@@ -95,6 +95,15 @@ if (Test-Path -LiteralPath $pauseFlag) {
     exit 0
 }
 
+# ---------- 机器人清单（含「已暂停」） ----------
+# Orca 里暂停了的机器人：不叫醒、不算它停摆、也不因为它的应用没开而告警（2026-12-11）。
+# 以前它照样被叫，一叫桥就把它的应用启动起来 —— 主人明明已经把它停了。
+$orca = Join-Path $env:LOCALAPPDATA 'Programs\orca\resources\bin\orca.exe'
+if (-not (Test-Path -LiteralPath $orca)) { $orca = (Get-Command orca.exe -ErrorAction SilentlyContinue).Source }
+$all = @()
+if ($orca) { try { $all = @(Get-OrcaAgents $orca) } catch { $all = @() } }
+$pausedBots = @($all | Where-Object { $_.paused })
+
 # ---------- 最后一次落盘 ----------
 $patterns = @(
     (Join-Path $Root 'cave2\server.log'),
@@ -119,7 +128,16 @@ $apps = [ordered]@{
     'WorkBuddy' = 'WorkBuddy-app'
     '豆包' = 'Doubao'
 }
+$appAgents = @{ '千问办公' = @('qwenwork'); 'WorkBuddy' = @('workbuddy'); '豆包' = @('doubao', 'doubao4') }
+$appPaused = @{}
 $appState = foreach ($k in $apps.Keys) {
+    # 这个应用对应的机器人全都暂停了：它的应用没开是正常的，记成 paused，后面不告警
+    $known = @($all | Where-Object { $appAgents[$k] -contains $_.agent })
+    if ($known.Count -gt 0 -and @($known | Where-Object { -not $_.paused }).Count -eq 0) {
+        $appPaused[$k] = $true
+        '{0}=paused' -f $k
+        continue
+    }
     $n = ((Get-Process -Name $apps[$k] -ErrorAction SilentlyContinue) | Measure-Object).Count
     '{0}={1}' -f $k, $(if ($n -gt 0) { "up($n)" } else { 'DOWN' })
 }
@@ -129,7 +147,11 @@ $portState = foreach ($p in $Ports) {
     '{0}={1}' -f $p, $(if ($ok) { 'ok' } else { 'no' })
 }
 
-L ('silent={0}min apps[{1}] ports[{2}]' -f $silent, ($appState -join ' '), ($portState -join ' '))
+$pausedNames = @($pausedBots | Group-Object agent | ForEach-Object {
+    $n = @($_.Group | Where-Object { $_.title -ne 'Home' } | Select-Object -First 1)
+    if ($n.Count -gt 0) { $n[0].title } else { $_.Name + '(Home)' }
+})
+L ('silent={0}min apps[{1}] ports[{2}] paused[{3}]' -f $silent, ($appState -join ' '), ($portState -join ' '), ($pausedNames -join ','))
 
 # ---------- 垫片热替换（编译时被占用 → 落 .pending，这里等它空下来自动换） ----------
 $npmDir = Join-Path $env:APPDATA 'npm'
@@ -174,7 +196,8 @@ $orca = Join-Path $env:LOCALAPPDATA 'Programs\orca\resources\bin\orca.exe'
 if (-not (Test-Path -LiteralPath $orca)) { $orca = (Get-Command orca.exe -ErrorAction SilentlyContinue).Source }
 if ($orca) {
     try {
-        $all = @(Get-OrcaAgents $orca)
+        # 已暂停的机器人整组跳过：不判它闲着，也不叫它
+        $all = @($all | Where-Object { -not $_.paused })
         $pbPath = Join-Path $wdDir 'perbot-state.json'
         $pb = @{}
         if (Test-Path -LiteralPath $pbPath) {
@@ -183,6 +206,7 @@ if ($orca) {
         $nowMs = [int64]([DateTime]::UtcNow - (Get-Date '1970-01-01')).TotalMilliseconds
         $anyWorkerBusy = @($all | Where-Object { $_.agent -ne 'doubao' -and $_.state -eq 'working' }).Count -gt 0
         foreach ($grp in ($all | Group-Object agent)) {
+            if (@($grp.Group).Count -eq 0) { continue }
             $key = $grp.Name
             $isBrain = ($key -eq 'doubao')
             if ($isBrain) { $mine = @($openRows | Where-Object { $_.status -like '待领*' }) }
@@ -243,7 +267,7 @@ if ($lastAlert -and ((Get-Date) - $lastAlert).TotalMinutes -lt $CooldownMinutes)
 }
 
 # ---------- 判定停摆 ----------
-$deadApps = @($apps.Keys | Where-Object { ((Get-Process -Name $apps[$_] -ErrorAction SilentlyContinue) | Measure-Object).Count -eq 0 })
+$deadApps = @($apps.Keys | Where-Object { -not $appPaused[$_] -and ((Get-Process -Name $apps[$_] -ErrorAction SilentlyContinue) | Measure-Object).Count -eq 0 })
 $reason = if ($deadApps.Count -gt 0) { '应用已退出：' + ($deadApps -join '、') } else { '应用都在，但没有任何落盘' }
 
 L ('ALERT 停摆 {0} 分钟（最后落盘 {1:HH:mm}）；{2}' -f $silent, $last, $reason)
@@ -259,7 +283,7 @@ if ($orca) {
     # 改为每次现查：每个 bot 取最近活跃的普通会话（排除 bot-group-member-* 与标题 Home）。
     $targets = @()
     try {
-        $agents = @(Get-OrcaAgents $orca)
+        $agents = @($all)
         $targets = @($agents | Where-Object { $_.orcaSessionId -notlike 'bot-group-member-*' -and $_.title -ne 'Home' } |
             Sort-Object updatedAt -Descending | Group-Object agent | ForEach-Object { $_.Group[0] })
     } catch { L ('  会话现查失败，退回写死名单：' + $_.Exception.Message) }
