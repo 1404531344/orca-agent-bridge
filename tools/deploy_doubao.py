@@ -174,6 +174,11 @@ def main(argv):
         rc = subprocess.run([sys.executable, TEST] + sorted(changed)).returncode
         if rc:
             failed.append("排队测试")
+    # 回答上方要显示「来自谁」，靠的是会话编号和机器人名字的对照表，顺手更新一下
+    senders = os.path.join(REPO, "tools", "orca_senders.py")
+    if not check_only and os.path.exists(senders):
+        r = subprocess.run([sys.executable, senders], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+        print("\n" + (r.stdout or r.stderr).strip().split("\n")[0])
     rows = running_bridges(changed)
     if rows:
         print("\n下面这些桥进程还在跑，用的是启动时的旧代码，重启后才生效：")

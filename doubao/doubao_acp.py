@@ -551,6 +551,70 @@ def _dump_prompt(params: dict) -> None:
 _ROOM_RE = re.compile(r"<quoted_room_history>(.*?)</quoted_room_history>", re.S)
 _ORIG_ROOM_RE = re.compile(r"Original human instruction\s*\(room message[^)]*\)\s*:\s*", re.I)
 
+# 12-12：回答最前面显示「这条消息是谁发来的」。Orca 聊天窗口里的灰色消息是谁发的，桥改不了，
+# 只能在回答上方写一行。发件人的名字从一个对照文件里查（会话编号 → 机器人名字），
+# 对照文件由 tools\orca_senders.py 生成；查不到就显示会话编号的前 8 位。
+SENDER_MAP_FILE = os.environ.get("DOUBAO_SENDER_MAP") or os.path.join(
+    os.path.dirname(LOG_FILE) or HERE, "senders.json")
+_UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def _load_sender_map():
+    try:
+        with open(SENDER_MAP_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _mail_sender(raw, names):
+    """机器人邮件的头部写着发件人的会话编号，换成名字。"""
+    m = re.search(r"──── From:\s*(.+?)\s*────", raw or "")
+    head = (m.group(1) if m else "").strip()
+    if not head:
+        return ""
+    uid = _UUID_RE.search(head)
+    if uid:
+        return names.get(uid.group(0).lower()) or ("机器人 " + uid.group(0)[:8])
+    return re.sub(r"\([^)]*\)", "", head).strip() or ""      # 没有编号：按原来写的名字
+
+
+def _sender_name(raw, names):
+    """这条消息是谁发来的。返回 "" 表示不用显示。
+
+    纯函数，有测试覆盖（tests/test_urgent.py）：
+      - 机器人邮件：看头部的会话编号，到对照表里换成机器人名字；
+      - 群消息：到群历史里找这一句是谁说的，主人发的写「你」；
+      - 其它（主人直接在对话里打字的）：写「你」。
+    """
+    t = raw or ""
+    if not t.strip():
+        return ""
+    if "──── From:" in t:
+        return _mail_sender(t, names)
+    if re.search(r"Original human instruction\s*\(room message", t, re.I):
+        m = _ORIG_ROOM_RE.search(t)
+        said = (t[m.end():] if m else "").strip()
+        if "──── From:" in said:
+            return _mail_sender(said, names)
+        hist = re.search(r"<quoted_room_history>(.*?)</quoted_room_history>", t, re.S)
+        try:
+            data = json.loads((hist.group(1) if hist else "").strip() or "[]")
+        except Exception:
+            data = []
+        items = [it for it in (data if isinstance(data, list) else []) if isinstance(it, dict)]
+        for it in reversed(items):
+            body = (it.get("text") or "").strip()
+            if not body or (said and body not in said and said not in body):
+                continue
+            au = it.get("author") or {}
+            if au.get("kind") == "owner":
+                return "你"
+            return au.get("name") or au.get("id") or "群成员"
+        return "群消息"
+    return "你"
+
 
 def _clean_room_wrap(text: str) -> str:
     """把 Orca 群聊的包装换成应用看得懂的普通文字。
@@ -1408,6 +1472,7 @@ class AcpServer:
         self.prompt_locks = {}
         # 每个会话一个带优先级的排队闸门（见 _TurnGate）：【打断】【加急】排到普通消息前面
         self.turn_gates = {}
+        self._senders = {}       # (会话, 请求编号) -> 这条消息是谁发来的
         self.current = None         # 正在跑的 prompt 线程信息
         self.active = 0             # 正在跑的轮数（stdin EOF 时据此决定要不要按停）
         self.mode = "default"       # 当前上报给 Orca 的权限模式（agent 侧取值）
@@ -1903,6 +1968,11 @@ class AcpServer:
             # 主人直接打字发来的：排在所有机器人邮件（包括加急）前面
             prio = "owner"
             log("主人直接发来的消息，排在机器人邮件前面（优先级 %s）" % _PRIO[prio])
+        # 这条是谁发来的：留给这一轮回答的最前面显示（整理记忆那种轮不显示）
+        try:
+            self._senders[(sid, rid)] = ("" if _kind == "tidy" else _sender_name(_raw, _load_sender_map()))
+        except Exception:
+            self._senders[(sid, rid)] = ""
         if _kind == "sys_only":
             log("Orca 只发了宿主管控前缀、没有用户话，这一轮不发")
             sess["first"] = False
@@ -2040,6 +2110,14 @@ class AcpServer:
             got = wl.acquire(on_wait=_wait_note2, poll=(0.25 if prio else 2.0))
             sess["_merged_ack"] = list(merged)      # 并进来的那几条，这一轮答完就先替它们回执
             self.active += 1
+            # 回答最前面先写这一轮回的是谁发来的消息（并进来的那几条的发件人也列上）
+            from_ = []
+            for key in [(sid, rid)] + [(sid, m[0]) for m in merged]:
+                n = self._senders.pop(key, "")
+                if n and n not in from_:
+                    from_.append(n)
+            if from_:
+                self.send_chunk(sid, "（来自：%s）\n" % "、".join(from_))
             try:
                 self._run_prompt_turn(rid, sid, sess, q, first)
             finally:
