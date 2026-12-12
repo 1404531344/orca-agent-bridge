@@ -268,3 +268,12 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 3. **守望**：计划任务 `Orca-GitLockWatch` 常驻跑 `git_watch.ps1`，记录每次 `git.exe`（时间 / PID / 父进程 / 命令行）、`LOCK+` / `LOCK-` 变化，以及所有经 `git_out.ps1` 的调用（`OUT ...` 行）。日志 `D:\Tools\orca-env\git_watch.log`。下次再见到锁，先看日志里那条 `git.exe` 的 `parent=` 和它前后两行 `LOCK+`。
 
 工具：`D:\Tools\orca-env\git_out.ps1`、`git_unlock.ps1`、`git_watch.ps1`（本次新增）。
+
+## 12-12 改豆包的桥：只改仓库这一份，用脚本部署
+
+- 以前主豆包、每个分身各有一份 `doubao_acp.py` 和 `dbask.py`，改一次要手工改几遍，容易漏。现在只改仓库 `doubao/` 下的这两个文件。
+- 部署：`python tools/deploy_doubao.py`。它按每个豆包换上各自的取字脚本路径和端口，内容不一样的才覆盖，覆盖前留备份（每个文件只留最近两份），部署后对每份桥跑一遍排队测试，并列出还在用旧代码的桥进程。旧的桥进程退出后，Orca 会在下一条消息到达时用新代码重新拉起。
+- 核对：`python tools/deploy_doubao.py --check`，有不一致时退出码为 1。`--list` 列出部署位置。
+- 清理：`python tools/clean_workspace.py`（加 `--dry-run` 只看不做）。把编队脚本目录里一小时前的临时文件打进 `D:\Tools\_archive\` 的压缩包后删除，各目录的备份每个文件只留最近两份。不动机器人目录。
+- 测试：`doubao/tests/test_urgent.py` 现在把「读模型清单」也换成了假的，不会碰真实的豆包窗口。
+- 这两处的位置（主豆包、分身的目录和端口）写在 `deploy_doubao.py` 开头的 `INSTANCES` 里，新增分身时加一条。
