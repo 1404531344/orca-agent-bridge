@@ -21,6 +21,15 @@ os.environ["DOUBAO_WINDOW_LOCK"] = os.path.join(_TMP, "window.lock")
 import doubao_acp as acp  # noqa: E402
 
 
+# 这个测试不连豆包：把「起一个进程去读 / 切模型」换成假的。
+# 12-12 踩过：漏了这一句，测试在答完一轮时真的去点了豆包的模型浮层，还给桥新开了一个窗口。
+def _no_dbmodel(*args, **kwargs):
+    return {"ok": False}
+
+
+acp._run_dbmodel = _no_dbmodel
+
+
 def test_prompt_runs():
     """一条消息进来，桥必须真的开始跑这一轮。
 
@@ -125,10 +134,8 @@ def test_gate():
     g = acp._TurnGate()
     g.acquire(9)
     order = []
-    started = threading.Event()
 
     def wait(prio, name):
-        started.wait()
         # 各用各的分组键：这一项只测优先级顺序；合并另有 tools/test_merge_owner.py 测
         g.acquire(prio, key=name)
         order.append(name)
@@ -138,9 +145,10 @@ def test_gate():
           ((9, "普通1"), (1, "加急"), (0, "打断"), (9, "普通2"))]
     for t in ts:
         t.start()
-    time.sleep(0.3)
-    started.set()
-    time.sleep(0.3)                      # 等四个都排进队
+        n = len(g.heap)                      # 等这一个真的排进队再放下一个，先来后到才确定
+        deadline = time.time() + 5
+        while len(g.heap) <= n and time.time() < deadline:
+            time.sleep(0.01)
     g.release()                  # 只放行一次：后面每一轮结束时自己放行下一轮
     for t in ts:
         t.join(5)
@@ -155,8 +163,62 @@ def test_pid():
     return 0 if ok else 1
 
 
+def test_after_turn_refresh():
+    """模型没换过，答完一轮就不要重读模型清单。
+
+    12-12：豆包窗口窄的时候读不出模型名，「档位清单是为哪个模型读的」一直是空的，
+    于是每一轮答完都重读一遍（当天 36 次，每次 10 秒左右），还挡着下一条消息。
+    """
+    srv = acp.AcpServer()
+    srv.send = lambda obj: None
+    reads = []
+
+    def fake_load(force=False):
+        reads.append(force)
+        return {"models": ["甲模型", "乙模型"], "efforts": ["低", "高"],
+                "current_model": None, "current_effort": None, "efforts_model": None}
+
+    old_load, old_persist = acp.load_catalog, acp.persist_current
+    acp.load_catalog, acp.persist_current = fake_load, lambda data: None
+    try:
+        srv.catalog = {"models": ["甲模型"], "efforts": ["低"], "current_model": "甲模型",
+                       "current_effort": "高", "efforts_model": None}
+        srv.after_turn_refresh("s1")
+        first = srv.catalog.get("efforts_model") == "甲模型" and len(reads) == 1
+        srv.after_turn_refresh("s1")
+        srv.after_turn_refresh("s1")
+        quiet = len(reads) == 1
+    finally:
+        acp.load_catalog, acp.persist_current = old_load, old_persist
+    ok = first and quiet
+    print(("  PASS  " if ok else "  FAIL  ") + "模型没换就不重复读模型清单"
+          + ("" if ok else "  读的次数 %d，efforts_model=%r" % (len(reads), srv.catalog.get("efforts_model"))))
+    return 0 if ok else 1
+
+
+def test_rotate_logs():
+    """日志超过大小就轮转，最多留 5 份旧的。"""
+    from tempfile import mkdtemp
+
+    d = mkdtemp(prefix="bridge_rot_")
+    old = acp.LOG_FILE
+    acp.LOG_FILE = os.path.join(d, "bridge.log")
+    try:
+        for i in range(8):                      # 连续轮转 8 次
+            with open(acp.LOG_FILE, "w") as fh:
+                fh.write("x" * 4096)
+            acp.rotate_logs(max_bytes=100)
+        names = sorted(n for n in os.listdir(d) if n.startswith("bridge.log"))
+    finally:
+        acp.LOG_FILE = old
+    want = ["bridge.log.%d" % i for i in range(1, 6)]      # 最后一次轮转后当前日志是空的，被改名成 .1
+    ok = names == want
+    print(("  PASS  " if ok else "  FAIL  ") + "日志轮转保留 5 份" + ("" if ok else "  实际 %r" % names))
+    return 0 if ok else 1
+
+
 if __name__ == "__main__":
-    bad = test_kind() + test_gate() + test_pid() + test_prompt_runs()
+    bad = test_kind() + test_gate() + test_pid() + test_prompt_runs() + test_after_turn_refresh() + test_rotate_logs()
     print()
     if bad:
         print("FAILED(%d)" % bad)

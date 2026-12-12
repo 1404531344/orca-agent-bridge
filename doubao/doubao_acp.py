@@ -1060,11 +1060,12 @@ def log(msg: str) -> None:
         pass
 
 
-def rotate_logs(max_bytes=2 * 1024 * 1024):
-    """日志轮转：超过 2MB 就改名成 *.log.1，只留一份旧的。
+def rotate_logs(max_bytes=2 * 1024 * 1024, keep=5):
+    """日志轮转：超过 2MB 就改名成 *.log.1，最多留 `keep` 份旧的（.1 最新）。
 
     放在 serve 启动时做（此刻没人握着旧句柄），bridge.log 和 shim 写的
     exe-invocations.log 都在同一个目录，一并处理，不用去改 C# shim。
+    12-12：以前只留一份旧的。排查问题时常常要翻到上一份，所以改成留 5 份。
     """
     d = os.path.dirname(LOG_FILE) or HERE
     try:
@@ -1076,10 +1077,13 @@ def rotate_logs(max_bytes=2 * 1024 * 1024):
         try:
             if os.path.getsize(p) < max_bytes:
                 continue
-            old = p + ".1"
-            if os.path.exists(old):
-                os.remove(old)
-            os.replace(p, old)
+            if os.path.exists(p + ".%d" % keep):   # 最旧的那份先腾地方
+                os.remove(p + ".%d" % keep)
+            for i in range(keep - 1, 0, -1):          # .4 → .5 …… .1 → .2
+                src, dst = "%s.%d" % (p, i), "%s.%d" % (p, i + 1)
+                if os.path.exists(src):
+                    os.replace(src, dst)
+            os.replace(p, p + ".1")
         except Exception as e:
             log("rotate %r 失败：%r" % (name, e))
 
@@ -1668,6 +1672,10 @@ class AcpServer:
         if not fresh or not fresh.get("models"):
             return
         fresh["current_model"] = cat.get("current_model") or fresh.get("current_model")
+        # 12-12：这份档位就是豆包现在这个模型（也就是 Orca 选的那个）的档位，记成「已读」。
+        # 以前这里不记：豆包窗口窄的时候读不出模型名，档位清单就一直被当成「还没为当前模型
+        # 读过」，于是每一轮答完都重读一遍，每次 10 秒左右，还挡着下一条消息。
+        fresh["efforts_model"] = fresh["current_model"]
         if cat.get("current_effort"):
             fresh["current_effort"] = cat["current_effort"]
             if fresh["current_effort"] not in (fresh.get("efforts") or []):

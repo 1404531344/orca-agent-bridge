@@ -123,7 +123,7 @@ def main():
             fails.append(name)
 
     b = Bridge()
-    time.sleep(2)                                # 桥启动时会先清空日志，等它清完再记起点
+    time.sleep(2)                                # 等桥把启动时要做的事做完再记起点
     log_start = 0
     try:
         with open(LOG, "r", encoding="utf-8", errors="replace") as f:

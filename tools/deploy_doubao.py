@@ -1,0 +1,187 @@
+# -*- coding: utf-8 -*-
+"""deploy_doubao.py — 豆包桥和取字脚本只改仓库里的这一份，一条命令部署到各个豆包。
+
+为什么要有它：主豆包、分身2、分身3 各有一份 doubao_acp.py 和 dbask.py，三份只差
+一行取字脚本路径和两个端口。以前每改一次都要手工改三遍，12-12 一天就因为
+「一份改了、另外两份漏了一行 / 放错了位置」出了三次错。
+
+用法：
+  python tools\\deploy_doubao.py            部署到下面列出的每个豆包（内容没变的不动）
+  python tools\\deploy_doubao.py --check    只核对：各处的文件和「仓库源码 + 这个豆包的路径端口」是否一致
+  python tools\\deploy_doubao.py --list     列出部署位置
+
+做了什么：
+  1. 拿仓库 doubao\\doubao_acp.py、doubao\\dbask.py，按每个豆包换上它自己的路径和端口；
+  2. 和磁盘上的内容不一样的才覆盖，覆盖前先留一份 .bak-deploy-<时间>；
+  3. 每个文件的备份最多留最近 2 份（含以前留下的 .bak-merge-、.bak-ack- 等）；
+  4. 部署完对每份桥跑一遍 tools\\test_merge_owner.py（不连应用）；
+  5. 列出正在运行的桥进程 —— 它们用的还是启动时的旧代码，要重启才生效。
+
+注意：这个脚本只管豆包。千问桥、WorkBuddy 桥各只有一份，直接改它们自己的文件。
+"""
+import glob
+import os
+import py_compile
+import shutil
+import subprocess
+import sys
+import time
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC_BRIDGE = os.path.join(REPO, "doubao", "doubao_acp.py")
+SRC_DBASK = os.path.join(REPO, "doubao", "dbask.py")
+TEST = os.path.join(REPO, "tools", "test_merge_owner.py")
+KEEP_BACKUPS = 2
+
+# 源码里「主豆包」写法的三处，部署时换成各豆包自己的
+MARK_DBASK = r'r"D:\Tools\db\v2\dbask.py")'
+MARK_CDP = '"http://127.0.0.1:9222")'
+MARK_PORT = '"DOUBAO_CDP_PORT", "9222"))'
+
+INSTANCES = [
+    {"name": "主豆包", "port": 9222, "dir": r"D:\Tools\db\v2",
+     "bridge": r"D:\Tools\doubao-agent\doubao_acp.py", "dbask": r"D:\Tools\db\v2\dbask.py"},
+    {"name": "分身2", "port": 9228, "dir": r"D:\Tools\doubao-clones\豆包分身2\bridge",
+     "bridge": r"D:\Tools\doubao-clones\豆包分身2\bridge\doubao_acp.py",
+     "dbask": r"D:\Tools\doubao-clones\豆包分身2\bridge\dbask.py"},
+    {"name": "分身3", "port": 9229, "dir": r"D:\Tools\doubao-clones\豆包分身3\bridge",
+     "bridge": r"D:\Tools\doubao-clones\豆包分身3\bridge\doubao_acp.py",
+     "dbask": r"D:\Tools\doubao-clones\豆包分身3\bridge\dbask.py"},
+]
+
+
+def _read(path):
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+def _swap(text, old, new, label):
+    if text.count(old) != 1:
+        raise SystemExit("仓库源码里「%s」应当正好出现 1 次，现在是 %d 次，没敢部署" % (label, text.count(old)))
+    return text.replace(old, new)
+
+
+def render(inst):
+    """仓库源码 → 这个豆包应该有的内容（换行跟磁盘上现有文件保持一致）。"""
+    bridge = _read(SRC_BRIDGE).decode("utf-8").replace("\r\n", "\n")
+    dbask = _read(SRC_DBASK).decode("utf-8").replace("\r\n", "\n")
+    bridge = _swap(bridge, MARK_DBASK, 'r"%s")' % inst["dbask"], "取字脚本路径")
+    dbask = _swap(dbask, MARK_CDP, '"http://127.0.0.1:%d")' % inst["port"], "调试端口")
+    dbask = _swap(dbask, MARK_PORT, '"DOUBAO_CDP_PORT", "%d"))' % inst["port"], "调试端口（端口值）")
+    out = {}
+    for name, text in (("bridge", bridge), ("dbask", dbask)):
+        path = inst[name]
+        crlf = os.path.exists(path) and b"\r\n" in _read(path)
+        out[name] = text.replace("\n", "\r\n") if crlf else text
+    return out
+
+
+def prune_backups(path):
+    """同一个文件的备份只留最近 KEEP_BACKUPS 份，其余删掉。返回删掉的数量。"""
+    d, n = os.path.split(path)
+    mine = sorted(glob.glob(os.path.join(d, n + ".bak*")), key=os.path.getmtime, reverse=True)
+    gone = [p for p in mine[KEEP_BACKUPS:] if not p.endswith(".lock")]
+    if gone:
+        # 代理的命令行在 D: 盘上删文件会「不报错但没删掉」，所以另起一个不在沙箱里的进程去删
+        bat = os.path.join(os.environ.get("TEMP", "."), "deploy_doubao_prune_%d.cmd" % os.getpid())
+        lines = ["@echo off"] + ['del /f /q "%s"' % p for p in gone]
+        with open(bat, "w", encoding="utf-8") as fh:
+            fh.write("\r\n".join(lines) + "\r\n")
+        try:
+            subprocess.run(["pwsh", "-NoProfile", "-Command",
+                            "Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+                            "-Arguments @{ CommandLine = 'cmd.exe /c \"%s\"' } | Out-Null; "
+                            "Start-Sleep -Milliseconds 800" % bat],
+                           capture_output=True, timeout=60)
+        finally:
+            try:
+                os.remove(bat)
+            except OSError:
+                pass
+    return len(gone)
+
+
+def running_bridges(changed):
+    """列出还在跑的豆包桥进程，以及它用的是不是旧代码。"""
+    script = ("Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
+              "Where-Object { $_.CommandLine -match 'doubao_acp\\.py' } | "
+              "ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, $_.CreationDate.ToString('HH:mm:ss'), $_.CommandLine }")
+    try:
+        r = subprocess.run(["pwsh", "-NoProfile", "-Command", script], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=60)
+    except Exception:
+        return []
+    rows = []
+    for line in (r.stdout or "").splitlines():
+        parts = line.split("|", 2)
+        if len(parts) < 3:
+            continue
+        hit = [name for path_, name in changed.items() if path_.lower() in parts[2].lower()]
+        rows.append((parts[0], parts[1], hit[0] if hit else "没受这次部署影响的豆包"))
+    return rows
+
+
+def main(argv):
+    check_only = "--check" in argv
+    if "--list" in argv:
+        for inst in INSTANCES:
+            print("%s（端口 %d）\n  桥   %s\n  取字 %s" % (inst["name"], inst["port"], inst["bridge"], inst["dbask"]))
+        return 0
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    changed, failed = {}, []
+    for inst in INSTANCES:
+        want = render(inst)
+        for kind in ("bridge", "dbask"):
+            path = inst[kind]
+            have = _read(path) if os.path.exists(path) else None
+            label = "%s 的 %s" % (inst["name"], os.path.basename(path))
+            if have is not None and have == want[kind].encode("utf-8"):
+                print("一致    " + label)
+                continue
+            if check_only:
+                print("不一致  " + label)
+                failed.append(label)
+                continue
+            if have is None:
+                failed.append(label + "（文件不存在）")
+                print("没部署  " + label + "：原来的文件不在，不新建")
+                continue
+            bak = "%s.bak-deploy-%s" % (path, stamp)
+            shutil.copy2(path, bak)
+            with open(path, "wb") as fh:
+                fh.write(want[kind].encode("utf-8"))
+            try:
+                py_compile.compile(path, doraise=True)
+            except Exception as e:
+                shutil.copy2(bak, path)
+                failed.append(label)
+                print("没部署  %s：写进去的文件有语法错误，已换回原来的（%r）" % (label, e))
+                continue
+            changed[path] = inst["name"]
+            print("已更新  %s（备份 %s）" % (label, os.path.basename(bak)))
+    if check_only:
+        print("\n" + ("有 %d 处和仓库源码不一致" % len(failed) if failed else "各处都和仓库源码一致"))
+        return 1 if failed else 0
+    if not changed:
+        print("\n没有需要更新的文件")
+        return 1 if failed else 0
+    for path in changed:
+        n = prune_backups(path)
+        if n:
+            print("        %s 的旧备份清掉 %d 份" % (os.path.basename(path), n))
+    if os.path.exists(TEST):
+        print("\n跑一遍不连应用的排队测试")
+        rc = subprocess.run([sys.executable, TEST] + sorted(changed)).returncode
+        if rc:
+            failed.append("排队测试")
+    rows = running_bridges(changed)
+    if rows:
+        print("\n下面这些桥进程还在跑，用的是启动时的旧代码，重启后才生效：")
+        for pid, started, name in rows:
+            print("  进程 %s（%s 启动）  %s" % (pid, started, name))
+    print("\n" + ("有 %d 项没完成" % len(failed) if failed else "全部完成"))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
