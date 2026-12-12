@@ -338,6 +338,25 @@ def test_sender():
         ok = acp._label_sender(q) == want
         bad += 0 if ok else 1
         print(("  PASS  " if ok else "  FAIL  ") + name)
+    said = "该内容涉嫌违反豆包使用规范，若有误判，请长按本条消息后点击“反馈与举报”进行反馈。"
+    for name, ans, want in (("只有审核提示的那句算被拦", said, True),
+                            ("正常回答里提到这句不算被拦", "这句话的意思是：该内容涉嫌违反豆包使用规范。", False),
+                            ("正常回答不算被拦", "#210 已结单。", False),
+                            ("空回答不算被拦", "", False)):
+        ok = acp._is_review_block(ans) == want
+        bad += 0 if ok else 1
+        print(("  PASS  " if ok else "  FAIL  ") + name)
+    note = acp._review_notice_text("豆包分身", said, "#210 给你，关单。")
+    ok = note.startswith("（来自：豆包分身）") and "#210 给你，关单。" in note and "没有处理" in note and "重新发一遍" in note
+    bad += 0 if ok else 1
+    print(("  PASS  " if ok else "  FAIL  ") + "通知里写明来自谁、被拦的那一条、要重新发")
+    names = {"aaaa-1": "豆包", "bbbb-2": "豆包test"}
+    old_map = acp._load_sender_map
+    acp._load_sender_map = lambda: names
+    ok = acp._session_of_sender("豆包test") == "bbbb-2" and acp._session_of_sender("千问") == "" and acp._session_of_sender("") == ""
+    acp._load_sender_map = old_map
+    bad += 0 if ok else 1
+    print(("  PASS  " if ok else "  FAIL  ") + "按名字找得到会话才发通知，找不到不发")
     return bad
 
 

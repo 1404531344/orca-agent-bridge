@@ -242,6 +242,80 @@ _QUEUE_NOTE["owner"] = "（这是主人直接发来的消息：已排在所有�
 _MERGE_NOTE = "（前面排队的 %d 条消息已并进这一轮，一并处理；内容重复的只按一条处理。）\n\n"
 
 
+# 12-13：豆包自己的内容审核把这一轮拦下时，回答只有一句固定的话（「该内容涉嫌违反豆包使用规范…」）。
+# 只把这一句交回去，发消息的机器人会以为事情已经办了。所以：
+#   1. 回答后面写明「这一轮没有办成、没有执行任何内容」；
+#   2. 这条消息是别的机器人发来的，就另外给那个机器人发一条通知：没有处理，需要的话重新发一遍。
+# 审核本身是豆包那一侧的，桥不改消息内容、不替它重发，只把「没办成」这件事说清楚。
+_REVIEW_BLOCK_RE = re.compile(r"^该内容涉嫌违反.{0,8}使用规范")
+_REVIEW_BLOCK_NOTE = ("\n\n（这一轮没有办成：豆包自己的内容审核把这条消息拦下了，没有执行任何内容，"
+                      "要办的事也没有开始。不要把它当成已经处理过。）")
+_REVIEW_NOTICE_MARK = "内容审核把它拦下了"
+_review_notice_at = {}          # 对方名字 -> 最近发通知的时刻；同一个对方 10 分钟内最多 3 条，免得来回通知
+_REVIEW_NOTICE_MAX = 3
+
+
+def _is_review_block(answer):
+    """豆包的回答是不是只有内容审核的那句提示。纯函数，有测试覆盖（tests/test_urgent.py）。"""
+    t = (answer or "").strip()
+    return bool(t) and len(t) <= 200 and bool(_REVIEW_BLOCK_RE.search(t))
+
+
+def _review_notice_text(me, raw, question):
+    """发给「发消息的那个机器人」的通知正文。第一行写明来自谁（和机器人直发的规矩一样）。"""
+    head = re.sub(r"\s+", " ", question or "").strip()[:80] or "（空）"
+    said = re.sub(r"\s+", " ", raw or "").strip() or "（没有取到）"
+    return ("（来自：%s）\n"
+            "你发来的这一条我没有处理：豆包的内容审核把它拦下了，这一轮没有执行任何内容，不要当成已经办过。\n"
+            "被拦的那一条的开头：%s\n"
+            "豆包的原话：%s\n"
+            "要办的事还需要办的话，请重新发一遍；重发后还被拦，就不要再重复发了，把这件事报告给主人。\n"
+            % (me, head, said))
+
+
+def _session_of_sender(name):
+    """机器人名字 → 它的会话编号（对照表 senders.json）。查不到或重名就返回空，不发通知。"""
+    want = (name or "").strip()
+    hits = [k for k, v in _load_sender_map().items() if (v or "").strip() == want]
+    return hits[0] if want and len(hits) == 1 else ""
+
+
+def _own_name():
+    me = (os.environ.get("ORCA_AGENT_SESSION_ID") or "").replace("orca_session_id:", "").strip().lower()
+    return _load_sender_map().get(me, "")
+
+
+def _notify_review_block(name, question, raw):
+    """告诉发消息的机器人「你那一条被豆包的内容审核拦下了，没有处理」。
+    用本桥自己的会话身份发。发不出去只记日志，不影响这一轮。"""
+    now = time.time()
+    recent = [t for t in _review_notice_at.get(name, []) if now - t < 600]
+    if len(recent) >= _REVIEW_NOTICE_MAX:
+        log("内容审核拦截：给「%s」的通知 10 分钟内已有 %d 条，不再发" % (name, len(recent)))
+        return False
+    to = _session_of_sender(name)
+    if not to:
+        log("内容审核拦截：对照表里找不到「%s」对应的会话，没法通知它" % (name,))
+        return False
+    me = _own_name() or "对方"
+    orca = os.environ.get("ORCA_CLI_COMMAND") or os.path.join(
+        os.environ.get("LOCALAPPDATA") or "", "Programs", "orca", "resources", "bin", "orca.exe")
+    env = dict(os.environ)
+    env.pop("ELECTRON_RUN_AS_NODE", None)
+    argv = [orca, "agent", "send", "orca_session_id:" + to, _review_notice_text(me, raw, question)]
+    try:
+        r = subprocess.run(argv, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=60, creationflags=NO_WIN)
+        ok = r.returncode == 0
+        log("内容审核拦截：已通知「%s」（会话 %s）%s" % (name, to[:8], "" if ok else "没发出去：%s" % (r.stderr or r.stdout)[-120:]))
+    except Exception as e:
+        ok = False
+        log("内容审核拦截：通知「%s」没发出去：%r" % (name, e))
+    if ok:
+        recent.append(now)
+        _review_notice_at[name] = recent
+    return ok
+
 def _owner_typed(raw: str) -> bool:
     """主人直接在对话里打字发来的消息：不是机器人邮件，也不是群消息。
 
@@ -2178,6 +2252,7 @@ class AcpServer:
                 n = self._senders.pop(key, "")
                 if n and n not in from_:
                     from_.append(n)
+            sess["_from_names"] = list(from_)      # 这一轮是哪些机器人发来的（内容审核拦截时要通知它们）
             if from_:
                 self.send_chunk(sid, "（来自：%s）\n" % "、".join(from_))
             try:
@@ -2464,6 +2539,18 @@ class AcpServer:
                     break
                 self.send_chunk(sid, answer[i:i + 400])
                 time.sleep(0.02)
+        # 豆包自己的内容审核把这一轮拦下了：回答后面写明没有办成；是别的机器人发来的，再通知它重发
+        blocked = _is_review_block(answer)
+        if blocked:
+            log("这一轮被豆包的内容审核拦下，回答只有那句提示：%r" % answer.strip()[:60])
+            self.send_chunk(sid, _REVIEW_BLOCK_NOTE)
+            others = [n for n in (sess.get("_from_names") or []) if n and n != "你"]
+            if others and _REVIEW_NOTICE_MARK not in (q or ""):
+                for _n in others:
+                    threading.Thread(target=_notify_review_block, args=(_n, q, answer), daemon=True).start()
+            elif others:
+                log("这一条本身就是「被内容审核拦下」的通知，不再回通知，免得来回发")
+        sess.pop("_from_names", None)
         try:
             _bump_bot_chat(sess.get("_bot_key"), sess.get("chat_id"), sess.get("cwd") or "")
         except Exception as e:
