@@ -2030,6 +2030,7 @@ class AcpServer:
 
             # 加急/打断的那一条勤快一点去看锁（0.25 秒一次），别和普通消息一样等 2 秒
             got = wl.acquire(on_wait=_wait_note2, poll=(0.25 if prio else 2.0))
+            sess["_merged_ack"] = list(merged)      # 并进来的那几条，这一轮答完就先替它们回执
             self.active += 1
             try:
                 self._run_prompt_turn(rid, sid, sess, q, first)
@@ -2038,14 +2039,21 @@ class AcpServer:
                 if got:
                     wl.release()
                 gate.release()
-                for _m in merged:
-                    # 并进来的那几条：内容已在上面一起处理，这里替它们回执
-                    try:
-                        self.reply(_m[0], {"stopReason": "end_turn"})
-                    except Exception:
-                        pass
+                self._ack_merged(sess)              # 正常答完时上面已经回执过，这里只补没回上的
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _ack_merged(self, sess):
+        """并进这一轮的几条消息：内容已随这一轮一起处理，替它们各回执一次（只回一次）。
+
+        12-12：原来要等这一轮答完后的模型清单重读做完才回执，并进来的那几条要多等十几秒。
+        """
+        for _m in sess.pop("_merged_ack", None) or []:
+            try:
+                self.reply(_m[0], {"stopReason": "end_turn"})
+            except Exception:
+                pass
+
 
     _IMG_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp",
                 "image/gif": "gif", "image/bmp": "bmp"}

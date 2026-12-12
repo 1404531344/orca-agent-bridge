@@ -7,11 +7,78 @@ import os
 import sys
 import threading
 import time
+from tempfile import gettempdir
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HERE)
 
+# 测试不碰正式的日志和锁：都指到临时目录去
+_TMP = os.path.join(gettempdir(), "doubao_bridge_test")
+os.makedirs(_TMP, exist_ok=True)
+os.environ["DOUBAO_BRIDGE_LOG"] = os.path.join(_TMP, "bridge.log")
+os.environ["DOUBAO_WINDOW_LOCK"] = os.path.join(_TMP, "window.lock")
+
 import doubao_acp as acp  # noqa: E402
+
+
+def test_prompt_runs():
+    """一条消息进来，桥必须真的开始跑这一轮。
+
+    12-12 踩过：改排队入口时，把「启动这一轮」那一行挤进了别的方法。语法检查、排队顺序
+    的测试都照常通过，但真实消息进来以后谁也不动，也不报错。
+    这里不连豆包：把「跑一轮」换成假的，只看它有没有被叫到、并进来的消息有没有回执。
+    """
+    import json
+    from tempfile import mkdtemp
+
+    srv = acp.AcpServer()
+    sent = []
+    srv.send = sent.append                             # 桥发给 Orca 的内容都记在这里
+    ran = []
+    hold = threading.Event()
+
+    def fake_turn(rid, sid, sess, q, first):
+        ran.append(q)
+        hold.wait(5)
+        srv.reply(rid, {"stopReason": "end_turn"})
+
+    srv._run_prompt_turn = fake_turn
+    mail = lambda s, b: "──── From: 测试员 (status) ────\nSubject: %s\n%s" % (s, b)  # noqa: E731
+    srv.handle({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {
+        "cwd": mkdtemp(prefix="bridge_t_"), "_meta": {"doubao": {"systemPrompt": "You are bridge-test-bot."}}}})
+    sid = [o for o in sent if o.get("id") == 1][-1]["result"]["sessionId"]
+    srv.handle({"jsonrpc": "2.0", "id": 2, "method": "session/prompt", "params": {
+        "sessionId": sid, "prompt": [{"type": "text", "text": mail("测试一", "只回复：甲")}]}})
+    t0 = time.time()
+    while not ran and time.time() - t0 < 8:               # 等第一条真的开始跑
+        time.sleep(0.05)
+    say = lambda i, s, b: srv.handle({"jsonrpc": "2.0", "id": i, "method": "session/prompt", "params": {  # noqa: E731
+        "sessionId": sid, "prompt": [{"type": "text", "text": mail(s, b)}]}})
+    say(3, "测试二", "只回复：乙")                         # 第一条还没放行：这两条只能排队
+    say(4, "测试三", "只回复：丙")
+    t0 = time.time()
+    gate = srv.turn_gates.setdefault(sid, acp._TurnGate())
+    while len(gate.heap) < 2 and time.time() - t0 < 8:       # 等两条都真的排上队
+        time.sleep(0.05)
+    hold.set()
+    time.sleep(1.0)
+    stops = {}
+    for o in sent:
+        if o.get("id") in (2, 3, 4) and "result" in o:
+            stops[o["id"]] = (o["result"] or {}).get("stopReason")
+
+    checks = [
+        ("消息进来后开始跑了一轮", len(ran) >= 1, "一轮都没跑"),
+        ("排队的两条并成一轮（共跑 2 轮）", len(ran) == 2, "实际跑了 %d 轮" % len(ran)),
+        ("第二轮发出的话里两条都有", len(ran) == 2 and "只回复：乙" in ran[1] and "只回复：丙" in ran[1],
+         "第二轮发出的话：%r" % (ran[1][-80:] if len(ran) > 1 else None)),
+        ("三条都收到了办完的回执", all(stops.get(i) == "end_turn" for i in (2, 3, 4)), repr(stops)),
+    ]
+    bad = 0
+    for name, ok, detail in checks:
+        print(("  PASS  " if ok else "  FAIL  ") + name + ("" if ok else "  " + detail))
+        bad += 0 if ok else 1
+    return bad
 
 
 def room(me, items):
@@ -89,7 +156,7 @@ def test_pid():
 
 
 if __name__ == "__main__":
-    bad = test_kind() + test_gate() + test_pid()
+    bad = test_kind() + test_gate() + test_pid() + test_prompt_runs()
     print()
     if bad:
         print("FAILED(%d)" % bad)

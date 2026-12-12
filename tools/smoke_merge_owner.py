@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -122,6 +123,7 @@ def main():
             fails.append(name)
 
     b = Bridge()
+    time.sleep(2)                                # 桥启动时会先清空日志，等它清完再记起点
     log_start = 0
     try:
         with open(LOG, "r", encoding="utf-8", errors="replace") as f:
@@ -130,7 +132,8 @@ def main():
         pass
     try:
         b.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}}, 30)
-        r = b.call("session/new", {"_meta": {META: {"systemPrompt": SOUL}}}, 120)
+        r = b.call("session/new", {"cwd": tempfile.mkdtemp(prefix="bridge_smoke_"),   # 设定文件落在临时目录，不落进当前目录
+                                   "_meta": {META: {"systemPrompt": SOUL}}}, 120)
         sid = ((r or {}).get("result") or {}).get("sessionId")
         ok("session/new", bool(sid), r)
         if not sid:
