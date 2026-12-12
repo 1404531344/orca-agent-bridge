@@ -214,6 +214,76 @@ def _owner_typed(raw: str) -> bool:
     return True
 
 
+# 12-12：回答最前面显示「这条消息是谁发来的」，做法与豆包桥里的同名函数相同。
+# Orca 聊天窗口里的灰色消息是谁发的，桥改不了，只能在回答上方写一行。
+# 发件人的名字从一个对照文件里查（会话编号 → 机器人名字），对照文件由
+# tools\orca_senders.py 生成；查不到就显示会话编号的前 8 位。
+# 对照文件先找自己目录下的 senders.json，没有就用豆包主桥目录里那一份（三处桥共用）。
+SENDER_MAP_FILE = os.environ.get("ORCA_SENDER_MAP") or os.path.join(
+    os.path.dirname(LOG_FILE) or HERE, "senders.json")
+SHARED_SENDER_MAP = r"D:\Tools\doubao-agent\senders.json"
+_UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def _load_sender_map():
+    path = SENDER_MAP_FILE
+    if not os.path.exists(path) and os.path.exists(SHARED_SENDER_MAP):
+        path = SHARED_SENDER_MAP
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _mail_sender(raw, names):
+    """机器人邮件的头部写着发件人的会话编号，换成名字。"""
+    m = re.search(r"──── From:\s*(.+?)\s*────", raw or "")
+    head = (m.group(1) if m else "").strip()
+    if not head:
+        return ""
+    uid = _UUID_RE.search(head)
+    if uid:
+        return names.get(uid.group(0).lower()) or ("机器人 " + uid.group(0)[:8])
+    return re.sub(r"\([^)]*\)", "", head).strip() or ""      # 没有编号：按原来写的名字
+
+
+def _sender_name(raw, names):
+    """这条消息是谁发来的。返回 "" 表示不用显示。纯函数，有测试覆盖（tools/test_sender_qw_wb.py）。
+
+      - 机器人邮件：看头部的会话编号，到对照表里换成机器人名字；
+      - 群消息：到群历史里找这一句是谁说的，主人发的写「你」；
+      - 其它（主人直接在对话里打字的）：写「你」。
+    """
+    t = raw or ""
+    if not t.strip():
+        return ""
+    if "──── From:" in t:
+        return _mail_sender(t, names)
+    if re.search(r"Original human instruction\s*\(room message", t, re.I):
+        m = re.search(r"Original human instruction\s*\(room message[^)]*\)\s*:\s*", t, re.I)
+        said = (t[m.end():] if m else "").strip()
+        if "──── From:" in said:
+            return _mail_sender(said, names)
+        hist = re.search(r"<quoted_room_history>(.*?)</quoted_room_history>", t, re.S)
+        try:
+            data = json.loads((hist.group(1) if hist else "").strip() or "[]")
+        except Exception:
+            data = []
+        items = [it for it in (data if isinstance(data, list) else []) if isinstance(it, dict)]
+        for it in reversed(items):
+            body = (it.get("text") or "").strip()
+            if not body or (said and body not in said and said not in body):
+                continue
+            au = it.get("author") or {}
+            if au.get("kind") == "owner":
+                return "你"
+            return au.get("name") or au.get("id") or "群成员"
+        return "群消息"
+    return "你"
+
+
 def _urgent_kind(raw: str) -> str:
     """这条消息有没有带「加急 / 打断」标记：返回 "break"（打断）、"rush"（加急）或 ""。
 
@@ -813,6 +883,7 @@ class LocalAcp:
         self.active = 0             # 正在跑的轮数（stdin EOF 时据此决定要不要按停）
         # 排队闸门（见 _TurnGate）：【打断】【加急】排到普通消息前面
         self.turn_gate = _TurnGate()
+        self._senders = {}          # (会话, 请求编号) -> 这条消息是谁发来的，留给回答的最前面显示
         self.running = {}         # 正在跑的轮：会话 id -> 是否首轮（带着设定）
         self.catalog = None
         self.intended = {}
@@ -1108,6 +1179,15 @@ class LocalAcp:
                         "再决定原来的活接着做、重做或作废。\n\n" + question)
         return question, merged
 
+    def _take_senders(self, sid, rid, merged):
+        """取出这一轮（连同并进来的那几条）各自的发件人，名字去重、按先后排。"""
+        out = []
+        for key in [(sid, rid)] + [(m[1], m[0]) for m in merged if isinstance(m, tuple) and len(m) > 2]:
+            n = self._senders.pop(key, "")
+            if n and n not in out:
+                out.append(n)
+        return out
+
     def _reply_cancelled(self, rid, emit, sess, first):
         """这一轮被停掉了。是【打断】造成的就在 Orca 里说明一句；停在首轮的把设定放回去。"""
         if (sess or {}).pop("_break_hit", False):
@@ -1203,6 +1283,11 @@ class LocalAcp:
             log("这一轮没有可答的用户话（%s），本地回一句，不打扰 WorkBuddy" % _kind)
             return
 
+        # 这条是谁发来的：留给这一轮回答的最前面显示
+        try:
+            self._senders[(sid, rid)] = _sender_name(_raw, _load_sender_map())
+        except Exception:
+            self._senders[(sid, rid)] = ""
         first = sess["first"] and _kind != "tidy"     # 整理记忆不涉及设定注入
         sess["first"] = False
         sys_prompt = (sess.get("system_prompt") or "").strip()
@@ -1243,9 +1328,13 @@ class LocalAcp:
             if q is None:
                 # 这条已并进前面那一轮一起处理，不用再单独跑；回执由那一轮结尾补
                 return
+            # 回答最前面先写这一轮回的是谁发来的消息（并进来的那几条的发件人也列上）
+            from_ = self._take_senders(sid, rid, merged)
             wl = WindowLock()
             got = wl.acquire(on_wait=lambda: emit("（WorkBuddy 窗口正被另一个机器人占用，这条排队等它跑完…）\n\n"),
                              poll=(0.25 if prio else 2.0))
+            if from_:
+                emit("（来自：%s）\n" % "、".join(from_))
             self.active += 1
             self.running[sid] = first
             try:
