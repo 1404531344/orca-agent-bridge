@@ -18,6 +18,16 @@ r"""orca_send.py — 用「本侧桥进程自己那份 Orca 会话身份」调�
   --probe    不发消息：只做身份探针（reply 一个不存在的 id，看是否被识别）
   --fallback-agent <session_id>  身份被拒时回退 orca agent send <session_id> "正文"
 
+  --urgent   标题行最前面加【加急】：排到对方队列最前，不停它当前那一轮（12-12 加）。
+  --break    标题行最前面加【打断】：立刻停掉对方当前轮并马上处理；只在方向错了、
+             再做下去是白做时用。它做到一半的活会留着。
+  注意：Orca 只认标题行最前面的【打断】/【加急】；CLI 的 --priority urgent 只是排序提示，
+        不会让对方插队或停手。回复旧消息（--reply-id）的通道不认这两个标记，
+        要打断/插队就另起一条新消息直发。
+  --priority normal|high|urgent   单独指定优先级（不带打断）
+  --interrupt                     单独指定打断式投递
+  （reply 分支不支持上面两个，回复老消息时只能靠内容让对方停手）
+
 退出码：0 成功；1 CLI 失败；2 参数/环境问题。
 """
 from __future__ import annotations
@@ -27,11 +37,9 @@ import os
 import subprocess
 import sys
 
-# 这些脚本由 pythonw 在后台运行；它们再去调命令行程序（orca.exe 等）时，
-# 不加这个开关就会弹出一个黑色窗口。
+# 这个脚本由 pythonw 在后台运行；它再去调命令行程序（orca.exe 等）时，
+# 不加这两个设置就会每隔几分钟弹出一个黑色窗口。
 NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-# orca.exe 自己会再申请一个新的命令行窗口，光有上面这个开关还不够；
-# 再告诉它「窗口按隐藏方式显示」，双保险。
 NO_WIN_SI = subprocess.STARTUPINFO()
 NO_WIN_SI.dwFlags |= subprocess.STARTF_USESHOWWINDOW
 NO_WIN_SI.wShowWindow = 0          # SW_HIDE
@@ -44,10 +52,12 @@ except ImportError:  # pragma: no cover
 
 NEEDLES = {
     "doubao": "doubao_acp.py",
+    "doubao2": "doubao_acp.py",
     "qwen": "qw_acp.py",
     "wb": "wb_acp.py",
 }
-DEFAULT_ORCA = os.environ.get("ORCA_CLI") or os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs", "orca", "resources", "bin", "orca.exe")
+DEFAULT_ORCA = os.environ.get("ORCA_CLI") or os.path.join(
+    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs", "orca", "resources", "bin", "orca.exe")
 IDENTITY_KEYS = (
     "ORCA_AGENT_SESSION_ID",
     "ORCA_AGENT_SESSION_SPAWN_TOKEN",
@@ -61,8 +71,32 @@ IDENTITY_KEYS = (
 )
 
 
+def find_bridge_by_session(want: str):
+    """12-11：主豆包和豆包test 跑的是同一份 doubao_acp.py，只看路径会挑到新的那个，
+    结果「我用我的身份回信」被 Orca 判成豆包test 在冒充（consumer_fenced）。
+    指定 --from-session 时按会话 id 精确找那座桥。"""
+    want = want.replace("orca_session_id:", "").strip().lower()
+    for p in psutil.process_iter(["pid", "cmdline", "create_time"]):
+        try:
+            argv = p.info.get("cmdline") or []
+            if not any("doubao_acp.py" in x for x in argv) or "--acp" not in argv:
+                continue
+            env = p.environ()
+            if (env.get("ORCA_AGENT_SESSION_ID") or "").lower() == want:
+                return (p.info["create_time"], p.pid, env)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    return None
+
+
 def find_bridge(kind: str):
-    """找本侧桥里最新、且确实带着会话身份的那个进程。"""
+    """找本侧桥里最新、且确实带着会话身份的那个进程。
+
+    12-08：机器上现在有两个豆包桥（主账号 9222 / 分身 9227），只看文件名会挑到
+    新的那个，于是"我发的消息"会显示成豆包2发的。这里按脚本路径再区分一层：
+      --bridge doubao  → 主豆包（D:\\Tools\\doubao-agent\\doubao_acp.py）
+      --bridge doubao2 → 分身（D:\\Tools\\db2\\v2\\doubao_acp.py）
+    """
     needle = NEEDLES[kind]
     best = None
     for p in psutil.process_iter(["pid", "name", "cmdline", "create_time"]):
@@ -70,6 +104,12 @@ def find_bridge(kind: str):
             argv = p.info.get("cmdline") or []
             names = [os.path.basename(x) for x in argv]
             if needle not in names or "--acp" not in argv:
+                continue
+            full = " ".join(argv).replace("/", "\\").lower()
+            is_clone = "\\db2\\" in full
+            if kind == "doubao" and is_clone:
+                continue          # 主豆包不认分身那条桥
+            if kind == "doubao2" and not is_clone:
                 continue
             env = p.environ()
             sid = env.get("ORCA_AGENT_SESSION_ID") or ""
@@ -92,8 +132,22 @@ def main() -> int:
     ap.add_argument("--body", default="")
     ap.add_argument("--body-file")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--from-session", dest="from_session", default="",
+                    help="显式指定发送者会话（orca_session_id:<id>），不填则用桥的会话")
+    ap.add_argument("--reply-id", default="", help="改为回复某条 agent mail（orca orchestration reply --id）")
+    ap.add_argument("--chat", default="", help="指定目标会话 id（同会话时 send 会被拒，用它指到对方那个 chat）")
     ap.add_argument("--probe", action="store_true", help="不发消息，只验身份")
     ap.add_argument("--fallback-agent", default="", help="身份被拒时回退 orca agent send <session_id>")
+    # 12-12：插队/停手标记（用户口径：只认标题行最前面的【打断】/【加急】，
+    # CLI 的 --priority urgent 不会让对方插队或停手）。
+    ap.add_argument("--priority", default="", choices=["", "normal", "high", "urgent"],
+                    help="消息优先级（orca send --priority；只影响排序提示，不打断）")
+    ap.add_argument("--interrupt", action="store_true",
+                    help="orca send --interrupt（仅 --to dispatch:<id> 有效）")
+    ap.add_argument("--urgent", action="store_true",
+                    help="标题行加【加急】：排到对方队列最前，不停它当前轮")
+    ap.add_argument("--break", dest="brk", action="store_true",
+                    help="标题行加【打断】：立刻停掉对方当前轮并马上处理")
     a = ap.parse_args()
 
     # 防呆（2026-12-07 20:1x 实测踩过）：正文里混入 NUL(\x00) 会让下游桥
@@ -111,6 +165,13 @@ def main() -> int:
         return 2
 
     found = find_bridge(a.bridge)
+    if a.from_session:
+        pinned = find_bridge_by_session(a.from_session)
+        if pinned:
+            found = pinned
+        else:
+            sys.stderr.write("[orca_send] 没找到会话 %s 对应的桥进程，退回按名字找的 %s\n"
+                             % (a.from_session[-12:], a.bridge))
     if not found:
         sys.stderr.write("[orca_send] 找不到带 ORCA_AGENT_SESSION_ID 的 %s 桥进程（%s）\n"
                          % (a.bridge, NEEDLES[a.bridge]))
@@ -132,18 +193,59 @@ def main() -> int:
         argv = [orca, "orchestration", "reply", "--id",
                 "00000000-0000-0000-0000-000000000000", "--body", "orca_send probe"]
     else:
+        if a.reply_id:
+            if not (a.body or a.body_file):
+                sys.stderr.write("[orca_send] 回信缺正文\n")
+                return 2
+            argv = [orca, "orchestration", "reply", "--id", a.reply_id]
+            if getattr(a, "from_session", None):
+                argv += ["--from", a.from_session]
+            if a.body_file:
+                argv += ["--body-file", a.body_file]
+            else:
+                argv += ["--body", a.body]
+            if a.json:
+                argv.append("--json")
+            r = subprocess.run(argv, env=child, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace",
+                         creationflags=NO_WIN, startupinfo=NO_WIN_SI)
+            out = "\n".join(l for l in (r.stdout or "").splitlines() if "crashpad" not in l).strip()
+            err = "\n".join(l for l in (r.stderr or "").splitlines() if "crashpad" not in l).strip()
+            if out:
+                print(out)
+            if err:
+                sys.stderr.write(err + "\n")
+            return 0 if r.returncode == 0 else 1
         if not a.to:
             sys.stderr.write("[orca_send] 缺 --to\n")
             return 2
         argv = [orca, "orchestration", "send", "--to", a.to, "--type", a.type]
-        if a.subject:
-            argv += ["--subject", a.subject]
+        if getattr(a, "chat", ""):
+            argv += ["--chat", a.chat]
+        # 12-08：允许显式指定发送者身份（否则用的是所用桥的会话，会出现「豆包2 发的」这种串台）
+        if getattr(a, "from_session", None):
+            argv += ["--from", a.from_session]
+        _subj = a.subject or ""
+        if getattr(a, "brk", False) and not _subj.startswith("【打断】"):
+            _subj = "【打断】" + _subj
+        elif getattr(a, "urgent", False) and not _subj.startswith(("【加急】", "【打断】")):
+            _subj = "【加急】" + _subj
+        if _subj:
+            argv += ["--subject", _subj]
         if a.body_file:
             argv += ["--body-file", a.body_file]
         else:
             argv += ["--body", a.body]
         if a.json:
             argv.append("--json")
+        # 12-12：插队/停手只靠上方标题行的【打断】/【加急】标记，这是唯一生效的机制。
+        # CLI 的 --priority 只是排序提示；--interrupt 只接受 dispatch:<id> 目标。
+        _prio = "urgent" if (getattr(a, "urgent", False) or getattr(a, "brk", False)) else getattr(a, "priority", "")
+        if _prio:
+            argv += ["--priority", _prio]
+        _want_interrupt = getattr(a, "interrupt", False)
+        if _want_interrupt and str(a.to or "").startswith("dispatch:"):
+            argv.append("--interrupt")
 
     r = subprocess.run(argv, env=child, capture_output=True, text=True,
                        encoding="utf-8", errors="replace",
