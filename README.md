@@ -287,3 +287,12 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 - 验证：`-DryRun -Root <临时目录> -BotIdleMinutes 0` 造四行测试单，perbot 打出 `豆包分身=idle … open#902 DRY`、`豆包分身2=idle … open#903 DRY`、`豆包=working`、`豆包test=working`，四支都在名单里。
 - 已知边界：队列状态 `已派` 算终态，所以「派出去了但对方一直没开工」不会被这个 perbot 判盯住（那个由 `queue_dispatch.py` 与人工催办管）。
 - 版本：`tools/watchdog.ps1` 22,632 B / `9C11D3F1` → 23,022 B / `CAD13998`，备份 `watchdog.ps1.bak-h137-bridgezero-20261212`。
+
+## 12-12 改看门狗：补上「已派单闭环」看护
+
+- 补的正是上一节「已知边界」：`已派` 算终态，perbot 不再盯；一旦 `queue_dispatch.py` 把状态改成已派、但消息其实没到 bot（锁残留、桥断、send 静默失败），那张单从此没有任何人看，整套系统就一直静着，直到有人开口问。上一节的处理是「交给 dispatch 脚本与人工催办」，实测不够——需要看门狗兜底。
+- 判据（四条同时成立才叫）：① 队列**最后一张表**里有 `已派*` 单（只看最后一张表，避免上百条历史已派单天天误报）；② 三支执行 bot 都不是 `working`；③ `D:\Tools\orca-env\dispatch.log` 超过 15 分钟没更新；④ 冷却满 30 分钟（`perbot-state.json` 里的 `派单闭环` 键）。
+- 动作：给大脑发一条 `DISPATCH ALERT`，正文写「已派单 #x，但三支执行 bot 都没在动，dispatch.log 已 N 分钟没更新——派单可能没落地」，让大脑核对 dispatch.log 与各 bot 回执，必要时 `agent send` 直派。日志固定打一行 `派单闭环 已派#… log…m 在场… -> 叫大脑/不叫`，方便事后核。
+- 顺带的结构改动：队列解析时另存 `$lastRows`（每个表头重置），只装最后一张表的行；`$rowsAcc` 全量行为不变。
+- 验证：`Parser::ParseFile` 0 错；`watchdog.ps1 -DryRun` 打出 `派单闭环 已派#136,138 log3.2m 在场1 -> 不叫`（分身2 在 working，正确不叫）。
+- 版本：`tools/watchdog.ps1` 23,022 B / `CAD13998` → 25,928 B / `64F0F846`，备份 `watchdog.ps1.bak-h166-dispatchloop-20261212`（`CAD13998`）。

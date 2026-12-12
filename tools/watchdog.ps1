@@ -198,6 +198,9 @@ if (Test-Path -LiteralPath $queueFile) {
     # 「待领」单归不到任何人；5/4 列表也曾把备注当 owner。改成按**表头里「指派/负责」那一列的位置**取。
     $ownerIdx = -1
     $rowsAcc = New-Object System.Collections.ArrayList
+    # 12-12 补：$lastRows 只装「最后一张表」的行，用来判「已派单是否真落地」——
+    # 全量 $rowsAcc 里堆着上百条历史已派单，按它判会天天误报。
+    $lastRows = New-Object System.Collections.ArrayList
     foreach ($line in (Get-Content -LiteralPath $queueFile -Encoding UTF8)) {
         if ($line -notmatch '^\s*\|') { $ownerIdx = -1; continue }
         $c = @($line.Trim().Trim('|').Split('|') | ForEach-Object { $_.Trim() })
@@ -206,12 +209,14 @@ if (Test-Path -LiteralPath $queueFile) {
         if ($c[0] -match '^(#|项|单号|编号)$') {
             $ownerIdx = -1
             for ($i = 0; $i -lt $c.Count; $i++) { if ($c[$i] -match '^(指派|负责|负责人|owner)$') { $ownerIdx = $i } }
+            $lastRows = New-Object System.Collections.ArrayList
             continue
         }
         if ($c[0] -notmatch '^\d+$') { continue }
         $own = ''
         if ($ownerIdx -ge 0 -and $ownerIdx -lt $c.Count) { $own = $c[$ownerIdx] }
         [void]$rowsAcc.Add([pscustomobject]@{ num = $c[0]; status = $c[1]; owner = $own })
+        [void]$lastRows.Add([pscustomobject]@{ num = $c[0]; status = $c[1]; owner = $own })
     }
     # 终态集合 12-12 扩到 关闭/跳过/作废/已派/撤单/结案/挂起：旧代码只认 完成|留档，
     # 于是关掉的单还挂着 owner 被反复叫（#91/#94/#96 被点过名）。
@@ -275,6 +280,36 @@ if ($orca) {
             ('## 单 bot 停警 {0}：{1} 名下 #{2} 未收工，已 {3} 分钟无动静' -f (Get-Date -Format 'yyyy-MM-dd HH:mm'), $key, $nums, $idleMin) | Out-File -LiteralPath $alertPath -Append -Encoding utf8
             $pb[$key] = (Get-Date).ToString('s')
             $pbSave = $true
+        }
+        # ---------- 12-12 补：已派单闭环看护 ----------
+        # 队列里「已派」被当终态，dispatch 一旦标了状态但消息没真到 bot，那张单此后无人盯，
+        # 就是「一直停着没人知道」。判据：队列最后一张表里有已派单 + 三支执行 bot 都非 working
+        # + dispatch.log 超 15 分钟没动 → 叫大脑一次核派单（冷却 30 分钟，用 pb 里的「派单闭环」键）。
+        $dispRows = @()
+        if ($lastRows) { $dispRows = @($lastRows | Where-Object { $_ -and $_.status -like '已派*' }) }
+        if ($dispRows.Count -gt 0) {
+            $dl = 'D:\Tools\orca-env\dispatch.log'
+            $dAge = 999
+            if (Test-Path -LiteralPath $dl) { $dAge = [math]::Round(((Get-Date) - (Get-Item -LiteralPath $dl).LastWriteTime).TotalMinutes, 1) }
+            $dNums = ($dispRows | ForEach-Object { $_.num }) -join ','
+            $busyW = @($all | Where-Object { $_.title -ne '豆包' -and $_.state -eq 'working' }).Count
+            $key2 = '派单闭环'
+            $la2 = $null
+            if ($pb[$key2]) { try { $la2 = [datetime]$pb[$key2] } catch { } }
+            $cool2 = (-not $la2) -or (((Get-Date) - $la2).TotalMinutes -ge 30)
+            $need2 = ($busyW -eq 0 -and $dAge -gt 15 -and $cool2)
+            $perbotLog += ('派单闭环 已派#{0} log{1}m 在场{2} -> {3}' -f $dNums, $dAge, $busyW, $(if ($need2) { '叫大脑' } else { '不叫' }))
+            if ($need2 -and -not $DryRun) {
+                $brain = @($all | Where-Object { $_.title -eq '豆包' -and $_.orcaSessionId -notlike 'bot-group-member-*' } | Sort-Object updatedAt -Descending)
+                if ($brain.Count -gt 0) {
+                    $w2 = ('看门狗：队列里有已派单 #{0}，但三支执行 bot 都没在动，dispatch.log 已 {1} 分钟没更新——派单可能没落地。请核对 dispatch.log 和各 bot 回执，必要时用 orca agent send 直派。' -f $dNums, [int]$dAge)
+                    $r2 = & $orca agent send $brain[0].orcaSessionId $w2 --now --json 2>&1
+                    $ok2 = ($r2 | Out-String) -match '"ok"\s*:\s*true'
+                    L ('  DISPATCH ALERT 已派#{0} 无人动 log{1}m -> wake {2} {3}' -f $dNums, $dAge, $brain[0].orcaSessionId.Substring(0, 8), $(if ($ok2) { 'ok' } else { 'failed' }))
+                    $pb[$key2] = (Get-Date).ToString('s')
+                    $pbSave = $true
+                }
+            }
         }
         if ($pbSave) { $pb | ConvertTo-Json | Set-Content -LiteralPath $pbPath -Encoding utf8 }
     } catch { L ('  按 bot 判失败：' + $_.Exception.Message) }
