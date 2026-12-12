@@ -163,29 +163,52 @@ class _TurnGate:
         self.mu = threading.Lock()
         self.busy = False
         self.seq = 0
-        self.heap = []           # (优先级, 序号, Event)
+        self.heap = []           # (优先级, 序号, [Event, item, 并进来的消息, 优先级, 字数, 分组键, 是否已被并进别的轮])
 
-    def acquire(self, prio=9, on_wait=None):
+    def acquire(self, prio=9, on_wait=None, item=None, key=None, size=0):
+        """等到轮到自己，返回被并进这一轮的其它普通消息的 item 列表（没有就是空表）。
+
+        合并发生在轮到下一条的那一刻：领头是普通消息时，后面排着的、同一个分组的
+        普通消息并进同一轮（最多 _MERGE_MAX 条、合计不超过 _MERGE_CHARS 字），
+        同一个会话积压的一串旧邮件只占一轮。打断、主人的消息、加急不并，各占一轮。
+
+        返回 None 表示这一条已被并进前面那一轮：调用方不要再自己跑，回执由那一轮补。
+        """
         with self.mu:
             if not self.busy:
                 self.busy = True
-                return
+                return []
             self.seq += 1
-            me = (prio, self.seq, threading.Event())
+            me = (prio, self.seq, [threading.Event(), item, [], prio, size, key, False])
             heapq.heappush(self.heap, me)
         if on_wait is not None:
             try:
                 on_wait()
             except Exception:
                 pass
-        me[2].wait()             # 被叫醒 = 轮到自己，名额已经交到自己手上
+        me[2][0].wait()          # 被叫醒 = 轮到自己（或已被并进别的轮），名额已经交到自己手上
+        return None if me[2][6] else me[2][2]
 
     def release(self):
         with self.mu:
-            if self.heap:
-                heapq.heappop(self.heap)[2].set()
-            else:
+            if not self.heap:
                 self.busy = False
+                return
+            slot = heapq.heappop(self.heap)[2]
+            wake = [slot[0]]
+            if slot[3] >= 9:
+                # 领头是普通消息：后面排着的普通消息（同一分组）并进这一轮
+                total = slot[4]
+                while (self.heap and self.heap[0][0] >= 9 and len(slot[2]) < _MERGE_MAX
+                       and self.heap[0][2][5] == slot[5]
+                       and total + self.heap[0][2][4] <= _MERGE_CHARS):
+                    nxt = heapq.heappop(self.heap)[2]
+                    slot[2].append(nxt[1])
+                    total += nxt[4]
+                    nxt[6] = True
+                    wake.append(nxt[0])
+            for ev in wake:
+                ev.set()
 
 
 def _pid_alive(pid) -> bool:
@@ -207,12 +230,34 @@ def _pid_alive(pid) -> bool:
 _URGENT_TAG = re.compile(r"[\【\[](打断|加急)[\】\]]")
 _URGENT_PRE = re.compile(r"^(?:[ \t]*@\S+[ \t]+)*")            # 「@某某 【打断】…」
 _SUBJECT_TAG = re.compile(r"(?m)^[ \t]*Subject:[ \t]*(?:@\S+[ \t]+)*[\【\[](打断|加急)[\】\]]")
-_PRIO = {"break": 0, "rush": 1, "": 9}
+_PRIO = {"break": 0, "owner": 0.5, "rush": 1, "": 9}     # owner = 主人直接打字发来的消息
+_MERGE_MAX = 8             # 一轮最多并进多少条排队的普通消息
+_MERGE_CHARS = 12000       # 并进一轮的消息合计字数上限
 _QUEUE_NOTE = {
     "break": "（打断：正在让这个会话正在跑的那一轮停下，随后立刻处理这条）\n\n",
     "rush": "（加急：这条已排到本会话队列最前面，当前这一轮结束后马上处理）\n\n",
     "": "（这个会话的上一条还没结束，这条排队等待…）\n\n",
 }
+_QUEUE_NOTE["owner"] = "（这是主人直接发来的消息：已排在所有机器人邮件前面，当前这一轮结束后马上处理）\n\n"
+_MERGE_NOTE = "（前面排队的 %d 条消息已并进这一轮，一并处理；内容重复的只按一条处理。）\n\n"
+
+
+def _owner_typed(raw: str) -> bool:
+    """主人直接在对话里打字发来的消息：不是机器人邮件，也不是群消息。
+
+    群里 @ 的消息认不出当前这句是谁说的，一律不算（照普通优先级）。
+    纯函数，有测试覆盖（tests/test_urgent.py）。
+    """
+    t = raw or ""
+    if not t.strip():
+        return False
+    if "──── From:" in t or "\nSubject:" in t or t.startswith("Subject:"):
+        return False
+    if "quoted_room_history" in t or re.search(r"Original human instruction\s*\(room message", t, re.I):
+        return False
+    if "排队等待" in t:
+        return False             # 桥自己发的排队提示被原样带了回来，不是主人说的话
+    return True
 
 
 def _urgent_kind(raw: str) -> str:
@@ -1841,10 +1886,15 @@ class AcpServer:
         _dump_prompt(params)
         # 宿主管控前缀的剥离与分类都在 _extract_user_text 里（纯函数，有测试覆盖）。
         # 加急/打断标记要在剥离之前、从原始文本里认（群历史是 JSON，剥完就只剩纯文字）。
-        prio = _urgent_kind("\n".join(p for p in parts if p))
+        _raw = "\n".join(p for p in parts if p)
+        prio = _urgent_kind(_raw)
         if prio:
             log("这条消息带【%s】标记，按优先级 %d 排队" % ("打断" if prio == "break" else "加急", _PRIO[prio]))
         question, _kind = _extract_user_text(parts, user_parts)
+        if not prio and _kind == "user" and _owner_typed(_raw):
+            # 主人直接打字发来的：排在所有机器人邮件（包括加急）前面
+            prio = "owner"
+            log("主人直接发来的消息，排在机器人邮件前面（优先级 %s）" % _PRIO[prio])
         if _kind == "sys_only":
             log("Orca 只发了宿主管控前缀、没有用户话，这一轮不发")
             sess["first"] = False
@@ -1945,7 +1995,22 @@ class AcpServer:
                 log("排队：会话 %s 的上一轮还没结束，本条优先级=%s（pid=%d）"
                     % (sid, prio or "普通", os.getpid()))
 
-            gate.acquire(_PRIO[prio], on_wait=_wait_note)
+            merged = gate.acquire(_PRIO[prio], on_wait=_wait_note,
+                                  item=(rid, question.replace(REPLY_RULE_TEXT, "")), size=len(question))
+            if merged is None:
+                # 这条已并进前面那一轮一起处理，不用再单独跑；回执由那一轮结尾补
+                return
+            if merged:
+                # 前面排着的几条普通消息并进这一轮：只叫醒豆包一次，结尾替它们各补一个回执
+                log("排队的 %d 条消息并进这一轮一起处理（会话 %s）" % (len(merged), sid))
+                try:
+                    self.send_chunk(sid, _MERGE_NOTE % len(merged))
+                except Exception:
+                    pass
+                q = ("【下面一共排了 %d 条消息，按先后顺序逐条看完后一并处理。】\n\n%s" % (
+                    len(merged) + 1,
+                    "\n\n────────────────\n【下一条排队的消息】\n".join(
+                        [q] + [str(m[1]) for m in merged])))
             if prio == "break":
                 # 上一轮是被上面按停的，停止标记还留着；这一轮是新的，不能一上来就被停
                 sess["cancelled"].clear()
@@ -1973,6 +2038,12 @@ class AcpServer:
                 if got:
                     wl.release()
                 gate.release()
+                for _m in merged:
+                    # 并进来的那几条：内容已在上面一起处理，这里替它们回执
+                    try:
+                        self.reply(_m[0], {"stopReason": "end_turn"})
+                    except Exception:
+                        pass
 
         threading.Thread(target=worker, daemon=True).start()
 
