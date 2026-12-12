@@ -14,8 +14,39 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 OUT = os.environ.get("DOUBAO_SENDER_MAP") or r"D:\Tools\doubao-agent\senders.json"
+# 机器人用「普通对话」方式发出去的消息（没有邮件头），发出之前在这里记一笔，
+# 收消息的桥据此在回答上方写明是谁发的。记不到的，桥只能当作主人发来的。
+SENT_LOG = os.environ.get("ORCA_SENT_LOG") or os.path.join(os.path.dirname(OUT), "sent-by-bot.jsonl")
+
+
+def name_of(session_id, names=None):
+    """会话编号 → 机器人名字；对照表里没有的显示「机器人 编号前 8 位」。"""
+    sid = str(session_id or "").replace("orca_session_id:", "").strip().lower()
+    if not sid:
+        return ""
+    if names is None:
+        try:
+            with open(OUT, encoding="utf-8") as fh:
+                names = json.load(fh)
+        except Exception:
+            names = {}
+    return names.get(sid) or ("机器人 " + sid[:8])
+
+
+def note_sent(to, text, sender):
+    """机器人以普通对话方式发消息之前调用：记下发给谁、发了什么、是谁发的。失败不影响发送。"""
+    try:
+        os.makedirs(os.path.dirname(SENT_LOG), exist_ok=True)
+        rec = {"t": time.time(), "to": str(to or "").replace("orca_session_id:", "").strip().lower(),
+               "text": str(text or "")[:4000], "from": str(sender or "")[:40]}
+        with open(SENT_LOG, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return True
+    except Exception:
+        return False
 
 
 def find_orca():

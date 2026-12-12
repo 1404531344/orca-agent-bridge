@@ -99,6 +99,25 @@ hold.set()
 time.sleep(0.3)
 ok("主人来信：写明「来自：你」", len(ran) == 2 and any(t.startswith("（来自：你）") for t in texts()), texts())
 ok("两条都处理完了，没有剩下的发件人记录", not srv._senders, srv._senders)
+
+# 机器人用普通对话方式发来的（没有邮件头）：正文第一行写「（来自：某某）」，或者工具留的记录
+def wait_ran(n):
+    t0 = time.time()
+    while len(ran) < n and time.time() - t0 < 8:
+        time.sleep(0.05)
+    time.sleep(0.2)
+
+run(3, "（来自：豆包）\n#170 给你，只读诊断，先不碰设备。")
+wait_ran(3)
+ok("机器人直发（第一行写了来自谁）：写明来自那个机器人", any(t.startswith("（来自：豆包）") for t in texts()), texts())
+m.SENT_LOG_FILE = os.path.join(tmp, "sent-by-bot.jsonl")
+with open(m.SENT_LOG_FILE, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps({"t": time.time(), "to": "", "from": "豆包分身",
+                         "text": "#171 给你，这条是发消息的工具直接发进对话的"}, ensure_ascii=False) + "\n")
+run(4, "#171 给你，这条是发消息的工具直接发进对话的")
+wait_ran(4)
+ok("机器人直发（工具留了记录）：写明来自那个机器人", any(t.startswith("（来自：豆包分身）") for t in texts()), texts())
+ok("记录里没有的句子不乱认", m._recorded_sender("#999 这一句不在记录里") == "")
 print("FAILED(%d)" % len(bad) if bad else "ALL PASS")
 sys.exit(1 if bad else 0)
 '''

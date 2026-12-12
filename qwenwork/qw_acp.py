@@ -284,6 +284,49 @@ def _sender_name(raw, names):
     return "你"
 
 
+# 12-12 晚：机器人用「普通对话」方式发来的消息没有邮件头，Orca 也不告诉桥是谁发的。
+# 认发件人的两种办法（与豆包桥相同）：正文第一行的「（来自：某某）」；
+# 或者发消息的工具（orca_send.py、queue_dispatch.py）发出之前在记录文件里记的一笔。
+SENT_LOG_FILE = os.environ.get("ORCA_SENT_LOG") or os.path.join(
+    os.path.dirname(SHARED_SENDER_MAP), "sent-by-bot.jsonl")
+_LABEL_RE = re.compile(r"^\s*[（(]来自[:：]\s*([^）)\n]{1,30})[）)]\s*(?:\n|$)")
+
+
+def _label_sender(question):
+    m = _LABEL_RE.match(question or "")
+    return m.group(1).strip() if m else ""
+
+
+def _recorded_sender(raw):
+    try:
+        with open(SENT_LOG_FILE, encoding="utf-8") as fh:
+            lines = fh.readlines()[-300:]
+    except OSError:
+        return ""
+    me = (os.environ.get("ORCA_AGENT_SESSION_ID") or "").replace("orca_session_id:", "").strip().lower()
+    flat = re.sub(r"\s+", "", raw or "")
+    now = time.time()
+    found = ""
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except Exception:
+            continue
+        try:
+            if now - float(r.get("t") or 0) > 1800:
+                continue
+        except (TypeError, ValueError):
+            continue
+        to = str(r.get("to") or "").replace("orca_session_id:", "").strip().lower()
+        if me and to and to != me:
+            continue
+        text = re.sub(r"\s+", "", str(r.get("text") or ""))
+        if len(text) < 8 or text not in flat:
+            continue
+        found = str(r.get("from") or "")
+    return found
+
+
 def _urgent_kind(raw: str) -> str:
     """这条消息有没有带「加急 / 打断」标记：返回 "break"（打断）、"rush"（加急）或 ""。
 
@@ -1564,7 +1607,13 @@ class LocalAcp:
             log("这条消息带【%s】标记，按优先级 %d 排队"
                 % ("打断" if prio == "break" else "加急", _PRIO[prio]))
         question, _kind = _extract_user_text(parts, user_parts)
-        if not prio and _kind == "user" and _owner_typed(_raw):
+        # 是不是机器人用普通对话方式发来的：正文第一行的「（来自：某某）」，或者发消息的工具留的记录
+        sent_by = ""
+        if _kind == "user" and not ("──── From:" in _raw or "room message" in _raw):
+            sent_by = _label_sender(question) or _recorded_sender(_raw)
+        if sent_by:
+            log("这条是机器人「%s」用普通对话方式发来的，不算主人发来的" % sent_by)
+        if not prio and _kind == "user" and not sent_by and _owner_typed(_raw):
             # 主人直接打字发来的：排在所有机器人邮件（包括加急）前面
             prio = "owner"
             log("主人直接发来的消息，排在机器人邮件前面（优先级 %s）" % _PRIO[prio])
@@ -1585,7 +1634,8 @@ class LocalAcp:
 
         # 这条是谁发来的：留给这一轮回答的最前面显示（整理记忆那种轮不显示）
         try:
-            self._senders[(sid, rid)] = ("" if _kind == "tidy" else _sender_name(_raw, _load_sender_map()))
+            self._senders[(sid, rid)] = ("" if _kind == "tidy" else
+                                         sent_by or _sender_name(_raw, _load_sender_map()))
         except Exception:
             self._senders[(sid, rid)] = ""
         first = sess["first"] and _kind != "tidy"     # 整理记忆不涉及设定注入

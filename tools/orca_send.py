@@ -273,6 +273,13 @@ def main() -> int:
         if a.json:
             argv2.append("--json")
         sys.stderr.write("[orca_send] orchestration 被拒，回退 agent send（目标 %s）\n" % a.fallback_agent)
+        # 这种直发没有邮件头，对方分不出是谁发的：先记一笔，对方的桥据此显示「来自谁」
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            from orca_senders import note_sent, name_of
+            note_sent(a.fallback_agent, text, name_of(sid))
+        except Exception:
+            pass
         r2 = subprocess.run(argv2, env=child, capture_output=True, text=True,
                             encoding="utf-8", errors="replace",
                          creationflags=NO_WIN, startupinfo=NO_WIN_SI)

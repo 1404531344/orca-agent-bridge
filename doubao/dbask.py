@@ -518,6 +518,9 @@ def restore_doubao_window(own_hwnd: int | None = None, tid: str = ""):
                 return []
             b = _browser_call("Browser.getWindowBounds", {"windowId": wid}).get("bounds") or {}
             if b.get("windowState") != "minimized":
+                # 12-12 晚：窗口本来就是显示着的 —— 多半是上一轮被按停、取字脚本被结束，没走到
+                # 「放回最小化」。这一轮结束时一并放回去，别一直停在屏幕上。
+                _UNMINIMIZED_CDP.append(tid)
                 return []
             _browser_call("Browser.setWindowBounds", {"windowId": wid, "bounds": {"windowState": "normal"}})
             _UNMINIMIZED_CDP.append(tid)
@@ -581,6 +584,10 @@ def restore_doubao_window(own_hwnd: int | None = None, tid: str = ""):
                 u32.SetWindowPos(hwnd, 1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
                 restored.append(title)
                 _UNMINIMIZED.append(hwnd)        # 这一轮结束后由 put_back_windows 放回最小化
+            elif own_hwnd or tid:
+                # 12-12 晚：这个会话专用的窗口本来就是显示着的（上一轮被按停时没来得及放回去），
+                # 这一轮结束后一并放回最小化。共用方式（没有专用窗口）不动：那可能是主人正在看的窗口。
+                _UNMINIMIZED.append(hwnd)
         return restored
     except Exception:
         return []

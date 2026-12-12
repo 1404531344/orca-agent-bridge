@@ -289,6 +289,43 @@ def test_sender():
         ok = any(t.startswith("（来自：你）") for t in texts) and len(ran) == 2
         bad += 0 if ok else 1
         print(("  PASS  " if ok else "  FAIL  ") + "主人来信：写明「来自：你」" + ("" if ok else "  实际 %r" % texts[-3:]))
+
+        def live_texts():
+            return [o["params"]["update"]["content"]["text"] for o in sent
+                    if o.get("method") == "session/update" and "content" in o["params"]["update"]]
+
+        # 机器人用普通对话方式发来的（没有邮件头）：正文第一行写「（来自：某某）」，或者工具留的记录
+        hold.clear()
+        srv.handle({"jsonrpc": "2.0", "id": 4, "method": "session/prompt", "params": {
+            "sessionId": sid, "prompt": [{"type": "text", "text": "（来自：豆包）\n#170 给你，只读诊断，先不碰设备。"}]}})
+        t0 = time.time()
+        while len(ran) < 3 and time.time() - t0 < 8:
+            time.sleep(0.05)
+        hold.set()
+        time.sleep(0.3)
+        ok = any(t.startswith("（来自：豆包）") for t in live_texts())
+        bad += 0 if ok else 1
+        print(("  PASS  " if ok else "  FAIL  ") + "机器人直发（第一行写了来自谁）：写明来自那个机器人" + ("" if ok else "  实际 %r" % texts[-3:]))
+        hold.clear()
+        old_log = acp.SENT_LOG_FILE
+        acp.SENT_LOG_FILE = os.path.join(os.path.dirname(acp.SENDER_MAP_FILE), "sent-by-bot.jsonl")
+        with open(acp.SENT_LOG_FILE, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"t": time.time(), "to": "", "from": "豆包分身",
+                                 "text": "#171 给你，这条是发消息的工具直接发进对话的"}, ensure_ascii=False) + "\n")
+        srv.handle({"jsonrpc": "2.0", "id": 5, "method": "session/prompt", "params": {
+            "sessionId": sid, "prompt": [{"type": "text", "text": "#171 给你，这条是发消息的工具直接发进对话的"}]}})
+        t0 = time.time()
+        while len(ran) < 4 and time.time() - t0 < 8:
+            time.sleep(0.05)
+        hold.set()
+        time.sleep(0.3)
+        ok = any(t.startswith("（来自：豆包分身）") for t in live_texts())
+        bad += 0 if ok else 1
+        print(("  PASS  " if ok else "  FAIL  ") + "机器人直发（工具留了记录）：写明来自那个机器人" + ("" if ok else "  实际 %r" % live_texts()[-3:]))
+        acp.SENT_LOG_FILE = old_log
+        ok = acp._recorded_sender("#999 这一句不在记录里") == ""
+        bad += 0 if ok else 1
+        print(("  PASS  " if ok else "  FAIL  ") + "记录里没有的句子不乱认")
     finally:
         acp.SENDER_MAP_FILE = old
     return bad
