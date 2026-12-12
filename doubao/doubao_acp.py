@@ -2321,6 +2321,7 @@ class AcpServer:
         except Exception as e:
             log("记 bot 会话轮数失败：%r" % (e,))
         self.reply(rid, {"stopReason": "end_turn"})
+        self._ack_merged(sess)          # 并进来的几条同时回执，不等下面重读模型清单
 
         try:
             self.after_turn_refresh(sid)
