@@ -380,43 +380,53 @@ def own_window(pages, key=None, create=True):
     clone = _is_clone() or bool(k)
     size = {"width": 1180, "height": 800, "left": 40, "top": 40} if _is_clone() else \
         {"width": 760, "height": 560, "left": 60, "top": 60}
-    before = set(_win_hwnds())       # 用来认出新窗口的系统句柄
-    tid = _browser_call("Target.createTarget",
-                        {"url": "doubao://doubao-chat/", "newWindow": True, "background": True,
-                         **size}).get("targetId")
-    if not tid:
-        raise RuntimeError("新开窗口没有返回 targetId")
-    log("已为桥新开一个豆包窗口%s%s" % ("（会话 %s）" % k if k else "",
-                                    "（最小化，发问时才悄悄还原）" if clone else ""))
-    t0 = time.time()
-    while time.time() - t0 < 15:
-        time.sleep(0.5)
-        for t in _chat_pages():
-            if t.get("id") != tid:
+    # 12-12：Orca 刚重启时几个桥同时开窗口，新窗口 15 秒内加载不出来是有的。
+    # 等不到就把这个没加载出来的窗口关掉（否则每失败一次多留一个空窗口），再等久一点试一次。
+    last = "新开的豆包窗口没有加载出来"
+    for _attempt, _wait in enumerate((15, 30), 1):
+        before = set(_win_hwnds())       # 用来认出新窗口的系统句柄
+        tid = _browser_call("Target.createTarget",
+                            {"url": "doubao://doubao-chat/", "newWindow": True, "background": True,
+                             **size}).get("targetId")
+        if not tid:
+            raise RuntimeError("新开窗口没有返回 targetId")
+        log("已为桥新开一个豆包窗口%s%s" % ("（会话 %s）" % k if k else "",
+                                        "（最小化，发问时才悄悄还原）" if clone else ""))
+        t0 = time.time()
+        while time.time() - t0 < _wait:
+            time.sleep(0.5)
+            for t in _chat_pages():
+                if t.get("id") != tid:
+                    continue
+                try:
+                    if _eval_on(t, "!!document.querySelector(%r)" % SEL_EDITOR):
+                        break
+                except Exception:
+                    pass
+            else:
                 continue
             try:
-                if _eval_on(t, "!!document.querySelector(%r)" % SEL_EDITOR):
-                    break
+                _eval_on(t, "window.name=%r" % name)
             except Exception:
                 pass
-        else:
-            continue
+            new = [h for h in _win_hwnds() if h not in before]
+            hwnd = new[0] if len(new) == 1 else 0
+            _save_win(tid, hwnd, key=key)
+            if clone:
+                # 专用窗口最小化：不在屏幕上露面。发问时由 restore_doubao_window 只把它
+                # 还原到最底层，这一轮结束后 put_back_windows 再放回最小化。
+                # 注意一：最小化状态下改窗口大小会自动变成非最小化，所以先按正常大小创建。
+                # 注意二：刚创建就最小化，会被随后的「页面加载完、窗口显示出来」冲掉，
+                #        所以要等页面加载完（走到这里）再最小化。
+                _minimize_own_window(tid, hwnd)
+            return t
+        last = "新开的豆包窗口 %d 秒内没有加载出来" % _wait
         try:
-            _eval_on(t, "window.name=%r" % name)
-        except Exception:
-            pass
-        new = [h for h in _win_hwnds() if h not in before]
-        hwnd = new[0] if len(new) == 1 else 0
-        _save_win(tid, hwnd, key=key)
-        if clone:
-            # 专用窗口最小化：不在屏幕上露面。发问时由 restore_doubao_window 只把它
-            # 还原到最底层，这一轮结束后 put_back_windows 再放回最小化。
-            # 注意一：最小化状态下改窗口大小会自动变成非最小化，所以先按正常大小创建。
-            # 注意二：刚创建就最小化，会被随后的「页面加载完、窗口显示出来」冲掉，
-            #        所以要等页面加载完（走到这里）再最小化。
-            _minimize_own_window(tid, hwnd)
-        return t
-    raise RuntimeError("新开的豆包窗口 15 秒内没有加载出来")
+            _browser_call("Target.closeTarget", {"targetId": tid})
+        except Exception as e:
+            log("关掉没加载出来的窗口没成功：%r" % (e,))
+        log("新开的豆包窗口 %d 秒内没有加载出来，已关掉它，再试一次" % _wait)
+    raise RuntimeError(last)
 
 
 def pick_page(pages=None, key=None, create=True):
@@ -429,6 +439,12 @@ def pick_page(pages=None, key=None, create=True):
             if not create:
                 raise
             log("桥专用窗口不可用，退回共用窗口（发问时仍会切回桥的会话）：%r" % (e,))
+            # 手上这份页面清单是新开窗口之前取的，里面的窗口可能刚被收掉，
+            # 拿它去连会报「No such target id」，这一轮直接没有回答。重新取一份。
+            try:
+                pages = _chat_pages()
+            except Exception:
+                pass
     if not pages:
         log("这个豆包（或分身）里没有打开着的对话页，没法发问：先把它的窗口打开")
         raise RuntimeError("没有豆包对话页")
@@ -1569,6 +1585,7 @@ def with_lock(fn):
     def wrapper(args):
         lock = _side_file("dbask.lock")
         t0 = time.time()
+        stale_tries = 0
         while True:
             try:
                 fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -1591,6 +1608,15 @@ def with_lock(fn):
                         os.remove(lock)
                     except OSError:
                         pass
+                    if os.path.exists(lock):
+                        # 12-12：有的运行环境里对 D 盘的删除不生效（不报错，文件还在）。
+                        # 原来这里会原地空转：一秒写几十行日志，也走不到「等锁超时放弃」。
+                        # 改成删不掉就等一下再看，试 10 次仍删不掉就放弃这一轮。
+                        stale_tries += 1
+                        if stale_tries >= 10:
+                            log("死锁删不掉（%s），本轮放弃" % lock)
+                            return 3
+                        time.sleep(1)
                     continue
                 try:
                     if time.time() - os.path.getmtime(lock) > 1800:  # 陈旧锁
