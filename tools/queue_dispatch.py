@@ -156,6 +156,12 @@ def chat_send(target, text):
     if not sid:
         return "", "agent_state.json 里没有「%s」的会话 id" % target
     try:
+        # 直发进对方对话的消息没有邮件头：先记一笔是谁发的，对方的桥据此显示「来自谁」
+        try:
+            from orca_senders import note_sent, name_of
+            note_sent(sid, text, name_of(SENDER))
+        except Exception:
+            pass
         _r = subprocess.run(
             [ORCA, "agent", "send", "orca_session_id:" + sid, text, "--json"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,

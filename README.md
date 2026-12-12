@@ -278,6 +278,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 - 测试：`doubao/tests/test_urgent.py` 现在把「读模型清单」也换成了假的，不会碰真实的豆包窗口。
 - 这两处的位置（主豆包、分身的目录和端口）写在 `deploy_doubao.py` 开头的 `INSTANCES` 里，新增分身时加一条。
 - 回答上方显示「来自谁」：豆包、千问、WorkBuddy 的桥都会在每条回答最前面写一行「（来自：某某）」。发件人的名字靠 `python tools/orca_senders.py` 生成的对照表（`D:\Tools\doubao-agent\senders.json`），在 Orca 里新建、删除、改名机器人以后重跑一次。
+- 机器人直接给别的机器人发消息（`orca agent send`，没有邮件头）时，要在正文第一行写「（来自：自己的名字）」，否则对方只能把它当成主人发来的。`orca_send.py` 的回退直发和 `queue_dispatch.py` 的 chat send 会自动记下发件人，不用手写。
 
 ## 12-12 改看门狗：桥进程 0 个不再整轮跳过
 
