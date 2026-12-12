@@ -277,3 +277,13 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 - 清理：`python tools/clean_workspace.py`（加 `--dry-run` 只看不做）。把编队脚本目录里一小时前的临时文件打进 `D:\Tools\_archive\` 的压缩包后删除，各目录的备份每个文件只留最近两份。不动机器人目录。
 - 测试：`doubao/tests/test_urgent.py` 现在把「读模型清单」也换成了假的，不会碰真实的豆包窗口。
 - 这两处的位置（主豆包、分身的目录和端口）写在 `deploy_doubao.py` 开头的 `INSTANCES` 里，新增分身时加一条。
+
+## 12-12 改看门狗：桥进程 0 个不再整轮跳过
+
+- 旧行为（`watchdog.ps1` 第 171-179 行）：`Orca 进程为 0` **或** `桥进程为 0` 都打一行 `SKIP ... 本轮不判停摆` 然后 `exit 0`。桥按新架构可以不常驻，于是「机器人卡住」这件事整轮没人看 —— 12-12 13:22、13:27 连着两轮 SKIP 就是这么来的。
+- 现在：只有 `Orca 进程 0 个` 才跳过；桥 0 个时打一行 `桥进程 0 个：改按 orca agent list 的 state 判停摆（不再整轮跳过）` 然后照常往下判。
+- 为什么能这么改：按 bot 判停摆用的是 `orca agent list --json` 的 `state` 与 `updatedAt`（不经过桥）；叫醒用 `orca agent send <sid> --now`（注释里本来就写明「桥挂了也能发」）。桥只影响 orca_send.py 那条老通道。
+- 覆盖范围（按会话标题分组，owner 精确匹配队列「负责」格）：`豆包`（大脑，只盯「待领」单）、`豆包test`、`豆包分身`、`豆包分身2`、`workBuddy`（匹配「监工」或「workBuddy」）、`千问`。暂停的机器人（`paused`）整组跳过，不判也不叫。
+- 验证：`-DryRun -Root <临时目录> -BotIdleMinutes 0` 造四行测试单，perbot 打出 `豆包分身=idle … open#902 DRY`、`豆包分身2=idle … open#903 DRY`、`豆包=working`、`豆包test=working`，四支都在名单里。
+- 已知边界：队列状态 `已派` 算终态，所以「派出去了但对方一直没开工」不会被这个 perbot 判盯住（那个由 `queue_dispatch.py` 与人工催办管）。
+- 版本：`tools/watchdog.ps1` 22,632 B / `9C11D3F1` → 23,022 B / `CAD13998`，备份 `watchdog.ps1.bak-h137-bridgezero-20261212`。
