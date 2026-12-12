@@ -173,9 +173,15 @@ foreach ($pend in (Get-ChildItem -Path $npmDir -Filter '*.exe.pending' -File -Er
 $orcaProc = Get-Process -Name Orca -ErrorAction SilentlyContinue
 $bridgeAlive = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -match 'qw_acp|wb_acp|doubao_acp' }).Count
-if (-not $orcaProc -or $bridgeAlive -eq 0) {
-    L ('SKIP Orca 未运行（进程 {0} 个）或桥进程 0 个，本轮不判停摆' -f @($orcaProc).Count)
+# 12-12 改：只有 Orca 真没开才整轮跳过。桥进程为 0 不再跳过（旧行为让「卡住」这件事没人盯，
+# 13:22 / 13:27 连着两轮打 SKIP）。后面按 bot 判用的是 orca agent list 的 state / updatedAt，
+# 叫醒用 orca agent send（本来就不需要桥），桥挂了照样能判、能叫。
+if (-not $orcaProc) {
+    L 'SKIP Orca 未运行（进程 0 个），本轮不判停摆'
     exit 0
+}
+if ($bridgeAlive -eq 0) {
+    L '桥进程 0 个：改按 orca agent list 的 state 判停摆（不再整轮跳过）'
 }
 
 # ---------- 按 bot 分别判（12-10）：整体还在落盘时，也可能有一支援着单却停了 ----------
