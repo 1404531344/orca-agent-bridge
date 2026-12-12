@@ -187,10 +187,31 @@ $pbSave = $false
 $queueFile = Join-Path $Root 'reports\待派队列.md'
 $openRows = @()
 if (Test-Path -LiteralPath $queueFile) {
-    $openRows = @(Get-Content -LiteralPath $queueFile -Encoding UTF8 | Where-Object { $_ -match '^\s*\|' } | ForEach-Object {
-        $c = $_.Trim().Trim('|').Split('|')
-        if ($c.Count -ge 4) { [pscustomobject]@{ num = $c[0].Trim(); status = $c[1].Trim(); owner = $c[3].Trim() } }
-    } | Where-Object { $_.num -match '^\d+$' -and $_.status -notmatch '^(完成|留档)' })
+    # 12-12：队列里混着三种表——5 列（单号|状态|任务|指派|备注）、4 列（单号|状态+任务|指派|备注）、
+    # 3 列（项|状态|内容，**根本没有指派列**）。原来按固定下标取 owner：3 列表取到的是「内容」，
+    # 「待领」单归不到任何人；5/4 列表也曾把备注当 owner。改成按**表头里「指派/负责」那一列的位置**取。
+    $ownerIdx = -1
+    $rowsAcc = New-Object System.Collections.ArrayList
+    foreach ($line in (Get-Content -LiteralPath $queueFile -Encoding UTF8)) {
+        if ($line -notmatch '^\s*\|') { $ownerIdx = -1; continue }
+        $c = @($line.Trim().Trim('|').Split('|') | ForEach-Object { $_.Trim() })
+        if ($c.Count -eq 0) { continue }
+        if (((($c -join '') -replace '[-: ]', '')) -eq '') { continue }
+        if ($c[0] -match '^(#|项|单号|编号)$') {
+            $ownerIdx = -1
+            for ($i = 0; $i -lt $c.Count; $i++) { if ($c[$i] -match '^(指派|负责|负责人|owner)$') { $ownerIdx = $i } }
+            continue
+        }
+        if ($c[0] -notmatch '^\d+$') { continue }
+        $own = ''
+        if ($ownerIdx -ge 0 -and $ownerIdx -lt $c.Count) { $own = $c[$ownerIdx] }
+        [void]$rowsAcc.Add([pscustomobject]@{ num = $c[0]; status = $c[1]; owner = $own })
+    }
+    # 终态集合 12-12 扩到 关闭/跳过/作废/已派/撤单/结案/挂起：旧代码只认 完成|留档，
+    # 于是关掉的单还挂着 owner 被反复叫（#91/#94/#96 被点过名）。
+    $openRows = @($rowsAcc | Where-Object {
+        $_.status -notmatch '^(完成|留档|关闭|跳过|作废|已派|撤单|不做了|结案|挂起)' -and $_.status -notmatch '作废'
+    })
 }
 $orca = Join-Path $env:LOCALAPPDATA 'Programs\orca\resources\bin\orca.exe'
 if (-not (Test-Path -LiteralPath $orca)) { $orca = (Get-Command orca.exe -ErrorAction SilentlyContinue).Source }
@@ -204,14 +225,25 @@ if ($orca) {
             try { (Get-Content -LiteralPath $pbPath -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $pb[$_.Name] = $_.Value } } catch { }
         }
         $nowMs = [int64]([DateTime]::UtcNow - (Get-Date '1970-01-01')).TotalMilliseconds
-        $anyWorkerBusy = @($all | Where-Object { $_.agent -ne 'doubao' -and $_.state -eq 'working' }).Count -gt 0
-        foreach ($grp in ($all | Group-Object agent)) {
+        # 12-11 12:1x：原来按 agent 名分组，而 Orca 里「豆包test」的 agent 名也叫 doubao，被并进大脑那组，
+        # 而大脑只认「待领」单，于是豆包test 名下「已派」的单永远不会被叫（11:56 派 #77 后它 3 分钟就交了，没人知道）。
+        # 同时 doubao4 的 owner 模式只写「分身」，豆包分身2 的单也算进豆包分身那组。
+        # 改成按会话标题分组，owner 模式写死到标题，避免再串组。
+        $anyWorkerBusy = @($all | Where-Object { $_.title -ne '豆包' -and $_.state -eq 'working' }).Count -gt 0
+        foreach ($grp in ($all | Group-Object title)) {
             if (@($grp.Group).Count -eq 0) { continue }
             $key = $grp.Name
-            $isBrain = ($key -eq 'doubao')
+            $isBrain = ($key -eq '豆包')
             if ($isBrain) { $mine = @($openRows | Where-Object { $_.status -like '待领*' }) }
             else {
-                $ownerPat = switch ($key) { 'qwenwork' { '千问' } 'workbuddy' { '监工|workbuddy' } 'doubao4' { '分身' } default { '' } }
+                $ownerPat = switch -Regex ($key) {
+                    '^豆包test$'  { '^豆包test$' }
+                    '^豆包分身2$' { '^豆包分身2$' }
+                    '^豆包分身$'  { '^豆包分身$' }
+                    '^workBuddy$' { '监工|workBuddy' }
+                    '^千问$'      { '千问' }
+                    default { '' }
+                }
                 if (-not $ownerPat) { continue }
                 $mine = @($openRows | Where-Object { $_.owner -imatch $ownerPat })
             }

@@ -104,8 +104,10 @@ function Start-AndWait($tag) {
     for ($i = 1; $i -le $MaxRetries; $i++) {
         if ($DryRun) { L ("DryRun: would start ($tag) try $i/$MaxRetries"); return $false }
         try {
-            Start-Process -FilePath $Python -ArgumentList $script -WorkingDirectory $workDir -WindowStyle Hidden
-            L ("STARTED ($tag) try $i/$MaxRetries : $Python $script in $workDir")
+            # 12-11 订正：原来这里只传 $script，不带 --port，拉起来的实例走默认端口，
+            # 和手工起的 --port 8770 抢同一个端口变双实例（4412/10036 那次），日志行号失真。
+            Start-Process -FilePath $Python -ArgumentList @($script, '--port', $Port) -WorkingDirectory $workDir -WindowStyle Hidden
+            L ("STARTED ($tag) try $i/$MaxRetries : $Python $script --port $Port in $workDir")
         } catch {
             L ("ERROR start failed ($tag) try $i/$MaxRetries : " + $_.Exception.Message)
             Start-Sleep -Seconds 2
