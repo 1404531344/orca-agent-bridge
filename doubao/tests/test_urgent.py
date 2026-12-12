@@ -116,6 +116,10 @@ CASES = [
     ("群历史不是 JSON 也不报错", 'as "豆包".\n<quoted_room_history>不是json</quoted_room_history>\n【加急】x', "rush"),
     ("两个都有按打断算", "【加急】a\n【打断】b", "break"),
     ("空文本", "", ""),
+    ("来自和加急写在同一行", "（来自：豆包）【加急】把日志再查一遍", "rush"),
+    ("加急和来自写在同一行", "【加急】（来自：豆包）把日志再查一遍", "rush"),
+    ("来自和打断写在同一行", "（来自：豆包）【打断】方向错了先停手", "break"),
+    ("群里别人写的来自和加急同一行", room("豆包分身", [("豆包", "（来自：豆包）【加急】看第 3 步")]), "rush"),
 ]
 
 
@@ -328,6 +332,12 @@ def test_sender():
         print(("  PASS  " if ok else "  FAIL  ") + "记录里没有的句子不乱认")
     finally:
         acp.SENDER_MAP_FILE = old
+    for name, q, want in (("来自前面带加急也认出发件人", "【加急】（来自：豆包）把日志再查一遍", "豆包"),
+                          ("来自后面接正文也认出发件人", "（来自：豆包）把日志再查一遍", "豆包"),
+                          ("不是来自的括号不乱认", "（来自火星的消息）看看", "")):
+        ok = acp._label_sender(q) == want
+        bad += 0 if ok else 1
+        print(("  PASS  " if ok else "  FAIL  ") + name)
     return bad
 
 

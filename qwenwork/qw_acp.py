@@ -289,7 +289,9 @@ def _sender_name(raw, names):
 # 或者发消息的工具（orca_send.py、queue_dispatch.py）发出之前在记录文件里记的一笔。
 SENT_LOG_FILE = os.environ.get("ORCA_SENT_LOG") or os.path.join(
     os.path.dirname(SHARED_SENDER_MAP), "sent-by-bot.jsonl")
-_LABEL_RE = re.compile(r"^\s*[（(]来自[:：]\s*([^）)\n]{1,30})[）)]\s*(?:\n|$)")
+_LABEL_RE = re.compile(
+    r"^\s*(?:[\【\[](?:加急|打断)[\】\]]\s*)?[（(]来自[:：]\s*([^）)\n]{1,30})[）)]")   # 前面带【加急】也认
+_LABEL_LEAD = re.compile(r"[（(]来自[:：]\s*[^）)\n]{1,30}[）)]\s*")              # 行首的「（来自：某某）」，认标记时跳过它
 
 
 def _label_sender(question):
@@ -346,6 +348,11 @@ def _urgent_kind(raw: str) -> str:
         if not m:
             return
         m2 = _URGENT_TAG.match(line, m.end())
+        if not m2:
+            # 「（来自：某某）【加急】…」写在同一行：跳过前面的「来自」再认标记
+            m3 = _LABEL_LEAD.match(line, m.end())
+            if m3:
+                m2 = _URGENT_TAG.match(line, m3.end())
         if m2:
             found.add(m2.group(1))
 
