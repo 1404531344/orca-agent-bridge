@@ -4,6 +4,8 @@
   1. 读待派队列里的「待领」行
   2. 看目标 bot 在 Orca 里是不是 idle（state != working）
   3. 是就发 handoff，并把行状态改成「已派：msg_xxx」
+  4. 按单型在正文末尾加发言边界：任务栏开头标了【复核】【提案】就用对应的那套，没标按【执行】
+     （执行=只报事实，复核=只验证据，提案=只摆选项；见 reports\纪律.md 第 21–24 条）
 
 这样「谁闲着、有活就派」变成基础设施，不再占一个机器人。
 用法：
@@ -19,11 +21,9 @@ import subprocess
 import sys
 import time
 
-# 这些脚本由 pythonw 在后台运行；它们再去调命令行程序（orca.exe 等）时，
-# 不加这个开关就会弹出一个黑色窗口。
+# 这个脚本由 pythonw 在后台运行；它再去调命令行程序（orca.exe 等）时，
+# 不加这两个设置就会每隔几分钟弹出一个黑色窗口。
 NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-# orca.exe 自己会再申请一个新的命令行窗口，光有上面这个开关还不够；
-# 再告诉它「窗口按隐藏方式显示」，双保险。
 NO_WIN_SI = subprocess.STARTUPINFO()
 NO_WIN_SI.dwFlags |= subprocess.STARTF_USESHOWWINDOW
 NO_WIN_SI.wShowWindow = 0          # SW_HIDE
@@ -33,11 +33,50 @@ QUEUE = os.environ.get("QUEUE_FILE", r"D:\WorkBuddy\2026-12-04-03-20-16\reports\
 ORCA = os.environ.get("ORCA_CLI") or os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs", "orca", "resources", "bin", "orca.exe")
 SEND = os.path.join(HERE, "orca_send.py")
 LOG = os.path.join(HERE, "dispatch.log")
+# 12-11 晚：Orca 重启后同一份 doubao_acp.py 常驻两个进程，orca_send 按「最新进程」挑桥会挑错，
+# 挑中的那支身份与目标 chat 同会话，Orca 回「You are already in that chat」，于是三支桥全判不通、
+# 日志里只留一行空的失败。改成固定用大脑自己的会话 id 精确挑桥。
+SENDER = os.environ.get("DISPATCH_SENDER", "orca_session_id:fbc5cf9a-4d14-472e-8e9c-e5a2380d675d")
 TAIL = (
     "\n\n1 心跳：每 10 分钟往卡里写一行「在做什么 + 最近一条证据（行号/文件名/落盘时间）」。\n"
-    "2 超时自停：同一单超过 20 分钟没有任何落盘进展，停下，写清「卡在哪一步、最后证据、你的判断」，然后投 handoff。\n"
+    "2 超时自停：同一单超过 20 分钟没有任何落盘进展，停下，写清「卡在哪一步、最后证据」，然后投 handoff。\n"
     "3 收工必投 handoff：只在窗口回话等于没报。\n"
 )
+# 单型：看任务栏开头的【执行】【复核】【提案】，没标按【执行】。
+# 发言边界见 reports\纪律.md 第 21–24 条：执行方只报事实，复核方只验证据，提案方只摆选项，判断归大脑。
+TAIL_BY_TYPE = {
+    "执行": (
+        "4 只报事实，不下结论：写「测试第 N 行少传了什么、生产路径第 M 行传了什么、跑出来是什么」，"
+        "不写「这是测试过期 / 码是对的 / 定案」——判断归大脑。\n"
+        "5 收工按三格报：输出物（文件路径或一行结果）/ 证据块（行号、md5、复现命令）/ 判据（逐条写过了或不过）。"
+        "没真机验过的写 ⚠ 待验。\n"
+    ),
+    "复核": (
+        "4 本单是复核单：只验「证据在不在」——逐条核对文件路径、行号、md5，复现命令能不能跑出同一结果；"
+        "每条只写「证据在」或「证据不在 + 你看到了什么」。\n"
+        "5 不评价方案好坏、不给改法、不写建议；那是大脑的事，要改法由大脑另开提案单。\n"
+        "6 需要反证时用改前代码跑一次对照，贴上命令和输出。\n"
+    ),
+    "提案": (
+        "4 本单是提案单：只摆事实和选项——每条写「事实（文件名加行号）/ 可选做法 / 每种做法的风险 / 怎么验」，"
+        "最后一行列出大脑可以选的几个选项。\n"
+        "5 不评价别人的代码对错，不写「定案 / 结论 / 建议进一步核实」；拍板归大脑。\n"
+        "6 不上机、不改码，除非工单里写明可以。\n"
+    ),
+}
+# 不许弹选择题问主人（2026-12-10 千问卡在「等待回复」）：Orca 把「等人点选」和「做完」都报成 done，看门狗分不出，叫醒也点不了。
+NO_ASK = ("7 不许用选择题或提问卡片问主人：要拍板的事写进交付末尾的「待大脑拍板」几行，然后照常收工；"
+          "停在选择题上等于停摆。\n")
+for _k in TAIL_BY_TYPE:
+    TAIL_BY_TYPE[_k] = TAIL_BY_TYPE[_k] + NO_ASK
+
+
+def order_type(task: str) -> str:
+    head = task.lstrip("*").lstrip()[:6]
+    for name in TAIL_BY_TYPE:
+        if "【" + name + "】" in head:
+            return name
+    return "执行"
 
 
 def log(msg: str) -> None:
@@ -71,20 +110,120 @@ def parse_rows(lines):
         if not line.strip().startswith("|"):
             continue
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        # 12-12：队列后半段有几张表只有 4 列（| 单号 | 状态+任务 | 指派 | 备注 |），
+        # 旧逻辑要求 ≥5 列，这些行被整段跳过 ⇒ 派活器一直报「本轮无可派项」，#106 挂了 7 分钟没人动。
+        # 4 列时把状态列同时当任务列用（那格本来就是「待领：…」把状态和任务写在一起）。
+        if len(cells) == 4:
+            rows.append((idx, [cells[0], cells[1], cells[1], cells[2], cells[3]]))
+            continue
         if len(cells) < 5 or cells[0] in ("#", "---") or set(cells[0]) <= {"-"}:
             continue
         rows.append((idx, cells))
     return rows
 
 
+def _send(target, task, body, bridge):
+    # bridge 是发信身份；目标 bot 若与这支身份同会话，Orca 会拒发，调用方换桥重试。
+    # stderr 一起收：orca_send 的报错走 stderr，只收 stdout 会让失败信息变成空串（12-11 踩过）。
+    _r = subprocess.run(
+        [sys.executable, SEND, "--bridge", bridge, "--from-session", SENDER,
+         "--to", "bot:" + target,
+         "--type", "handoff", "--subject", task[:40], "--body", body, "--json"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+        creationflags=NO_WIN, startupinfo=NO_WIN_SI)
+    return (_r.stdout or "") + ("\n" + _r.stderr if _r.stderr else "")
+
+
+def chat_send(target, text):
+    """12-12：三支桥全不在（Orca 重启后桥进程 0 个）时的后备——直接 orca agent send 发到目标 chat。
+    返回 (mid, out)；mid 形如 chat:<requestId>。桥在的时候仍然优先走桥（handoff 语义更全）。"""
+    try:
+        with open(os.path.join(HERE, "agent_state.json"), encoding="utf-8") as fh:
+            rows = json.load(fh)
+    except Exception as exc:
+        return "", "读 agent_state.json 失败：%r" % (exc,)
+    sid = ""
+    for r in rows:
+        if (r.get("title") or "") == target:
+            sid = r.get("orcaSessionId") or ""
+            break
+    if not sid:
+        for r in rows:
+            t = r.get("title") or ""
+            if t and (t in target or target in t):
+                sid = r.get("orcaSessionId") or ""
+                break
+    if not sid:
+        return "", "agent_state.json 里没有「%s」的会话 id" % target
+    try:
+        _r = subprocess.run(
+            [ORCA, "agent", "send", "orca_session_id:" + sid, text, "--json"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+            creationflags=NO_WIN, startupinfo=NO_WIN_SI)
+    except Exception as exc:
+        return "", "orca agent send 异常：%r" % (exc,)
+    out = (_r.stdout or "") + ("\n" + _r.stderr if _r.stderr else "")
+    m = re.search(r'"requestId"\s*:\s*"([^"]+)"', out)
+    if m:
+        return "chat:" + m.group(1), out
+    return "", out
+
+
+def _pid_alive(pid: int) -> bool:
+    """Windows 上判断 pid 还活着没有。os.kill 在 Windows 不支持 0 号信号，用 OpenProcess。"""
+    if pid <= 0:
+        return False
+    try:
+        import ctypes
+        h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        ctypes.windll.kernel32.CloseHandle(h)
+        return True
+    except Exception:
+        return True  # 判断不了就当活着，别误删别人的锁
+
+
 def main() -> int:
-    dry = "--dry-run" in sys.argv
+    # 12-11 实测：手动跑一轮，正好撞上 2 分钟一次的计划任务，同一张单发出两条（#78 收到两个 msg）。
+    # 加一把锁，同一时刻只允许一个实例进。
+    # 12-11 12:0x 又踩一次：计划任务那种 pythonw 跑法被人为结束时不走 finally，锁留在盘上，
+    # 按「5 分钟才算失效」会把后面 5 分钟的派活全挡掉（日志只留「本轮无可派项」，看不出是锁卡住）。
+    # 现在锁里写 pid，先看 pid 还活不活：死了立刻清，活着才按 300 秒兜底。
+    # 12-12 又踩一次（更根本）：本机 D 盘的 unlink/rename 在沙箱层是静默失效的——os.remove 返回成功
+    # 但文件还在，于是 O_EXCL 永远建不出来、except OSError 直接 return 0，派活器从此一条日志都不写，
+    # 队列表现成「机器人全体停摆」。改成不再依赖「删掉重建」：holder 死了就直接覆盖写 pid。
+    lock = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".dispatch.lock")
+    try:
+        holder = 0
+        try:
+            holder = int((open(lock, "rb").read() or b"0").strip() or 0)
+        except (ValueError, OSError):
+            holder = 0
+        if os.path.exists(lock) and _pid_alive(holder) and time.time() - os.path.getmtime(lock) <= 300:
+            return 0
+        with open(lock, "wb") as fh:
+            fh.write(str(os.getpid()).encode())
+    except OSError:
+        return 0
+    try:
+        return _run(dry="--dry-run" in sys.argv)
+    finally:
+        # 删不掉也无妨：下一轮靠「pid 已死」判过期后覆盖写
+        try:
+            os.remove(lock)
+        except OSError:
+            pass
+
+
+def _run(dry: bool) -> int:
     lines = read_queue()
     states = agent_states()
     changed = 0
     for idx, cells in parse_rows(lines):
         num, status, task, owner, note = cells[:5]
-        if status != "待领":
+        # 12-10：状态写成「待领（排在 #x 之后…）」也算待领，只认「待领」两个字开头
+        if not status.startswith("待领"):
             continue
         # 队列表里写「监工」「豆包2」这种简称也要能对上 Orca 里的全名
         target = owner if owner in states else None
@@ -98,31 +237,61 @@ def main() -> int:
         if states.get(target) == "working":
             log("第 %s 条：%s 正忙，下一轮再看" % (num, target))
             continue
-        body = "%s\n\n备注：%s\n%s" % (task, note or "无", TAIL)
+        kind = order_type(task)
+        # 三格模板：任务和验收两栏里连「判据/验收」字样都没有，这张单就没法判定，记一笔提醒大脑补
+        if "判据" not in task + note and "验收" not in task + note:
+            log("提醒：第 %s 条没写判据（任务和验收两栏都没有「判据/验收」字样），仍然派出" % num)
+        body = "%s\n\n备注：%s\n%s%s" % (task, note or "无", TAIL, TAIL_BY_TYPE[kind])
         if dry:
-            log("[dry] 会派第 %s 条给 %s：%s" % (num, target, task[:40]))
+            log("[dry] 会派第 %s 条（%s）给 %s：%s" % (num, kind, target, task[:40]))
             continue
         try:
-            out = subprocess.run(
-                [sys.executable, SEND, "--bridge", "qwen", "--to", "bot:" + target,
-                 "--type", "handoff", "--subject", task[:40], "--body", body, "--json"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
-                         creationflags=NO_WIN, startupinfo=NO_WIN_SI).stdout
-            mid = ""
-            m = re.search(r'"messageId"\s*:\s*"([^"]+)"', out or "")
-            if m:
-                mid = m.group(1)
+            # 12-11：千问暂停后 qwen 桥不再常驻，原来固定先用 qwen 会派不出去（失败信息还是空的）。
+            # 改成按顺序试三支身份，谁通谁来；同会话被拒（already in that chat）就换下一支。
+            mid, out = "", ""
+            for bridge in ("doubao", "doubao2", "qwen"):
+                out = _send(target, task, body, bridge)
+                m = re.search(r'"messageId"\s*:\s*"([^"]+)"', out or "")
+                if m:
+                    mid = m.group(1)
+                    break
             if not mid:
-                log("派第 %s 条失败：%s" % (num, (out or "")[:160]))
-                continue
-            lines[idx] = lines[idx].replace("| 待领 |", "| 已派：%s |" % mid, 1)
+                # 12-12：桥全挂（Orca 重启后 doubao/doubao2/qwen 三支桥进程都是 0）时改走 chat send，
+                # 否则新单一律发不出去，队列表现成「机器人全体停摆」。
+                mid, out2 = chat_send(target, body)
+                if mid:
+                    log("第 %s 条桥不通，改走 chat send 成功（%s）" % (num, mid))
+                else:
+                    log("派第 %s 条失败（三支桥都不通，chat send 也不成）：%s | %s"
+                        % (num, (out or "")[:120], (out2 or "")[:120]))
+                    continue
+            # 把状态格整格换成「已派」，原来带括注（如「待领（排在 #46 之后）」）也能换掉
+            # 12-12：4 列表里状态格同时装着任务原文，整格覆盖会把任务冲掉 ⇒ 改成前置标记、保留原文
+            _raw = [c for c in lines[idx].strip().strip("|").split("|")]
+            _new_cell = ("已派：%s；%s" % (mid, status)) if len(_raw) == 4 else ("已派：%s" % mid)
+            lines[idx] = re.sub(r"^(\s*\|\s*%s\s*\|)[^|]*\|" % re.escape(num),
+                                lambda m: m.group(1) + " %s |" % _new_cell, lines[idx], count=1)
             changed += 1
-            log("已派第 %s 条 → %s（%s）" % (num, target, mid))
+            log("已派第 %s 条（%s）→ %s（%s）" % (num, kind, target, mid))
         except Exception as exc:
             log("派第 %s 条异常：%r" % (num, exc))
     if changed and not dry:
+        # 12-11 10:46 踩过：整份覆盖会把「我派完后、另一只手刚写进队列的新行」冲掉（#85/#86 就这么丢的，
+        # #83 还被当成待领发了第二遍）。改成写之前重读一次，只把「已派」贴到对应单号那一行，
+        # 别动别人新加的行。
+        now = read_queue()
+        for idx0, cells in parse_rows(lines):
+            num0 = cells[0]
+            st = cells[1]
+            if not st.startswith("已派："):
+                continue
+            for j, line in enumerate(now):
+                if re.match(r"^\s*\|\s*%s\s*\|" % re.escape(num0), line):
+                    now[j] = re.sub(r"^(\s*\|\s*%s\s*\|)[^|]*\|" % re.escape(num0),
+                                    lambda m, v=st: m.group(1) + " %s |" % v, now[j], count=1)
+                    break
         with open(QUEUE, "w", encoding="utf-8", newline="") as fh:
-            fh.writelines(lines)
+            fh.writelines(now)
     if not changed:
         log("本轮无可派项")
     return 0

@@ -19,7 +19,7 @@
 | 豆包的桥和取字脚本 | 仓库 `doubao\doubao_acp.py`、`doubao\dbask.py` | 运行 `python tools\deploy_doubao.py`，自动部署到主豆包、分身2、分身3；加 `--check` 只核对 |
 | 千问桥 | `D:\Tools\qw-office\qw_acp.py` | 直接改；仓库 `qwenwork\` 里有副本，要同步 |
 | WorkBuddy 桥 | `D:\Tools\wb-agent\wb_acp.py` | 同上，仓库里是 `workbuddy\` |
-| 派单、看门狗、发消息等编队脚本 | `D:\Tools\orca-env\` | 仓库 `tools\` 里有一份；两边目前不一致，见下面 |
+| 派单、看门狗、发消息等编队脚本 | `D:\Tools\orca-env\` | 仓库 `tools\` 里有相同的一份，改的时候两边都要更新 |
 
 桥进程用的是启动时的代码：改完桥，要让旧的桥进程退出，Orca 才会在下一条消息到达时用新代码重新拉起。取字脚本每轮都是新起的进程，改完就生效。
 
@@ -38,7 +38,7 @@
 
 **现在要知道的几件事**
 
-- 编队脚本有两份，而且不一致：`D:\Tools\orca-env\` 里在用的 `queue_dispatch.py`、`orca_send.py`（12-12 改的）比仓库 `tools\` 里的（12-10）新；`queue_post.py`、`heal_guard.py`、`orca_as_me.py`、`orca_drv.py` 只在 `orca-env` 里有。从 GitHub 新部署的人拿到的是旧的那一份。
+- 编队脚本：`D:\Tools\orca-env\`（实际在用）和仓库 `tools\` 里的六个脚本内容相同（第 80.7 节）。仓库里还有 `watchdog.ps1`、`server_keepalive.ps1`，`orca-env` 里没有这两份，它们在哪里运行没有核对。
 - 旧的机器人目录没有清理：`C:\Users\fz\.orca\bots` 下有 108 个，名单里只有 6 个机器人在用。Orca 的名单里看不到每个机器人对应哪个目录，所以没有动。
 - 千问桥和 WorkBuddy 桥的「排队的消息并成一轮」没有用真实应用跑过（第 79.6 节）。
 - 08:22 前后豆包新开的窗口为什么加载得慢，没有查清（第 79.1 节）。
@@ -2290,3 +2290,8 @@ docs\看门狗.md 的「它判什么」和「已知边界」同步更新。
 - 日志轮转第一版的先后顺序写错了（刚挪到 `.5` 的那份又被删掉），测试查出来后改正。
 - 「排队顺序」那一项测试偶尔失败一次：几个等待者是同时启动的，谁先排进队不确定。现在改成等前一个排进队再放下一个。
 - `clean_workspace.py` 第一次运行时没有删掉任何文件：它按名字去找 pwsh，而从 WMI 起出来的进程不一定能找到。现在用完整路径。临时文件当时已经进了压缩包，第二次运行才删掉。
+
+80.7 把在用的编队脚本同步进仓库（同一天稍后）
+- 发现的问题：`D:\Tools\orca-env\` 里实际在用的 `queue_dispatch.py`、`orca_send.py` 比仓库 `tools\` 里的新，加急和打断的发送（第 75 到 77 节）、按单型加发言边界、按会话找桥这些改动都只在用的那一侧；`queue_post.py`、`heal_guard.py`、`orca_as_me.py`、`orca_drv.py` 只在 `orca-env` 里有。从 GitHub 新部署的人拿到的是旧版本。
+- 处理：以在用的版本为准放进仓库，两边现在是同一份内容。在用版本里写死的四处路径（Orca 命令行的位置、待派队列文件、服务端日志、守护日志）改成了可以用环境变量指定，默认值和原来一样，所以这台机器上的行为没有变。环境变量分别是 `ORCA_CLI`、`QUEUE_FILE`、`CAVE2_SERVER_LOG`、`HEAL_GUARD_LOG`。`queue_dispatch.py` 里发件人默认是这台机器上大脑的会话 id，用 `DISPATCH_SENDER` 可以改。
+- 检查：六个文件语法检查通过；`orca_send.py --help`、`queue_post.py` 能正常运行；`queue_dispatch.py` 没有试跑（它会真的派单）。改前的文件留了 `.bak-sync-<时间>` 备份。
