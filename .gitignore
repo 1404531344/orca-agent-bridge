@@ -12,6 +12,7 @@ shortcut-backup/
 prompts/
 exe-invocations.log
 last_typed.txt
+window.lock
 *.bak
 *.bak-*
 *.orig
