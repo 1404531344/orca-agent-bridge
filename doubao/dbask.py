@@ -472,15 +472,149 @@ def _own_pids():
     return _OWN_PIDS
 
 
-_UNMINIMIZED = []       # 这一轮里被本脚本从最小化还原出来的窗口，用完要放回去
-_UNMINIMIZED_CDP = []   # 认不出系统句柄、改用调试接口还原的会话窗口，用完同样放回去
+_UNMINIMIZED = []       # 共用方式下，这一轮里被本脚本从最小化还原出来的窗口，用完要放回去
+_UNMINIMIZED_CDP = []   # 同上，只是还原时走的是调试接口
+_OFFSCREEN = {}         # 这一轮被挪到屏幕外干活的会话窗口：窗口编号 -> {"hwnd": 系统句柄或 0, "home": 原来的位置}
+_OFF_Y = 20000          # 「屏幕外」：在所有显示器下方很远处。实测放在这里豆包照常出字、画面照常刷新
+_HOME = (40, 40) if _is_clone() else (60, 60)       # 会话窗口平时待的位置（新开时就在这里）
+
+
+def _u32():
+    import ctypes
+    from ctypes import wintypes
+
+    return ctypes.windll.user32, ctypes, wintypes
+
+
+def _placement(hwnd):
+    """窗口的「显示状态 + 平时的位置」。最小化的窗口也记得平时的位置。"""
+    u32, ctypes, wintypes = _u32()
+
+    class _PLACE(ctypes.Structure):
+        _fields_ = [("length", wintypes.UINT), ("flags", wintypes.UINT), ("showCmd", wintypes.UINT),
+                    ("ptMin", wintypes.POINT), ("ptMax", wintypes.POINT), ("rc", wintypes.RECT)]
+
+    p = _PLACE()
+    p.length = ctypes.sizeof(_PLACE)
+    u32.GetWindowPlacement(hwnd, ctypes.byref(p))
+    return u32, ctypes, p
+
+
+def _offscreen_hwnd() -> int:
+    """按「在屏幕外」这个特征认出这一轮的会话窗口的系统句柄；认不准（不止一个）返回 0。"""
+    if os.name != "nt":
+        return 0
+    try:
+        u32, ctypes, wintypes = _u32()
+        own = _own_pids()
+        hits = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _cb(hwnd, _lp):
+            try:
+                if not u32.IsWindowVisible(hwnd) or u32.IsIconic(hwnd):
+                    return True
+                r = wintypes.RECT()
+                u32.GetWindowRect(hwnd, ctypes.byref(r))
+                if r.top < 8000:
+                    return True
+                pid = wintypes.DWORD(0)
+                u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if not own or pid.value in own:
+                    hits.append(hwnd)
+            except Exception:
+                pass
+            return True
+
+        u32.EnumWindows(_cb, 0)
+        return hits[0] if len(hits) == 1 else 0
+    except Exception:
+        return 0
+
+
+def _is_own_target(tid: str) -> bool:
+    """这一轮连的页面，是不是桥给这个会话自己开的专用窗口（登记文件里记的就是它）。"""
+    if not tid or not WIN_KEY:
+        return False
+    try:
+        with open(_win_file(WIN_KEY), encoding="utf-8") as f:
+            return ((json.load(f) or {}).get("targetId") or "") == tid
+    except Exception:
+        return False
+
+
+def _to_offscreen(tid: str, wid, home) -> bool:
+    """把显示着的会话窗口挪到屏幕外，并核对确实挪过去了。
+
+    刚从最小化还原出来时，豆包自己还有一段「还原」动作没收尾，这时挪位置偶尔会被它盖回去，
+    所以挪一下、量一下，没过去就再挪。
+    """
+    left = (home or _HOME)[0]
+    for _ in range(10):
+        try:
+            _browser_call("Browser.setWindowBounds",
+                          {"windowId": wid, "bounds": {"left": int(left), "top": _OFF_Y}})
+            b = _browser_call("Browser.getWindowBounds", {"windowId": wid}).get("bounds") or {}
+            if (b.get("top") or 0) > 8000 and b.get("windowState") != "minimized":
+                return True
+        except Exception as e:
+            log("把会话窗口挪到屏幕外没成功：%r" % (e,))
+            return False
+        time.sleep(0.2)
+    return False
+
+
+def _minimize_at_home(hwnd: int, rec: dict) -> bool:
+    """系统句柄已知时：把窗口放回最小化，并记下它平时待的位置（以后从任务栏点开，会出现在屏幕里）。"""
+    try:
+        u32, ctypes, p = _placement(hwnd)
+        home = rec.get("home")
+        if not home:
+            # 这个脚本不按屏幕缩放显示，它读到的坐标和调试接口用的是同一种长度，直接折算
+            r = ctypes.wintypes.RECT()
+            u32.GetWindowRect(hwnd, ctypes.byref(r))
+            top = max(r.top - _OFF_Y, 0)
+            home = (_HOME[0], max(top, 0), _HOME[0] + (r.right - r.left), max(top, 0) + (r.bottom - r.top))
+        p.rc = ctypes.wintypes.RECT(*[int(x) for x in home])
+        p.showCmd = 7                                             # SW_SHOWMINNOACTIVE
+        p.flags = 0
+        u32.SetWindowPlacement(hwnd, ctypes.byref(p))
+        for _ in range(10):
+            if u32.IsIconic(hwnd):
+                return True
+            time.sleep(0.2)
+        u32.ShowWindow(hwnd, 7)
+        return bool(u32.IsIconic(hwnd))
+    except Exception as e:
+        log("把会话窗口放回最小化没成功：%r" % (e,))
+        return False
 
 
 def put_back_windows():
-    """这一轮结束后，把脚本自己还原过的窗口重新最小化，别停在屏幕上挡人。
-
-    用户正在看这个窗口时（它是前台窗口）就不动。
+    """这一轮结束后，把脚本自己动过的窗口收拾好：挪到屏幕外的放回最小化、记回原来的位置；
+    共用方式下还原过的窗口重新最小化。用户正在看这个窗口时（它是前台窗口）就不动。
     """
+    for tid, rec in list(_OFFSCREEN.items()):
+        hwnd = rec.get("hwnd") or _offscreen_hwnd()
+        if not (hwnd and _minimize_at_home(hwnd, rec)):
+            # 认不出系统句柄：用调试接口把位置改回屏幕内，再最小化（同样要核对，没到位就重做）
+            try:
+                wid = _browser_call("Browser.getWindowForTarget", {"targetId": tid}).get("windowId")
+                for _ in range(10):
+                    if not wid:
+                        break
+                    _browser_call("Browser.setWindowBounds",
+                                  {"windowId": wid, "bounds": {"left": _HOME[0], "top": _HOME[1]}})
+                    _browser_call("Browser.setWindowBounds",
+                                  {"windowId": wid, "bounds": {"windowState": "minimized"}})
+                    time.sleep(0.2)
+                    b = _browser_call("Browser.getWindowBounds", {"windowId": wid}).get("bounds") or {}
+                    if b.get("windowState") == "minimized" and (b.get("top") or 0) < 8000:
+                        break
+            except Exception as e:
+                log("把会话窗口放回最小化没成功：%r" % (e,))
+            _minimize_own_window(tid, 0)
+    _OFFSCREEN.clear()
     for tid in _UNMINIMIZED_CDP:
         _minimize_own_window(tid, 0)
     del _UNMINIMIZED_CDP[:]
@@ -506,25 +640,55 @@ def restore_doubao_window(own_hwnd: int | None = None, tid: str = ""):
     own_hwnd：桥有自己专用窗口时传它的系统窗口句柄，只还原这一个窗口，不动用户
     自己最小化的那个豆包窗口（窗口标题会撞名，只能按句柄认）。传了句柄但窗口已经
     不在了，就什么都不还原。
-    tid：这一轮连的会话专用窗口。有专用窗口但认不出系统句柄时（两个会话同时新开
-    窗口就分不清谁是谁），只通过调试接口还原这一个窗口，不去动别的窗口。
+    tid：这一轮连的会话专用窗口。它是桥给这个会话自己开的窗口时（登记文件里记的就是它），
+    还原后直接挪到屏幕外干活，这一轮结束再放回；不是的话（退回了共用的那个窗口）只还原、不挪走。
 
     返回被还原的窗口标题列表（空列表 = 本来就没最小化 / 不是 Windows）。
     """
-    if tid and not own_hwnd:
+    own_target = _is_own_target(tid)
+    if tid and (own_target or not own_hwnd):
         try:
             wid = _browser_call("Browser.getWindowForTarget", {"targetId": tid}).get("windowId")
             if not wid:
                 return []
             b = _browser_call("Browser.getWindowBounds", {"windowId": wid}).get("bounds") or {}
-            if b.get("windowState") != "minimized":
-                # 12-12 晚：窗口本来就是显示着的 —— 多半是上一轮被按停、取字脚本被结束，没走到
-                # 「放回最小化」。这一轮结束时一并放回去，别一直停在屏幕上。
-                _UNMINIMIZED_CDP.append(tid)
+            home = (b.get("left"), b.get("top"))
+            is_own = own_target
+            if not is_own:
+                # 不是桥给这个会话开的专用窗口（退回了共用的那个窗口）：只还原，不挪走。
+                if b.get("windowState") == "minimized":
+                    _browser_call("Browser.setWindowBounds",
+                                  {"windowId": wid, "bounds": {"windowState": "normal"}})
+                    _UNMINIMIZED_CDP.append(tid)
+                    return ["桥的会话窗口"]
                 return []
-            _browser_call("Browser.setWindowBounds", {"windowId": wid, "bounds": {"windowState": "normal"}})
-            _UNMINIMIZED_CDP.append(tid)
-            return ["桥的会话窗口"]
+            # 12-12 晚：会话窗口干活时不再显示在屏幕上（哪怕在最底层，主人缩小别的窗口时也会看见它
+            # 冒出来），而是整个挪到屏幕外。实测挪到屏幕外豆包照常出字。
+            off = (b.get("top") or 0) > 8000
+            rec = _OFFSCREEN.setdefault(tid, {})
+            if not rec.get("home"):
+                # 平时待的位置：窗口还在原位时读到的是真实位置；已经被挪走了就按新开时的位置算
+                rec["home"] = (tuple(home) + (home[0] + (b.get("width") or 0), home[1] + (b.get("height") or 0))
+                               if (not off and home[0] is not None) else
+                               (_HOME[0], _HOME[1], _HOME[0] + (b.get("width") or 0),
+                                _HOME[1] + (b.get("height") or 0)))
+            if b.get("windowState") == "minimized":
+                restored = ["桥的会话窗口"]
+                _browser_call("Browser.setWindowBounds",
+                              {"windowId": wid, "bounds": {"windowState": "normal"}})
+            elif off:
+                return []
+            else:
+                # 窗口本来就显示在屏幕上：多半是上一轮被按停、取字脚本被结束，没走到「放回」。
+                restored = []
+            _to_offscreen(tid, wid, rec.get("home"))
+            if not rec.get("hwnd"):
+                # 记下系统句柄：以后还原、放回都一步到位，不用经过调试接口
+                hwnd = _offscreen_hwnd()
+                if hwnd:
+                    rec["hwnd"] = hwnd
+                    _save_win(tid, hwnd, WIN_KEY)
+            return restored
         except Exception as e:
             log("还原会话窗口（调试接口）没成功：%r" % (e,))
             return []
