@@ -217,8 +217,85 @@ def test_rotate_logs():
     return 0 if ok else 1
 
 
+def test_sender():
+    """回答上方显示的「来自谁」要认得对。"""
+    import json
+    from tempfile import mkdtemp
+
+    names = {"d0f76820-f0c5-4c60-b10e-2e8c6803650c": "豆包分身"}
+    old = acp.SENDER_MAP_FILE
+    acp.SENDER_MAP_FILE = os.path.join(mkdtemp(prefix="bridge_sender_"), "senders.json")
+    with open(acp.SENDER_MAP_FILE, "w", encoding="utf-8") as fh:
+        json.dump(names, fh)
+    bad = 0
+
+    def check(name, raw, want):
+        nonlocal bad
+        got = acp._sender_name(raw, acp._load_sender_map())
+        ok = got == want
+        bad += 0 if ok else 1
+        print(("  PASS  " if ok else "  FAIL  ") + name + ("" if ok else "  期望 %r 得到 %r" % (want, got)))
+
+    mail = "──── From: %s (orca_session_id:x) (status) ────\nSubject: 测试\n正文"
+    try:
+        check("机器人邮件：会话编号换成名字", mail % "ORCA_SESSION_ID:D0F76820-F0C5-4C60-B10E-2E8C6803650C", "豆包分身")
+        check("机器人邮件：对照表里没有的编号", mail % "ORCA_SESSION_ID:11111111-2222-3333-4444-555555555555", "机器人 11111111")
+        check("邮件：发件人直接写着名字", mail % "测试员", "测试员")
+        check("主人直接打字的消息", "把 #12 做完", "你")
+        check("空消息不显示", "", "")
+        room = ('You are responding in the shared group "机器人系分队" as "豆包".\n<quoted_room_history>%s</quoted_room_history>\n\n'
+                "Original human instruction (room message abc):\n%s\nOwner: ...")
+        hist = json.dumps([{"author": {"kind": "bot", "name": "workBuddy"}, "text": "之前的汇报"},
+                           {"author": {"kind": "owner"}, "text": "@豆包 现在做哪了？"}], ensure_ascii=False)
+        check("群消息：主人发的", room % (hist, "@豆包 现在做哪了？"), "你")
+        hist = json.dumps([{"author": {"kind": "bot", "name": "千问"}, "text": "@豆包 收一下"}], ensure_ascii=False)
+        check("群消息：机器人发的", room % (hist, "@豆包 收一下"), "千问")
+        check("群消息：历史里找不到这一句", room % ("[]", "@豆包 收一下"), "群消息")
+
+        # 整条路径：消息进来 → 回答的第一段就是「来自谁」；主人的消息仍然排在最前面
+        srv = acp.AcpServer()
+        sent = []
+        srv.send = sent.append
+        ran = []
+        hold = threading.Event()
+
+        def fake_turn(rid, sid, sess, q, first):
+            ran.append(q)
+            hold.wait(5)
+            srv.reply(rid, {"stopReason": "end_turn"})
+
+        srv._run_prompt_turn = fake_turn
+        srv.handle({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {
+            "cwd": os.path.dirname(acp.SENDER_MAP_FILE),
+            "_meta": {"doubao": {"systemPrompt": "You are bridge-test-bot."}}}})
+        sid = [o for o in sent if o.get("id") == 1][-1]["result"]["sessionId"]
+        first_text = lambda i: [o["params"]["update"]["content"]["text"] for o in sent  # noqa: E731
+                               if o.get("method") == "session/update" and "content" in o["params"]["update"]][i]
+        srv.handle({"jsonrpc": "2.0", "id": 2, "method": "session/prompt", "params": {
+            "sessionId": sid, "prompt": [{"type": "text", "text": mail % "ORCA_SESSION_ID:D0F76820-F0C5-4C60-B10E-2E8C6803650C"}]}})
+        t0 = time.time()
+        while not ran and time.time() - t0 < 8:
+            time.sleep(0.05)
+        ok = bool(ran) and first_text(0) == "（来自：豆包分身）\n"
+        bad += 0 if ok else 1
+        print(("  PASS  " if ok else "  FAIL  ") + "机器人来信：回答的第一段写明来自谁" + ("" if ok else "  实际 %r" % (first_text(0) if sent else None)))
+        srv.handle({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {
+            "sessionId": sid, "prompt": [{"type": "text", "text": "把 #12 做完"}]}})
+        time.sleep(0.5)
+        hold.set()
+        time.sleep(0.5)
+        texts = [o["params"]["update"]["content"]["text"] for o in sent
+                 if o.get("method") == "session/update" and "content" in o["params"]["update"]]
+        ok = any(t.startswith("（来自：你）") for t in texts) and len(ran) == 2
+        bad += 0 if ok else 1
+        print(("  PASS  " if ok else "  FAIL  ") + "主人来信：写明「来自：你」" + ("" if ok else "  实际 %r" % texts[-3:]))
+    finally:
+        acp.SENDER_MAP_FILE = old
+    return bad
+
+
 if __name__ == "__main__":
-    bad = test_kind() + test_gate() + test_pid() + test_prompt_runs() + test_after_turn_refresh() + test_rotate_logs()
+    bad = test_kind() + test_gate() + test_pid() + test_prompt_runs() + test_after_turn_refresh() + test_rotate_logs() + test_sender()
     print()
     if bad:
         print("FAILED(%d)" % bad)
