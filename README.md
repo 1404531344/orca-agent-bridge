@@ -277,7 +277,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 - 清理：`python tools/clean_workspace.py`（加 `--dry-run` 只看不做）。把编队脚本目录里一小时前的临时文件打进 `D:\Tools\_archive\` 的压缩包后删除，各目录的备份每个文件只留最近两份。不动机器人目录。
 - 测试：`doubao/tests/test_urgent.py` 现在把「读模型清单」也换成了假的，不会碰真实的豆包窗口。
 - 这两处的位置（主豆包、分身的目录和端口）写在 `deploy_doubao.py` 开头的 `INSTANCES` 里，新增分身时加一条。
-- 回答上方显示「来自谁」：豆包的桥会在每条回答最前面写一行「（来自：某某）」。发件人的名字靠 `python tools/orca_senders.py` 生成的对照表（`D:\Tools\doubao-agent\senders.json`），在 Orca 里新建、删除、改名机器人以后重跑一次。
+- 回答上方显示「来自谁」：豆包、千问、WorkBuddy 的桥都会在每条回答最前面写一行「（来自：某某）」。发件人的名字靠 `python tools/orca_senders.py` 生成的对照表（`D:\Tools\doubao-agent\senders.json`），在 Orca 里新建、删除、改名机器人以后重跑一次。
 
 ## 12-12 改看门狗：桥进程 0 个不再整轮跳过
 
