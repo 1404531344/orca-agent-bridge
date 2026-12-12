@@ -62,7 +62,8 @@ def test_gate():
 
     def wait(prio, name):
         started.wait()
-        g.acquire(prio)
+        # 各用各的分组键：这一项只测优先级顺序；合并另有 tools/test_merge_owner.py 测
+        g.acquire(prio, key=name)
         order.append(name)
         g.release()
 
@@ -73,9 +74,7 @@ def test_gate():
     time.sleep(0.3)
     started.set()
     time.sleep(0.3)                      # 等四个都排进队
-    for _ in ts:                         # 名额在主线程手里，逐个放行
-        g.release()
-        time.sleep(0.05)
+    g.release()                  # 只放行一次：后面每一轮结束时自己放行下一轮
     for t in ts:
         t.join(5)
     ok = order == ["打断", "加急", "普通1", "普通2"] and not g.busy
