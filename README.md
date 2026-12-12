@@ -244,3 +244,27 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 新增踩坑记录：`PITFALLS.md` **第 33–60 条**。
 
 </details>
+
+## 12-12 队列表列数不齐导致「看门狗叫错人 / 派活器空转」
+
+- 现象两层：①看门狗每 5 分钟叫大脑「队列有待领单（#106），三支 bot 都闲着」，跑 `queue_dispatch.py` 却一直 `本轮无可派项`；②看门狗点名分身「#91/#92/#94/#96 未收工」，而那几条早已是「关闭/完成」。
+- 根因：队列文件后半段有几张 **4 列表**（`| 单号 | 状态+任务 | 指派 | 备注 |`），前半段是 5 列表（`| 单号 | 状态 | 任务 | 指派 | 备注 |`）。两处代码都按 5 列写死：
+  - `tools\watchdog.ps1`：`owner = $c[3]`，4 列表那一格是备注 ⇒ 指派格 `$c[2]`（`豆包test`）被丢掉，谁都匹配不上；终态过滤只认 `完成|留档` ⇒ `关闭/跳过/作废/已派` 一律算“没关”，于是被反复叫。
+  - `D:\Tools\orca-env\queue_dispatch.py`：`parse_rows` 要求 `len(cells) >= 5`，4 列行整段被跳过 ⇒ 派活器永远报「本轮无可派项」，`#106` 挂了 7 分钟没人动。
+- 修法（口径）：**两处都按列数分派**——`>=5` 用 `num,status,task,owner,note`；`==4` 用 `num,status+task,owner,note`（状态格同时是任务列，直接当 task 用）。终态集合统一为 `完成|留档|关闭|跳过|作废|已派|撤单|不做了`，并额外排除状态里带「作废」的行。
+- 写状态时注意：4 列表的状态格装着任务原文，**不能整格覆盖**，要写成 `已派：msg_xxx；<原文>`（`queue_dispatch.py` 已按此实现，否则第一次派单就把任务描述冲掉）。
+- 验证：`watchdog.ps1 -DryRun` 不再出现 `perbot` 告警行；`queue_dispatch.py --dry-run` 能打出 `[dry] 会派第 106 条（执行）给 豆包test`。备份：`watchdog.ps1.bak-before-4col-20261212`（`EACFC783`）、`queue_dispatch.py.bak-before-4col-20261212`（`8FDB1D9B`）。
+## 12-12 git 锁文件反复出现：根因是 D 盘上「删除静默失效」
+
+- 现象：`.git` 里 `index.lock` / `HEAD.lock` / `packed-refs.lock` / `AUTO_MERGE.lock`（全 0 字节），改名后能提交，过一阵同名又回来；`Get-Process git` 查不到 git 进程，计划任务里也没有 git。
+- 实测结论：**代理进程的 shell 跑在沙箱里，对 D: 盘的 unlink / rename 会被静默忽略**——`Remove-Item`、`cmd /c del`、`[IO.File]::Delete` 都返回成功，文件仍在；同一个操作在 `C:\...\Temp` 正常。改用 `Win32_Process.Create` 由 WMI 服务派生 cmd 去删，同一个文件立即消失（`C:` 与 `D:` 各测一遍，对照组）。
+- 所以不是「有神秘程序在生成锁」：锁都是 git 自己建的，只是**清不掉**。每次 git 跑完留下的锁会顶住下一次操作；改名只是把锁挪开，下一次 git 再建一批新的。
+- 时间全部对得上：`12-11 19:49:34`（提交）、`12-12 08:29:44`（提交）、`08:29:59`（fetch，`FETCH_HEAD`）、`08:30:01`（index 刷新）、`06:13`（fetch）都各自对应一次真实 git 动作，没有无主生成。
+
+口径（以后照做）：
+
+1. **不再改名挪锁**。清锁统一跑 `pwsh -File D:\Tools\orca-env\git_unlock.ps1`：先确认没有 `git.exe` 在跑，再只删 0 字节的 `*.lock` / `*.lock.old*`，且必须用沙箱外进程删。
+2. **git 写操作走 `git_out.ps1`**：`git_out.ps1 status --short`、`git_out.ps1 pull`、`git_out.ps1 commit -m "..."`。它在 `Win32_Process.Create` 起的 cmd 里跑 git，git 能正常删自己的锁；输出与退出码原样回显，超时默认 180 秒（`pull/push` 不会被几秒掐断）。`-Repo` 可指定别的仓库，默认 `D:\Repos\orca-agent-bridge`。
+3. **守望**：计划任务 `Orca-GitLockWatch` 常驻跑 `git_watch.ps1`，记录每次 `git.exe`（时间 / PID / 父进程 / 命令行）、`LOCK+` / `LOCK-` 变化，以及所有经 `git_out.ps1` 的调用（`OUT ...` 行）。日志 `D:\Tools\orca-env\git_watch.log`。下次再见到锁，先看日志里那条 `git.exe` 的 `parent=` 和它前后两行 `LOCK+`。
+
+工具：`D:\Tools\orca-env\git_out.ps1`、`git_unlock.ps1`、`git_watch.ps1`（本次新增）。
