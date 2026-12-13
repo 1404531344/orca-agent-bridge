@@ -32,6 +32,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 QUEUE = os.environ.get("QUEUE_FILE", r"D:\WorkBuddy\2026-12-04-03-20-16\reports\待派队列.md")
 ORCA = os.environ.get("ORCA_CLI") or os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs", "orca", "resources", "bin", "orca.exe")
 SEND = os.path.join(HERE, "orca_send.py")
+if not os.path.isfile(SEND):
+    # 安装脚本把发消息工具放在 orca-env 目录、本脚本放在 tools 目录：去隔壁目录找，对照表脚本也在那里
+    _env_dir = os.path.normpath(os.path.join(HERE, "..", "orca-env"))
+    SEND = os.path.join(_env_dir, "orca_send.py")
+    sys.path.insert(0, _env_dir)
 LOG = os.path.join(HERE, "dispatch.log")
 # 12-11 晚：Orca 重启后同一份 doubao_acp.py 常驻两个进程，orca_send 按「最新进程」挑桥会挑错，
 # 挑中的那支身份与目标 chat 同会话，Orca 回「You are already in that chat」，于是三支桥全判不通、
