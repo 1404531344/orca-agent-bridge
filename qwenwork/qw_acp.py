@@ -362,6 +362,57 @@ def _review_kind(question):
     return "part" if re.search(r"\w", _rest_after_review(body)) else "only"
 
 
+# 通知发不出去时隔多久再试一次（秒，每次从上一次算起）。12-13 晚上 Orca 命令行发消息
+# 坏了将近一个小时，只试一次的话，发消息的机器人就一直不知道自己那条没有送达。
+_NOTICE_RETRY_WAIT = (0, 30, 90, 210, 300, 600)      # 前后加起来大约 20 分钟
+_NOTICE_TIMEOUT = 25
+_OK_TRUE_RE = re.compile(r'"ok"\s*:\s*true')
+
+
+def _orca_send_now(to, text):
+    """用本桥的会话身份给「to」发一条通知，带 --now（不在对方那里排队）。发成功返回 True，几次都失败返回 False。
+
+    12-13 踩过：用 subprocess.run(..., capture_output=True, timeout=60) 发，Orca 命令行卡住超时以后，
+    Python 在 Windows 上杀掉进程还会接着等它的输出管道；管道被 Orca 带起来的别的进程拿着，这一等就没有底。
+    结果是通知没发出去、日志里也一个字没有。所以这里自己管进程：超时就结束，不再读它的输出。
+    纯逻辑部分有测试覆盖（tools\\test_notice_send.py）。"""
+    orca = os.environ.get("ORCA_CLI_COMMAND") or os.path.join(
+        os.environ.get("LOCALAPPDATA") or "", "Programs", "orca", "resources", "bin", "orca.exe")
+    if not os.path.exists(orca):
+        log("通知没发出去：找不到 Orca 命令行 %s" % orca)
+        return False
+    env = dict(os.environ)
+    env.pop("ELECTRON_RUN_AS_NODE", None)
+    argv = [orca, "agent", "send", "orca_session_id:" + to, text, "--now", "--json"]
+    for i, wait in enumerate(_NOTICE_RETRY_WAIT):
+        if wait:
+            time.sleep(wait)
+        try:
+            p = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            out, _ = p.communicate(timeout=_NOTICE_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                pass
+            log("通知第 %d 次没发出去：Orca 命令行 %d 秒没有回话" % (i + 1, _NOTICE_TIMEOUT))
+            continue
+        except Exception as e:
+            log("通知第 %d 次没发出去：%r" % (i + 1, e))
+            continue
+        s = (out or b"").decode("utf-8", "replace")
+        ok = p.returncode == 0 and (_OK_TRUE_RE.search(s) is not None if '"ok"' in s else True)
+        if ok:
+            if i:
+                log("通知第 %d 次发出去了" % (i + 1))
+            return True
+        log("通知第 %d 次没发出去：%s" % (i + 1, re.sub(r"\s+", " ", s)[-160:]))
+    return False
+
+
 def _notify_review(name, kind, question):
     """告诉发消息的机器人：你发来的这一条只有（或混着）内容审核提示，正文没有完整送达。
     用本桥自己的会话身份发。发不出去只记日志。"""
@@ -389,20 +440,9 @@ def _notify_review(name, kind, question):
                 "收到的那一条的结尾：%s\n"
                 "缺的部分需要我知道的，请重新发一遍；重发后还是这样，就不要再重复发了，把这件事报告给主人。\n"
                 % (me, head))
-    orca = os.environ.get("ORCA_CLI_COMMAND") or os.path.join(
-        os.environ.get("LOCALAPPDATA") or "", "Programs", "orca", "resources", "bin", "orca.exe")
-    env = dict(os.environ)
-    env.pop("ELECTRON_RUN_AS_NODE", None)
-    try:
-        r = subprocess.run([orca, "agent", "send", "orca_session_id:" + to, text], env=env, capture_output=True,
-                           text=True, encoding="utf-8", errors="replace", timeout=60,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        log("内容审核提示：通知「%s」（%s）%s" % (name, kind, "" if r.returncode == 0
-                                            else "没发出去：%s" % (r.stderr or r.stdout)[-120:]))
-        return r.returncode == 0
-    except Exception as e:
-        log("内容审核提示：通知「%s」没发出去：%r" % (name, e))
-        return False
+    ok = _orca_send_now(to, text)
+    log("内容审核提示：通知「%s」（%s）%s" % (name, kind, "已发出" if ok else "几次都没发出去"))
+    return ok
 
 
 
