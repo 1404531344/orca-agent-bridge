@@ -51,20 +51,24 @@ for name, q, want in (("整条只有审核提示", "（来自：豆包分身）\
 sent = []
 
 
-def fake_run(argv, **kw):
-    sent.append(list(argv))
-    return subprocess.CompletedProcess(argv, 0, "{}", "")
+sent = []
 
 
-m.subprocess.run = fake_run
+def fake_send(to, text):
+    sent.append([to, text])
+    return True
+
+
+m._orca_send_now = fake_send
+m._NOTICE_RETRY_WAIT = (0,)
 ok("整条只有提示：通知发消息的一方，写明来自谁、没收到正文",
    m._notify_review("豆包分身", "only", said) is True and len(sent) == 1
-   and sent[0][1:3] == ["agent", "send"] and sent[0][3] == "orca_session_id:bbbb-2"
-   and sent[0][4].startswith("（来自：千问）") and "没有收到正文" in sent[0][4], sent)
+   and sent[0][0] == "bbbb-2"
+   and sent[0][1].startswith("（来自：千问）") and "没有收到正文" in sent[0][1], sent)
 sent.clear()
 ok("混着提示：通知里写明只收到一部分",
-   m._notify_review("豆包分身", "part", said + "#211 已交付。") is True and "只收到了一部分" in sent[0][4]
-   and "#211 已交付。" in sent[0][4], sent)
+   m._notify_review("豆包分身", "part", said + "#211 已交付。") is True and "只收到了一部分" in sent[0][1]
+   and "#211 已交付。" in sent[0][1], sent)
 sent.clear()
 ok("对照表里找不到对方：不发通知，只记日志",
    m._notify_review("没有这个名字", "only", said) is False and not sent, sent)

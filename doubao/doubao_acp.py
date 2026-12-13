@@ -585,6 +585,9 @@ _REVIEW_BLOCK_RE = re.compile(r"^该内容涉嫌违反.{0,8}使用规范")
 _REVIEW_BLOCK_NOTE = ("\n\n（这一轮没有办成：豆包自己的内容审核把这条消息拦下了，没有执行任何内容，"
                       "要办的事也没有开始。不要把它当成已经处理过。）")
 _REVIEW_NOTICE_MARK = "内容审核把它拦下了"
+# 豆包把这一轮的回答换成了内容审核提示时，让它在同一个对话里再答一遍用的话
+_REVIEW_RETRY_Q = ("（桥的提示，不是新任务）你刚才的那条回答被豆包的内容审核拦下了，没有送出去，对方什么都没有收到。"
+                   "请把刚才要回答的内容再说一遍，用平实的说法，先写结论和下一步。")
 # 收到的消息本身带着审核提示：发消息的一方要发的正文被它那边的内容审核换掉了一部分
 _REVIEW_IN_ONLY_NOTE = ("\n\n（这一条没有正文：发消息的一方的豆包内容审核把它要发的内容换成了那句提示，所以这里什么都没收到。这一条没有处理，不用等回答。）")
 _REVIEW_IN_PART_NOTE = ("\n\n（提醒：这一轮收到的消息里混着豆包内容审核的那句提示，说明发消息的一方要发的正文有一部分没有送达。上面回答里涉及缺失部分的内容不要直接当成事实。）")
@@ -658,6 +661,57 @@ def _own_name():
     return _load_sender_map().get(me, "")
 
 
+# 通知发不出去时隔多久再试一次（秒，每次从上一次算起）。12-13 晚上 Orca 命令行发消息
+# 坏了将近一个小时，只试一次的话，发消息的机器人就一直不知道自己那条没有送达。
+_NOTICE_RETRY_WAIT = (0, 30, 90, 210, 300, 600)      # 前后加起来大约 20 分钟
+_NOTICE_TIMEOUT = 25
+_OK_TRUE_RE = re.compile(r'"ok"\s*:\s*true')
+
+
+def _orca_send_now(to, text):
+    """用本桥的会话身份给「to」发一条通知，带 --now（不在对方那里排队）。发成功返回 True，几次都失败返回 False。
+
+    12-13 踩过：用 subprocess.run(..., capture_output=True, timeout=60) 发，Orca 命令行卡住超时以后，
+    Python 在 Windows 上杀掉进程还会接着等它的输出管道；管道被 Orca 带起来的别的进程拿着，这一等就没有底。
+    结果是通知没发出去、日志里也一个字没有。所以这里自己管进程：超时就结束，不再读它的输出。
+    纯逻辑部分有测试覆盖（tools\\test_notice_send.py）。"""
+    orca = os.environ.get("ORCA_CLI_COMMAND") or os.path.join(
+        os.environ.get("LOCALAPPDATA") or "", "Programs", "orca", "resources", "bin", "orca.exe")
+    if not os.path.exists(orca):
+        log("通知没发出去：找不到 Orca 命令行 %s" % orca)
+        return False
+    env = dict(os.environ)
+    env.pop("ELECTRON_RUN_AS_NODE", None)
+    argv = [orca, "agent", "send", "orca_session_id:" + to, text, "--now", "--json"]
+    for i, wait in enumerate(_NOTICE_RETRY_WAIT):
+        if wait:
+            time.sleep(wait)
+        try:
+            p = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            out, _ = p.communicate(timeout=_NOTICE_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                pass
+            log("通知第 %d 次没发出去：Orca 命令行 %d 秒没有回话" % (i + 1, _NOTICE_TIMEOUT))
+            continue
+        except Exception as e:
+            log("通知第 %d 次没发出去：%r" % (i + 1, e))
+            continue
+        s = (out or b"").decode("utf-8", "replace")
+        ok = p.returncode == 0 and (_OK_TRUE_RE.search(s) is not None if '"ok"' in s else True)
+        if ok:
+            if i:
+                log("通知第 %d 次发出去了" % (i + 1))
+            return True
+        log("通知第 %d 次没发出去：%s" % (i + 1, re.sub(r"\s+", " ", s)[-160:]))
+    return False
+
+
 def _notify_review_block(name, question, raw, kind="block"):
     """告诉发消息的机器人「你那一条被豆包的内容审核拦下了，没有处理」。
     用本桥自己的会话身份发。发不出去只记日志，不影响这一轮。"""
@@ -671,19 +725,11 @@ def _notify_review_block(name, question, raw, kind="block"):
         log("内容审核拦截：对照表里找不到「%s」对应的会话，没法通知它" % (name,))
         return False
     me = _own_name() or "对方"
-    orca = os.environ.get("ORCA_CLI_COMMAND") or os.path.join(
-        os.environ.get("LOCALAPPDATA") or "", "Programs", "orca", "resources", "bin", "orca.exe")
-    env = dict(os.environ)
-    env.pop("ELECTRON_RUN_AS_NODE", None)
-    argv = [orca, "agent", "send", "orca_session_id:" + to, _review_notice_text(me, raw, question, kind)]
-    try:
-        r = subprocess.run(argv, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=60, creationflags=NO_WIN)
-        ok = r.returncode == 0
-        log("内容审核拦截：已通知「%s」（会话 %s）%s" % (name, to[:8], "" if ok else "没发出去：%s" % (r.stderr or r.stdout)[-120:]))
-    except Exception as e:
-        ok = False
-        log("内容审核拦截：通知「%s」没发出去：%r" % (name, e))
+    text = _review_notice_text(me, raw, question, kind)
+    log("内容审核拦截：准备通知「%s」（会话 %s，%s）" % (name, to[:8], kind))
+    ok = _orca_send_now(to, text)
+    if not ok:
+        log("内容审核拦截：通知「%s」几次都没发出去，不再试" % (name,))
     if ok:
         recent.append(now)
         _review_notice_at[name] = recent
@@ -2982,6 +3028,28 @@ class AcpServer:
                 sess["first"] = True
                 log("首轮设定没送进去（%s），已放回队列，下一轮重新注入" % (err or "")[:80])
 
+        # 豆包把这一轮的回答换成了内容审核提示：等回答的那一方等于什么都没收到。
+        # 让豆包在同一个对话里再答一遍（每一轮只补一次）；补的这次还是被拦，就按原来那样
+        # 写明这一轮没有办成，并通知发消息的机器人。
+        if _is_review_block(answer) and err != "cancelled" and not sess.get("_review_retry_done"):
+            sess["_review_retry_done"] = True
+            log("回答被内容审核拦下，让豆包重答一次")
+            self.send_chunk(sid, "\n\n（豆包的内容审核把刚才这条回答拦下了，对方收不到。让豆包重答一次。）\n\n")
+            sent.clear()
+            _ans, _err2 = "", ""
+            try:
+                _ok2, _ans, _err2 = run_dbask_stream(
+                    _REVIEW_RETRY_Q, new_task=False, want_model=want_model, want_effort=want_effort,
+                    on_event=on_event, cancel_flag=sess["cancelled"],
+                    chat_id=sess.get("chat_id") or pin_chat, win_key=sid)
+            except Exception as e:
+                _err2 = repr(e)
+            if _ans and not _is_review_block(_ans) and _err2 != "cancelled":
+                answer = _ans
+                log("重答拿到了可发的回答（%d 字）" % len(_ans))
+            else:
+                log("重答的那一次仍然没有可发的回答：%r" % ((_ans or _err2 or "")[:80]))
+                self.send_chunk(sid, "\n\n（重答的那一次也被拦下了。）")
         if err == "cancelled":
             if sess.pop("_break_hit", False):
                 self.send_chunk(sid, "\n\n（这一轮被【打断】消息中止，没有做完；打断的内容马上到，按它处理后再决定这轮的活怎么接着做）")
