@@ -2390,4 +2390,5 @@ docs\看门狗.md 的「它判什么」和「已知边界」同步更新。
 - 改法：`install.ps1` 的部署清单加上 `tools\orca_send.py` → `orca-env\orca_send.py`、`tools\orca_senders.py` → `orca-env\orca_senders.py`；装完自检多一项「发消息工具可用」（运行 `orca_send.py --help`）。仓库两份人设 `orca\bot-souls\worker.md`、`supervisor.md` 里的 `tools\orca_send.py` 改成完整路径 `D:\Tools\orca-env\orca_send.py`（人设不参与安装时的路径改写）。
 - 顺带改 `orca_send.py`：`--to bot:<名字>` 在对照表里找不到时，调用 `orca_senders.build()` 向 Orca 现要一份名单再找一次，不改对照表文件。
 - 验证：`install.ps1` 语法检查 0 错；按部署清单的写法把两个文件单独复制到临时目录并做路径改写，结果与预期一致；`orca_send.py` 用「对照表为空 + 不真正发送」的方式跑了一遍，确认会现取名单并找到对方的对话。**没有在这台电脑上整跑一次安装脚本**（会覆盖正在用的部署）。
-- 没有处理：`install_tasks.ps1` 登记的「新 bot 补人设」任务指向 `D:\Tools\tools\ensure_persona.py`，而安装清单里没有 `ensure_persona.py`，别人装完这个任务会找不到文件（本机这个任务直接指向仓库里的文件，不受影响）。
+- 补做（用户同意，提交 9e7a397）：安装清单加上 `tools\ensure_persona.py` → `tools\ensure_persona.py`。以前 `install_tasks.ps1` 登记的「新 bot 补人设」任务指向 `D:\Tools\tools\ensure_persona.py`，而安装清单里没有这个文件，别人装完这个任务会找不到文件（本机这个任务直接指向仓库里的文件，不受影响）。
+- 没有处理：安装清单把 `queue_dispatch.py` 放在 `D:\Tools\tools\`，发消息工具在 `D:\Tools\orca-env\`，而派活脚本只在自己所在的目录找 `orca_send.py`。本机两者都在 `orca-env`，不受影响；如果以后在本机重跑安装并重新登记计划任务，派活会找不到发消息工具。
