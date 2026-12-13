@@ -246,8 +246,10 @@ def _run(dry: bool) -> int:
             log("第 %s 条派给「%s」，但 Orca 里没有能对上的 bot，跳过" % (num, owner))
             continue
         if states.get(target) == "working":
-            log("第 %s 条：%s 正忙，下一轮再看" % (num, target))
-            continue
+            # 12-12 23:2x：working 只表示该会话还有一轮在跑，不等于收不了消息。
+            # 原来 here 直接 continue，导致「正忙」能连挂十几轮、队列静默停摆（#188/#189 连挂）。
+            # 改为照派：消息进对方 inbox，它这一轮结束后自己取；日志留痕便于追。
+            log("第 %s 条：%s 处于 working，照派（消息入队，等它这轮结束取）" % (num, target))
         kind = order_type(task)
         # 三格模板：任务和验收两栏里连「判据/验收」字样都没有，这张单就没法判定，记一笔提醒大脑补
         if "判据" not in task + note and "验收" not in task + note:
