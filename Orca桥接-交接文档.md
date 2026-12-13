@@ -2377,3 +2377,10 @@ docs\看门狗.md 的「它判什么」和「已知边界」同步更新。
 - 没覆盖的：千问桥、WorkBuddy 桥没有加这一项「盯着排队表里的打断」（它们有 80.16 的合并，没有 80.17 的自动打断）；这两个机器人收到的【打断】如果没带 `--now`，仍要等当前这一轮干完，并进下一轮处理。
 - 指纹：`doubao\doubao_acp.py` md5 FC995C833A59A0266521EEED66E9FB8E、2849 行、134989 字节；`doubao\tests\test_orca_queue.py` 随本次提交。
 
+80.18 千问桥、WorkBuddy 桥也加上「盯着排队表里的【打断】」（2026-12-13 中午）
+- 用户要求把 80.17 覆盖到另外两个桥。`qwenwork\qw_acp.py`、`workbuddy\wb_acp.py` 各加了同样的四点：`reply()` 没有请求编号时不发回执；并进下一轮的几条里带【加急】的排最前；每一轮跑着时每 2 秒读一次 Orca 排队表，发现被扣住的【打断】就记下它、停掉当前这一轮、单独跑一轮处理它（`_orca_break_watch`、`_orca_break_turn`）。
+- 和豆包桥的差别：这两个桥的闸门是整个应用共用一把（`self.turn_gate`），按停是 `_interrupt_running()`（不带会话号）；单独那一轮用 `_ask(q, False, emit, sess["cancelled"], None, sess)`。
+- 测试：语法检查通过；`tools\test_merge_owner.py` 对两个桥仍是 ALL PASS。另做了一次不连应用的冒烟测试（用临时排队表和假的 `_ask`）：两个桥都是「正在跑的那一轮被打断、打断马上单独跑一轮、之后 Orca 送来不再跑、没有发出没有编号的回执」。**没有在真的千问 / WorkBuddy 上实测**。
+- 部署：已复制到 `D:\Tools\qw-office\qw_acp.py`（md5 F0A14D5C3478994A2909BCB232AA35B0、2294 行、111156 字节）和 `D:\Tools\wb-agent\wb_acp.py`（md5 BA522A058C9C8A92EE5D6254CF82DE7B、2304 行、104095 字节），旧版留了 `.bak-deploy-<时间>` 备份。这两个桥当时没有在跑，下次启动就是新代码。
+- 至此三个桥都有：排队消息并进一轮（80.16）、取消的不并、被扣住的【打断】自动处理（80.17 / 80.18）。
+
