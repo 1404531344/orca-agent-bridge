@@ -258,6 +258,8 @@ def _orca_queue_waiting(agent_id, skip_text):
             continue                                   # 前面某一轮已经并过，不再并第二次
         seen.add(_t)
         out.append((_pos, text))
+    # 带【加急】的排在最前面，其余按排队先后
+    out.sort(key=lambda x: (0 if _urgent_kind(x[1]) == "rush" else 1, x[0] or 0))
     return out
 
 
@@ -1479,6 +1481,8 @@ class LocalAcp:
         self.send({"jsonrpc": "2.0", "method": method, "params": params})
 
     def reply(self, rid, result=None, error=None):
+        if rid is None:
+            return          # 不是 Orca 发来的请求（桥自己发起的那一轮）：没有可回执的对象
         if error is not None:
             self.send({"jsonrpc": "2.0", "id": rid, "error": error})
         else:
@@ -1648,6 +1652,59 @@ class LocalAcp:
             question = ("【打断】你正在做的那一轮已经被停下，没有做完。先按下面这条纠正处理，"
                         "再决定原来的活接着做、重做或作废。\n\n" + question)
         return question, merged
+
+    def _orca_break_watch(self, sid, sess, emit, stop):
+        """这一轮跑着的时候每 2 秒看一眼 Orca 的排队表（做法和豆包桥相同）。
+
+        发消息的机器人如果没带「立刻送达」，【打断】会被 Orca 扣到这一轮干完才送，等于没打断。
+        这里一发现就按打断办：记下它（之后 Orca 送来时只补回执）、停掉正在跑的这一轮、单独跑一轮处理它。
+        """
+        agent = _orca_agent_id()
+        if not agent:
+            return
+        while not stop.wait(2.0):
+            try:
+                hit = [t for _p, t in _orca_queue_waiting(agent, "") if _urgent_kind(t) == "break"]
+                if not hit:
+                    continue
+                text = hit[0]
+                log("发现一条【打断】还扣在 Orca 的排队表里（发的时候没带立刻送达）：现在就停掉正在跑的这一轮，直接处理它")
+                _orca_merged_mark([text])
+                if self._interrupt_running():
+                    threading.Thread(target=self._orca_break_turn, args=(sid, sess, emit, text),
+                                     daemon=True).start()
+                return
+            except Exception as e:
+                log("盯 Orca 排队表里的【打断】出错，不再盯：%r" % (e,))
+                return
+
+    def _orca_break_turn(self, sid, sess, emit, text):
+        """排队表里的【打断】：等被打断的那一轮退出后，单独跑一轮处理它。"""
+        self.turn_gate.acquire(_PRIO["break"])
+        sess["cancelled"].clear()          # 上一轮是被按停的，停止位还留着；这一轮是新的
+        wl = WindowLock()
+        got = wl.acquire(poll=0.25)
+        self.active += 1
+        try:
+            q = ("【打断】你正在做的那一轮已经被停下，没有做完。先按下面这条纠正处理，"
+                 "再决定原来的活接着做、重做还是作废。\n\n" + text)
+            if REPLY_RULE and REPLY_RULE_TEXT not in q:
+                q = q + REPLY_RULE_TEXT
+            _n = _label_sender(text) or ""
+            if _n:
+                emit("（来自：%s）\n" % _n)
+            log("处理排队表里的【打断】，单独跑一轮（%d 字）" % len(q))
+            try:
+                self._ask(q, False, emit, sess["cancelled"], None, sess)
+            except Exception as e:
+                log("处理排队表里的【打断】出错：%r" % (e,))
+                reset_cdp()
+                emit("（没回话：%s）" % (e,))
+        finally:
+            self.active -= 1
+            if got:
+                wl.release()
+            self.turn_gate.release()
 
     def _take_senders(self, sid, rid, merged):
         """取出这一轮（连同并进来的那几条）各自的发件人，名字去重、按先后排。"""
@@ -1835,6 +1892,11 @@ class LocalAcp:
                 return
             self.active += 1
             self.running[sid] = first
+            # 这一轮跑着的时候，盯着 Orca 的排队表：有没有【打断】被扣在里面（发的人没带立刻送达）
+            _watch = threading.Event() if _kind == "user" else None
+            if _watch is not None:
+                threading.Thread(target=self._orca_break_watch, args=(sid, sess, emit, _watch),
+                                 daemon=True).start()
             try:
                 try:
                     self.sync_model(sid)
@@ -1848,6 +1910,8 @@ class LocalAcp:
                     emit("（千问办公 没回话：%s）" % (e,))
                     self.reply(rid, {"stopReason": "end_turn"})
             finally:
+                if _watch is not None:
+                    _watch.set()
                 self.active -= 1
                 self.running.pop(sid, None)
                 if got:
