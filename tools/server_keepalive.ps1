@@ -69,6 +69,23 @@ function Alert($m) {
     L ('[ALERT] ' + $m)
 }
 
+function Invoke-ReverseGuard {
+    # #207：USB 重枚举会清空 adb reverse 表，设备上 127.0.0.1:8770 立刻被拒、客户端卡 loading。
+    # 每轮先让 reverse_guard.py 保证 tcp:8770 在位（设备离线它自己只记一行、不重试）。
+    # 本函数只调外部只读工具：不动 8770 进程、不碰 server.py；成功不写日志，避免每分钟刷屏。
+    $guard = 'D:\Tools\orca-env\reverse_guard.py'
+    if (-not (Test-Path -LiteralPath $guard)) { return }
+    $exe = $Python
+    $cand = Join-Path (Split-Path -Parent $Python) 'python.exe'
+    if (Test-Path -LiteralPath $cand) { $exe = $cand }
+    try {
+        $out = & $exe $guard --once --quiet 2>&1
+        if ($LASTEXITCODE -ne 0) { L ('REVERSE-GUARD exit={0} out={1}' -f $LASTEXITCODE, (($out | Select-Object -First 3) -join ' ')) }
+    } catch {
+        L ('REVERSE-GUARD failed: ' + $_.Exception.Message)
+    }
+}
+
 function Test-Listen {
     try { return @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop).Count -gt 0 }
     catch { return $false }
@@ -223,6 +240,9 @@ function Invoke-Probe {
 }
 
 # ------------------------------- 入口 -------------------------------
+# #207：先补 reverse，再判 paused —— pause 只停「服务端看护」，不该让客户端连不回来
+Invoke-ReverseGuard
+
 if (Test-Path -LiteralPath $pauseFlag) { L 'PAUSED paused-server flag present, skip'; exit 0 }
 
 if ($LoopSeconds -le 0 -or $LoopSeconds -le $ProbeEverySec) {
