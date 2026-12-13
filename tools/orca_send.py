@@ -269,6 +269,10 @@ def main() -> int:
                         _names = json.load(_fh)
                     _want = _to[4:].strip().lower()
                     _hit = [s for s, n in _names.items() if str(n).strip().lower() == _want]
+                    if not _hit:
+                        # 对照表可能是旧的（新建、改名机器人后没人重跑）：向 Orca 现要一份再找一次，不改对照表文件
+                        import orca_senders as _os
+                        _hit = [s for s, n in (_os.build() or {}).items() if str(n).strip().lower() == _want]
                     if len(_hit) == 1:
                         _target = "orca_session_id:" + _hit[0]
                 except Exception as _e:

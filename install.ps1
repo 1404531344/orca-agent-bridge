@@ -271,6 +271,9 @@ $layout = @(
     @{ src = 'tools\bridge_doctor.ps1';     dst = 'tools\bridge_doctor.ps1' }
     @{ src = 'tools\install_tasks.ps1';     dst = 'tools\install_tasks.ps1' }
     @{ src = 'tools\deploy_check.ps1';    dst = 'tools\deploy_check.ps1' }
+    # 机器人之间发消息的工具（加急、打断靠它立刻送达）和「会话编号 → 机器人名字」对照表脚本
+    @{ src = 'tools\orca_send.py';        dst = 'orca-env\orca_send.py' }
+    @{ src = 'tools\orca_senders.py';     dst = 'orca-env\orca_senders.py' }
 @{ src = 'tools\queue_dispatch.py';    dst = 'tools\queue_dispatch.py' }
 )
 
@@ -546,6 +549,14 @@ if (-not $DryRun) {
             $all = @(& $Python $pair.p --version 2>&1); $rc = $LASTEXITCODE
             $v = $all | Select-Object -First 1
             if ($rc -eq 0) { Ok "$($pair.n) 可用（$v）" } else { Bad "$($pair.n) 启动失败: $v" }
+        }
+        # 发消息工具：装完就该在，机器人给别的机器人发消息要用它
+        $sendPy = Join-Path $DeployRoot 'orca-env\orca_send.py'
+        if (Test-Path -LiteralPath $sendPy) {
+            $all = @(& $Python $sendPy --help 2>&1); $rc = $LASTEXITCODE
+            if ($rc -eq 0) { Ok "发消息工具可用（$sendPy）" } else { Bad "发消息工具启动失败: $($all | Select-Object -Last 1)" }
+        } else {
+            Bad "缺少发消息工具：$sendPy（重跑安装即可补上）"
         }
     }
 }

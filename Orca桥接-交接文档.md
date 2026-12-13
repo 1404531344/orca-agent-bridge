@@ -2384,3 +2384,10 @@ docs\看门狗.md 的「它判什么」和「已知边界」同步更新。
 - 部署：已复制到 `D:\Tools\qw-office\qw_acp.py`（md5 F0A14D5C3478994A2909BCB232AA35B0、2294 行、111156 字节）和 `D:\Tools\wb-agent\wb_acp.py`（md5 BA522A058C9C8A92EE5D6254CF82DE7B、2304 行、104095 字节），旧版留了 `.bak-deploy-<时间>` 备份。这两个桥当时没有在跑，下次启动就是新代码。
 - 至此三个桥都有：排队消息并进一轮（80.16）、取消的不并、被扣住的【打断】自动处理（80.17 / 80.18）。
 
+
+80.19 安装脚本自动部署发消息工具（2026-12-13）
+- 起因：用户问 `tools/orca_send.py` 在不在 GitHub 仓库里（在），以及别人装完是不是就有（以前没有：`install.ps1` 的部署清单里没有它）。
+- 改法：`install.ps1` 的部署清单加上 `tools\orca_send.py` → `orca-env\orca_send.py`、`tools\orca_senders.py` → `orca-env\orca_senders.py`；装完自检多一项「发消息工具可用」（运行 `orca_send.py --help`）。仓库两份人设 `orca\bot-souls\worker.md`、`supervisor.md` 里的 `tools\orca_send.py` 改成完整路径 `D:\Tools\orca-env\orca_send.py`（人设不参与安装时的路径改写）。
+- 顺带改 `orca_send.py`：`--to bot:<名字>` 在对照表里找不到时，调用 `orca_senders.build()` 向 Orca 现要一份名单再找一次，不改对照表文件。
+- 验证：`install.ps1` 语法检查 0 错；按部署清单的写法把两个文件单独复制到临时目录并做路径改写，结果与预期一致；`orca_send.py` 用「对照表为空 + 不真正发送」的方式跑了一遍，确认会现取名单并找到对方的对话。**没有在这台电脑上整跑一次安装脚本**（会覆盖正在用的部署）。
+- 没有处理：`install_tasks.ps1` 登记的「新 bot 补人设」任务指向 `D:\Tools\tools\ensure_persona.py`，而安装清单里没有 `ensure_persona.py`，别人装完这个任务会找不到文件（本机这个任务直接指向仓库里的文件，不受影响）。
