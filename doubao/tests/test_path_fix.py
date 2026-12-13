@@ -21,6 +21,11 @@ for p in (exists, dot_png):
     with open(p, "w", encoding="utf-8") as fh:
         fh.write("x")
 missing = os.path.join(tmp, "不存在文件xyz.py")
+rel_dir = os.path.join(tmp, "reports", "验-271")
+os.makedirs(rel_dir)
+rel_file = os.path.join(rel_dir, "报告.md")
+with open(rel_file, "w", encoding="utf-8") as fh:
+    fh.write("x")
 fails = 0
 
 
@@ -34,6 +39,8 @@ def ok(name, got, want):
 
 
 fix = mod._fix_paths
+_path_dirs = mod._path_dirs
+_out_pieces = mod._out_pieces
 ok("没有路径的文字原样不动", fix("今天做完了，没有别的。"), "今天做完了，没有别的。")
 ok("存在的路径，前后有空格：不变", fix("T1 空格 %s 结束" % exists), "T1 空格 %s 结束" % exists)
 ok("存在的路径，紧挨着别的字：前后补空格",
@@ -50,6 +57,19 @@ ok("不存在的路径，补了也不存在：不改",
    "补了也没有 %s" % os.path.join(tmp, "abc.tmp\\x\\y.png").replace("abc\\.tmp", "abc.tmp"))
 ok("一段里有两条路径", fix("甲 %s 乙 %s 丙" % (exists, missing)),
    "甲 %s 乙 %s 丙" % (exists, missing))
+ok("不带盘符的路径：在这一轮消息里的目录下找得到，写成完整路径",
+   fix("报告在 reports\\验-271\\报告.md 里", _path_dirs("工作目录 %s 不用管" % exists)),
+   "报告在 %s 里" % rel_file)
+ok("不带盘符的路径（斜杠写法）：在工作目录下找得到，写成完整路径",
+   fix("报告在 reports/验-271/报告.md 里", [tmp]), "报告在 %s 里" % rel_file)
+ok("不带盘符的路径：哪都找不到，不改",
+   fix("报告在 nothere\\报告.md 里", [tmp]), "报告在 nothere\\报告.md 里")
+ok("日期、比例这类不是文件的写法：不改",
+   fix("12/13 完成，比例 3/5。", [tmp]), "12/13 完成，比例 3/5。")
+ok("分段：不在路径中间断开",
+   list(_out_pieces("甲" * 398 + " D:\\a\\b.py 乙")),
+   ["甲" * 398 + " ", "D:\\a\\b.py 乙"])
+ok("分段：没有空格的长串按固定长度切", len(list(_out_pieces("甲" * 900))), 3)
 os.environ["DOUBAO_PATH_FIX"] = "0"
 ok("设了 DOUBAO_PATH_FIX=0：不改", fix("T2 紧挨：%s）" % exists), "T2 紧挨：%s）" % exists)
 del os.environ["DOUBAO_PATH_FIX"]

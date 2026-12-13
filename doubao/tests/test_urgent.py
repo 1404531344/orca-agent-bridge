@@ -340,6 +340,9 @@ def test_sender():
         print(("  PASS  " if ok else "  FAIL  ") + name)
     said = "该内容涉嫌违反豆包使用规范，若有误判，请长按本条消息后点击“反馈与举报”进行反馈。"
     for name, ans, want in (("只有审核提示的那句算被拦", said, True),
+                            ("审核提示被截成两段、顺序乱了也算被拦",
+                             "该内容涉嫌违反，若有误判，请长按本条消息后点击“反馈与举报”进行反馈。豆包使用规范，"
+                             "若有误判，请长按本条消息后点击“反馈与举报”进行反馈。", True),
                             ("正常回答里提到这句不算被拦", "这句话的意思是：该内容涉嫌违反豆包使用规范。", False),
                             ("正常回答不算被拦", "#210 已结单。", False),
                             ("空回答不算被拦", "", False)):
@@ -350,6 +353,23 @@ def test_sender():
     ok = note.startswith("（来自：豆包分身）") and "#210 给你，关单。" in note and "没有处理" in note and "重新发一遍" in note
     bad += 0 if ok else 1
     print(("  PASS  " if ok else "  FAIL  ") + "通知里写明来自谁、被拦的那一条、要重新发")
+    for name, q, want in (("收到的整条只有审核提示（带发件人）", "（来自：豆包）\n" + said, "only"),
+                          ("收到的消息里审核提示后面还有正文", "（来自：豆包）\n" + said + "#211 已交付。", "part"),
+                          ("正常消息", "#211 已交付。", "")):
+        got = ""
+        if acp._has_review_text(q):
+            got = "part" if acp.re.search(r"\w", acp._rest_after_review(q)) else "only"
+        ok = got == want
+        bad += 0 if ok else 1
+        print(("  PASS  " if ok else "  FAIL  ") + name)
+    only_note = acp._review_notice_text("豆包分身", said, said, "only")
+    ok = only_note.startswith("（来自：豆包分身）") and "没有收到正文" in only_note and "报告给主人" in only_note
+    bad += 0 if ok else 1
+    print(("  PASS  " if ok else "  FAIL  ") + "「整条只有审核提示」的通知写明没收到正文")
+    part_note = acp._review_notice_text("豆包分身", said, "#211 已交付。", "part")
+    ok = "#211 已交付。" in part_note and "只收到了一部分" in part_note
+    bad += 0 if ok else 1
+    print(("  PASS  " if ok else "  FAIL  ") + "「混着审核提示」的通知写明只收到一部分和那一条的开头")
     names = {"aaaa-1": "豆包", "bbbb-2": "豆包test"}
     old_map = acp._load_sender_map
     acp._load_sender_map = lambda: names

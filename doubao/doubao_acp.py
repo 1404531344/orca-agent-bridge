@@ -247,16 +247,37 @@ _MERGE_NOTE = "（干活时又收到 %d 条消息，已并进这一轮一起处�
 # 反斜杠，在豆包窗口里会被当成排版符号吃掉，路径就错了。
 # 这里做两件事：①路径按原样找不到时，在点开头的文件夹前补一个反斜杠再看，补了以后确实存在
 # 才改用补好的；②路径前后各留一个空格。其它文字原样不动。想关掉：设环境变量 DOUBAO_PATH_FIX=0。
-_WIN_PATH = re.compile(r"[A-Za-z]:\\[^\s\"'`<>|，。；、）]*")
+# ---- 12-13：回答里的文件路径让 Orca 显示成可以点击的链接 ------------------------------------
+# 在 Orca 里实测（让豆包test 回显七种写法）：只有机器人的回答会自动变成链接；路径在磁盘上
+# 存在、并且前后是空格，才会变成链接。另外，路径里点开头的文件夹（.tmp、.orca）前面的那个
+# 反斜杠，在豆包窗口里会被当成排版符号吃掉，路径就错了。
+# 这里做三件事：①路径按原样找不到时，在点开头的文件夹前补一个反斜杠再看，补了以后确实存在
+# 才改用补好的；②路径前后各留一个空格；③不带盘符的路径（如 reports\x.md）在「同一段文字里
+# 出现过的目录、这一轮消息里出现过的目录、会话的工作目录」下面找得到同一个文件时，写成
+# 带盘符的完整路径。其它文字原样不动。想关掉：设环境变量 DOUBAO_PATH_FIX=0。
+_WIN_PATH = r"[A-Za-z]:\\[^\s\"'`<>|，。；、）]*"
 _PATH_TAIL = '）」』，。；：、！？)]};,.:!'
 _PUNCT = r'!"#$%&\'()*+,\-./:;<=>?@\[\]^_`{|}~'
+# 不带盘符的路径：至少有一层目录；前一个字符不能是字母、数字、点、斜杠（网址、日期不算）
+_REL_PATH = r"(?<![\w.:/\\~-）」』，。；：、])[\w\-]+(?:[\\/][\w.\-]+)+"
+_ANY_PATH = re.compile("(%s)|(%s)" % (_WIN_PATH, _REL_PATH))
+_REL_FILE = re.compile(r"\.[A-Za-z0-9]{1,8}$")      # 最后一部分要像文件名（带扩展名）
+_path_seen = {}           # 路径 -> (查过的时刻, 在不在)：同一个路径 60 秒内不重复查盘
 
 
 def _path_exists(path):
     if not path or path.startswith("\\\\"):
         return False
     try:
-        return os.path.exists(path)
+        now = time.time()
+        hit = _path_seen.get(path)
+        if hit and now - hit[0] < 60:
+            return hit[1]
+        yes = os.path.exists(path)
+        if len(_path_seen) > 5000:
+            _path_seen.clear()
+        _path_seen[path] = (now, yes)
+        return yes
     except Exception:
         return False
 
@@ -266,18 +287,49 @@ def _md_path(path):
     return re.sub(r'\\(?=[%s])' % _PUNCT, r'\\\\', path)
 
 
-def _fix_paths(text):
-    """把一段回答文字里能找到的文件路径整理成 Orca 认得的写法。"""
-    if not text or (":" not in text and "\\" not in text):
+def _path_dirs(*texts):
+    """这些文字里出现过的目录（写的是文件就算它所在的目录），按出现先后。只收磁盘上存在的。"""
+    dirs = []
+    for t in texts:
+        if not t:
+            continue
+        for m in re.finditer(_WIN_PATH, t):
+            p = re.sub(r'\\\\(?=[%s])' % _PUNCT, r'\\', m.group())
+            d = p if os.path.isdir(p) else os.path.dirname(p)
+            if d and os.path.isdir(d) and d.lower() not in [x.lower() for x in dirs]:
+                dirs.append(d)
+    return dirs
+
+
+def _fix_paths(text, bases=()):
+    """把一段回答文字里能找到的文件路径整理成 Orca 认得的写法。bases：不带盘符的路径可能相对的目录。"""
+    if not text or (":" not in text and "\\" not in text and "/" not in text):
         return text
     if os.environ.get("DOUBAO_PATH_FIX") == "0":
         return text
+    dirs = _path_dirs(text)
+    for b in bases:
+        if b and b.lower() not in [x.lower() for x in dirs]:
+            dirs.append(b)
     out, pos, last = [], 0, ""
-    for m in _WIN_PATH.finditer(text):
+    for m in _ANY_PATH.finditer(text):
         whole = m.group()
         core = whole.rstrip(_PATH_TAIL)
         tail = whole[len(core):]
-        if not _path_exists(core):
+        if m.group(1) is None:
+            # 不带盘符的路径：在这些目录下面找得到同一个文件，才写成完整路径
+            if not dirs or not _REL_FILE.search(core):
+                continue
+            hit = ""
+            for d in dirs:
+                cand = os.path.normpath(os.path.join(d, core))
+                if _path_exists(cand):
+                    hit = cand
+                    break
+            if not hit:
+                continue
+            core = hit
+        elif not _path_exists(core):
             fixed = re.sub(r'(?<!\\)\.(?=[^\\]*\\)', r'\\.', core)
             if fixed == core or not _path_exists(fixed):
                 continue
@@ -301,6 +353,33 @@ def _fix_paths(text):
         return text
     out.append(text[pos:])
     return "".join(out)
+
+
+def _out_pieces(text, step=400):
+    """长回答分段发出：在空格或换行处断开，免得把一条路径切成两半。"""
+    i = 0
+    while i < len(text):
+        j = min(i + step, len(text))
+        if j < len(text):
+            k = max(text.rfind(" ", i + step // 2, j), text.rfind("\n", i + step // 2, j))
+            if k > i:
+                j = k + 1
+        yield text[i:j]
+        i = j
+
+
+def _hold_from(text):
+    """流式发送时，最后一个还没写完的词先不发：路径可能正写到一半，切开就没法整条处理。"""
+    m = None
+    for m in re.finditer(r"\S+", text):
+        pass
+    if m is None:
+        return len(text)
+    word = m.group()
+    if "\\" in word or "/" in word or "://" in word or re.fullmatch(r"[A-Za-z]:", word):
+        return m.start()
+    return len(text)
+
 
 
 def _hold_from(text):
@@ -506,20 +585,59 @@ _REVIEW_BLOCK_RE = re.compile(r"^该内容涉嫌违反.{0,8}使用规范")
 _REVIEW_BLOCK_NOTE = ("\n\n（这一轮没有办成：豆包自己的内容审核把这条消息拦下了，没有执行任何内容，"
                       "要办的事也没有开始。不要把它当成已经处理过。）")
 _REVIEW_NOTICE_MARK = "内容审核把它拦下了"
+# 收到的消息本身带着审核提示：发消息的一方要发的正文被它那边的内容审核换掉了一部分
+_REVIEW_IN_ONLY_NOTE = ("\n\n（这一条没有正文：发消息的一方的豆包内容审核把它要发的内容换成了那句提示，所以这里什么都没收到。这一条没有处理，不用等回答。）")
+_REVIEW_IN_PART_NOTE = ("\n\n（提醒：这一轮收到的消息里混着豆包内容审核的那句提示，说明发消息的一方要发的正文有一部分没有送达。上面回答里涉及缺失部分的内容不要直接当成事实。）")
+_REVIEW_IN_PART_Q = ("\n\n（注意：上面这条消息里出现了「该内容涉嫌违反豆包使用规范…」那句提示，那是发消息的一方被它那边的内容审核替换掉的部分，不是任务内容。缺失的部分不要猜、不要当成已经收到；收到的那部分照常处理，并在回答里说明哪一部分没有收到。）")
 _review_notice_at = {}          # 对方名字 -> 最近发通知的时刻；同一个对方 10 分钟内最多 3 条，免得来回通知
 _REVIEW_NOTICE_MAX = 3
 
 
+def _has_review_text(text):
+    """文字里有没有豆包内容审核的那句提示（整句，或者被截开后的碎片）。"""
+    t = text or ""
+    return "该内容涉嫌违反" in t or ("若有误判" in t and "反馈与举报" in t)
+
+
+_REVIEW_FRAGS = ("该内容涉嫌违反", "请长按本条消息后点击", "反馈与举报", "若有误判", "进行反馈",
+                "豆包使用规范", "使用规范")
+_REVIEW_LABEL_RE = re.compile(r"[（(]来自[:：][^）)\n]{0,40}[）)]")
+
+
+def _rest_after_review(text):
+    """把「来自谁」和内容审核提示的碎片去掉以后剩下的字。"""
+    t = _REVIEW_LABEL_RE.sub("", text or "")
+    for f in sorted(_REVIEW_FRAGS, key=len, reverse=True):
+        t = t.replace(f, "")
+    return re.sub(r"[\s“”\"'‘’。，,、；;：:！!（）()]+", "", t)
+
+
 def _is_review_block(answer):
-    """豆包的回答是不是只有内容审核的那句提示。纯函数，有测试覆盖（tests/test_urgent.py）。"""
+    """豆包的回答是不是只有内容审核的那句提示（提示被截成几段、顺序错乱的也算）。
+    纯函数，有测试覆盖（tests/test_urgent.py）。"""
     t = (answer or "").strip()
-    return bool(t) and len(t) <= 200 and bool(_REVIEW_BLOCK_RE.search(t))
+    if not t or len(t) > 400 or not _has_review_text(t):
+        return False
+    return not re.search(r"\w", _rest_after_review(t))
 
 
-def _review_notice_text(me, raw, question):
-    """发给「发消息的那个机器人」的通知正文。第一行写明来自谁（和机器人直发的规矩一样）。"""
+def _review_notice_text(me, raw, question, kind="block"):
+    """发给「发消息的那个机器人」的通知正文。第一行写明来自谁（和机器人直发的规矩一样）。
+    kind：block＝这一轮的回答被审核拦下；only＝收到的整条消息只有审核提示；part＝收到的消息里混着审核提示。"""
     head = re.sub(r"\s+", " ", question or "").strip()[:80] or "（空）"
     said = re.sub(r"\s+", " ", raw or "").strip() or "（没有取到）"
+    if kind == "only":
+        return ("（来自：%s）\n"
+                "你发来的这一条我没有收到正文：整条消息只有豆包内容审核的那句提示（「该内容涉嫌违反豆包使用规范…」），"
+                "说明你要发的内容在发出来之前就被换成了这句提示。这一条没有处理，不要当成已经发过。\n"
+                "要办的事还需要办的话，请重新发一遍；重发后还是这样，就不要再重复发了，把这件事报告给主人。\n" % me)
+    if kind == "part":
+        return ("（来自：%s）\n"
+                "你发来的这一条我只收到了一部分：正文里混着豆包内容审核的那句提示（「该内容涉嫌违反豆包使用规范…」），"
+                "说明你要发的内容有一部分在发出来之前被换成了这句提示，没有送达。缺的那部分我没有看到，不要当成我已经知道。\n"
+                "收到的那一条的开头：%s\n"
+                "缺的部分需要我知道的，请重新发一遍；重发后还是这样，就不要再重复发了，把这件事报告给主人。\n"
+                % (me, head))
     return ("（来自：%s）\n"
             "你发来的这一条我没有处理：豆包的内容审核把它拦下了，这一轮没有执行任何内容，不要当成已经办过。\n"
             "被拦的那一条的开头：%s\n"
@@ -540,7 +658,7 @@ def _own_name():
     return _load_sender_map().get(me, "")
 
 
-def _notify_review_block(name, question, raw):
+def _notify_review_block(name, question, raw, kind="block"):
     """告诉发消息的机器人「你那一条被豆包的内容审核拦下了，没有处理」。
     用本桥自己的会话身份发。发不出去只记日志，不影响这一轮。"""
     now = time.time()
@@ -557,7 +675,7 @@ def _notify_review_block(name, question, raw):
         os.environ.get("LOCALAPPDATA") or "", "Programs", "orca", "resources", "bin", "orca.exe")
     env = dict(os.environ)
     env.pop("ELECTRON_RUN_AS_NODE", None)
-    argv = [orca, "agent", "send", "orca_session_id:" + to, _review_notice_text(me, raw, question)]
+    argv = [orca, "agent", "send", "orca_session_id:" + to, _review_notice_text(me, raw, question, kind)]
     try:
         r = subprocess.run(argv, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
                            timeout=60, creationflags=NO_WIN)
@@ -2523,6 +2641,12 @@ class AcpServer:
             if _watch is not None:
                 threading.Thread(target=self._orca_break_watch, args=(sid, sess, _watch), daemon=True).start()
             sess["_merged_ack"] = list(merged)      # 并进来的那几条，这一轮答完就先替它们回执
+            _review_in = ""
+            if _has_review_text(q) and _REVIEW_NOTICE_MARK not in q:
+                if not re.search(r"\w", _rest_after_review(q.replace(REPLY_RULE_TEXT, ""))):
+                    _review_in = "only"         # 整条只有审核提示：没有正文可处理
+                else:
+                    _review_in = "part"         # 正文里混着审核提示：缺了一部分
             self.active += 1
             # 回答最前面先写这一轮回的是谁发来的消息（并进来的那几条的发件人也列上）
             from_ = []
@@ -2534,7 +2658,20 @@ class AcpServer:
             if from_:
                 self.send_chunk(sid, "（来自：%s）\n" % "、".join(from_))
             try:
-                self._run_prompt_turn(rid, sid, sess, q, first)
+                if _review_in == "only":
+                    log("收到的这条消息只有豆包内容审核的提示，没有正文，不叫醒豆包：%r" % q.strip()[:60])
+                    self.send_chunk(sid, _REVIEW_IN_ONLY_NOTE)
+                    for _n in [n for n in from_ if n and n != "你"]:
+                        threading.Thread(target=_notify_review_block, args=(_n, q, q, "only"), daemon=True).start()
+                    self.reply(rid, {"stopReason": "end_turn"})
+                    self._ack_merged(sess)
+                elif _review_in == "part":
+                    log("收到的消息里混着豆包内容审核的提示，正文不完整：%r" % q.strip()[:60])
+                    sess["_review_in_part"] = True
+                    self.send_chunk(sid, _REVIEW_IN_PART_NOTE)
+                    self._run_prompt_turn(rid, sid, sess, q + _REVIEW_IN_PART_Q, first)
+                else:
+                    self._run_prompt_turn(rid, sid, sess, q, first)
             finally:
                 if _watch is not None:
                     _watch.set()
@@ -2734,6 +2871,7 @@ class AcpServer:
         sent = {}          # round -> 已经原样发给 Orca 的那段前缀
         first_round = {"v": True}
 
+        _dirs = _path_dirs(question, sess.get("cwd"))     # 不带盘符的路径可能相对的目录
         def push(rnd, text, final=False):
             """把「当前轮的全文」按前缀增量发出去。
 
@@ -2766,12 +2904,12 @@ class AcpServer:
                     _i += 1
                 delta = text[_i:]
                 if delta:
-                    self.send_chunk(sid, _fix_paths(delta))
+                    self.send_chunk(sid, _fix_paths(delta, _dirs))
                     sent[rnd] = text
                 return
             delta = text[len(prev):]
             if delta and not sess["cancelled"].is_set():
-                self.send_chunk(sid, _fix_paths(delta))
+                self.send_chunk(sid, _fix_paths(delta, _dirs))
                 sent[rnd] = text
 
         def on_event(ev):
@@ -2870,23 +3008,28 @@ class AcpServer:
         if answer.startswith(prev) and len(answer) > len(prev):
             self.send_chunk(sid, _fix_paths(answer[len(prev):]))
         elif not any(sent.values()):
-            for i in range(0, len(answer), 400):
+            for _piece in _out_pieces(answer):
                 if sess["cancelled"].is_set():
                     break
-                self.send_chunk(sid, _fix_paths(answer[i:i + 400]))
+                self.send_chunk(sid, _fix_paths(_piece, _dirs))
                 time.sleep(0.02)
         # 豆包自己的内容审核把这一轮拦下了：回答后面写明没有办成；是别的机器人发来的，再通知它重发
         blocked = _is_review_block(answer)
+        _rv_part = (not blocked) and bool(sess.get("_review_in_part"))
+        _rv_kind = "block" if blocked else ("part" if _rv_part else "")
         if blocked:
             log("这一轮被豆包的内容审核拦下，回答只有那句提示：%r" % answer.strip()[:60])
             self.send_chunk(sid, _REVIEW_BLOCK_NOTE)
+        elif _rv_part:
+            self.send_chunk(sid, _REVIEW_IN_PART_NOTE)
             others = [n for n in (sess.get("_from_names") or []) if n and n != "你"]
-            if others and _REVIEW_NOTICE_MARK not in (q or ""):
+            if _rv_kind and others and _REVIEW_NOTICE_MARK not in (q or ""):
                 for _n in others:
-                    threading.Thread(target=_notify_review_block, args=(_n, q, answer), daemon=True).start()
-            elif others:
+                    threading.Thread(target=_notify_review_block, args=(_n, q, answer, _rv_kind), daemon=True).start()
+            elif _rv_kind and others:
                 log("这一条本身就是「被内容审核拦下」的通知，不再回通知，免得来回发")
         sess.pop("_from_names", None)
+        sess.pop("_review_in_part", None)
         try:
             _bump_bot_chat(sess.get("_bot_key"), sess.get("chat_id"), sess.get("cwd") or "")
         except Exception as e:
