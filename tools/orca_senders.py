@@ -76,7 +76,10 @@ def build():
         if not sid:
             continue
         title = str(it.get("title") or "").strip()
-        name = title if title and title.lower() != "home" else str(it.get("workspace") or "").strip()
+        if title.lower() == "home":
+            # 标题是「Home」的，是已经删掉的机器人留下的空对话，不算机器人
+            continue
+        name = title or str(it.get("workspace") or "").strip()
         if name:
             # 同一个机器人有多个对话时，保留先有的名字；没有的才补上
             out.setdefault(sid, name)
