@@ -26,6 +26,10 @@ import doubao_acp as acp  # noqa: E402
 
 acp._run_dbmodel = lambda *a, **k: {"ok": False}      # 这个测试不碰豆包
 
+WITHDREW = []                                         # 桥让 Orca 从「已排队」里去掉的消息编号
+acp._orca_runtime_call = lambda method, params: (    # 测试不连 Orca：只记下桥想删哪几条
+    WITHDREW.append((method, params["messageId"], params["envelope"]["sessionId"])) or {"value": {"deleted": True}})
+
 AGENT = "11112222-3333-4444-5555-666677778888"
 T1 = "（来自：豆包）第一条：只回复甲"
 T2 = "（来自：豆包）第二条：只回复乙"
@@ -122,7 +126,13 @@ def test_round():
     _wait(lambda: any(o.get("id") == 4 and "result" in o for o in sent))
     time.sleep(0.3)
     stops = {o.get("id"): (o.get("result") or {}).get("stopReason") for o in sent if "result" in o}
+    _wait(lambda: len(WITHDREW) >= 2)
+    gone = {m for _method, m, _s in WITHDREW}
     checks = [
+        ("并进来的两条，当场让 Orca 从「已排队」里去掉", {"msg-40", "msg-41"} <= gone, repr(sorted(gone))),
+        ("主人取消的那条、这一轮自己的那条没有去删", not (gone & {"msg-39", "msg-42"}), repr(sorted(gone))),
+        ("只用了「删除排队消息」这一个动作，会话编号是这个机器人的",
+         all(m == "agentSession.queuedMessageDelete" and s == AGENT for m, _i, s in WITHDREW), repr(WITHDREW)),
         ("第一轮里把还排着的两条都并进来了", len(ran) >= 1 and "第二条" in ran[0] and "第三条" in ran[0],
          repr(ran[0][-120:] if ran else None)),
         ("主人取消的那条没有被并进来", bool(ran) and "取消" not in ran[0], ""),
@@ -168,7 +178,9 @@ def test_break_watch():
     _wait(lambda: any(o.get("id") == 3 and "result" in o for o in sent))
     time.sleep(0.3)
     stops = {o.get("id"): (o.get("result") or {}).get("stopReason") for o in sent if "result" in o}
+    _wait(lambda: any(m == "msg-51" for _method, m, _s in WITHDREW))
     checks = [
+        ("这条【打断】也让 Orca 从「已排队」里去掉", any(m == "msg-51" for _method, m, _s in WITHDREW), repr(WITHDREW)),
         ("正在跑的那一轮被打断（没有等它干完）", stops.get(2) == "cancelled", repr(stops)),
         ("打断的内容马上单独跑了一轮", len(ran) == 2 and "先停手" in ran[1] and "已经被停下" in ran[1],
          "实际 %d 轮 %r" % (len(ran), ran[1][:60] if len(ran) > 1 else None)),

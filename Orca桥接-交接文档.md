@@ -2393,3 +2393,26 @@ docs\看门狗.md 的「它判什么」和「已知边界」同步更新。
 - 补做（用户同意，提交 9e7a397）：安装清单加上 `tools\ensure_persona.py` → `tools\ensure_persona.py`。以前 `install_tasks.ps1` 登记的「新 bot 补人设」任务指向 `D:\Tools\tools\ensure_persona.py`，而安装清单里没有这个文件，别人装完这个任务会找不到文件（本机这个任务直接指向仓库里的文件，不受影响）。
 - 补做（用户同意）：`tools\queue_dispatch.py` 在自己所在目录找不到 `orca_send.py` 时，改为去隔壁的 `orca-env` 目录找，并把该目录加进模块搜索路径（`orca_senders` 也在那里）。按安装后的摆放（`tools\` 和 `orca-env\` 分开）与放在同一目录两种情况各导入一次，找到的位置都正确。只提交到仓库，**没有覆盖本机 `D:\Tools\orca-env\queue_dispatch.py`**。
 - 同步（用户同意）：本机 `D:\Tools\orca-env\queue_dispatch.py`（12-12 23:18 改）比仓库多一处改动——目标机器人处于 working 时「照派」（消息进它的收件箱，等这一轮结束再取），仓库里原来还是「正忙，下一轮再看」。已把这段原文抄进仓库；核对过除「去 `orca-env` 找发消息工具」那一段外，仓库这份与本机那份逐行相同。本机那份没有改动。
+
+80.20 处理过的排队消息从 Orca 的「已排队」里去掉（2026-12-13）
+- 起因：用户截图显示，机器人已经把排队的几条并进当前这一轮处理过了，Orca 的「已排队」里还挂着它们，要等这一轮干完、Orca 一条条送来、桥各回一句「已经并过」之后才消失。用户要求让处理完的不再挂着。给过三条路，用户选了「让桥调用 Orca 内部的删除排队消息」，先在豆包test 上试。
+- 做法（三个桥一致）：每一轮开始时读出 Orca 排队表里要并进来的几条时，把消息编号一起读出来；并进这一轮后，在后台线程里逐条让 Orca 把它从排队里去掉。被扣住的【打断】被桥发现并单独处理时，同样去掉。环境变量 `ORCA_QUEUE_WITHDRAW=0` 可以关掉这个动作。新函数：`_orca_runtime_call`、`_orca_queue_withdraw`、`_orca_withdraw`；`_orca_queue_waiting` 多了一个 `with_id` 参数（默认不变）。
+- Orca 内部通道（Orca 1.4.302，属于没有公开的接口，升级后可能变化）：
+  - 连接信息在 `%APPDATA%\orca\orca-runtime.json`：命名管道地址在 `transports` 里 `kind` 为 `named-pipe` 的那一项的 `endpoint`，令牌是 `authToken`。Orca 重启后管道名和令牌都会变，所以每次现读这个文件。
+  - 请求和回包都是一行一个 JSON。请求：`{"id","method","params","authToken"}`；回包：`{"id","ok","result"}` 或 `{"ok":false,"error":{...}}`。
+  - 删除排队消息：方法名 `agentSession.queuedMessageDelete`，参数 `{"messageId": 消息编号, "envelope": {"sessionId": 会话编号, "clientOperationId": "<13 位毫秒时间戳>-<32 位十六进制>", "expectedRuntimeFence": null, "payloadFingerprint": 校验值}}`。
+  - 校验值：把 `{"method":"agentSession.queuedMessageDelete","sessionId":会话编号,"fields":{"messageId":消息编号}}` 按键排序、用紧凑格式（逗号冒号后不带空格）转成 JSON，再算 sha256。其它写法会报「内容与声明的校验值不符」。
+  - 成功时回包里 `result.value.deleted` 为 true，排队表里这条的状态立刻变成 `withdrawn`（和主人在界面上取消后一样），正在跑的那一轮不受影响。
+  - WebSocket 那条路（`ws://127.0.0.1:6768`）没走通：发同样的消息，收到一个空串后连接被断开，应有额外的握手步骤，没有继续查。
+- 验证：
+  - 自动测试：`python doubao\tests\test_orca_queue.py` 新增 4 项检查（并进来的两条当场去掉；主人取消的那条和本轮自己的那条不去删；只用「删除排队消息」这一个动作且会话编号是本机器人的；被扣住的【打断】也去掉），全部通过。测试不连 Orca，桥发出的请求由测试里替身函数记下来。`python doubao\tests\test_urgent.py`、`tools\test_merge_owner.py` 对三个桥都是 ALL PASS；三个桥语法检查通过。
+  - 真机（豆包test）：第一次直接调内部通道，排着的一条消息删除成功，长任务继续在跑；之后停掉豆包test 的旧桥进程（当时空闲），Orca 用新代码重新启动，长任务期间排了两条消息，桥日志出现「并进这一轮的 2 条排队消息，已让 Orca 从「已排队」里去掉 2 条」，排队表里两条都是 `withdrawn`。**没有看 Orca 窗口确认界面上的变化**，依据是排队表的状态。
+  - 千问、WorkBuddy 桥只做了模拟测试，没有在真机上试。
+- 部署：
+  - 豆包桥：`python tools\deploy_doubao.py` 已更新主豆包、分身2、分身3 三份（各留 `.bak-deploy-20261213-140227` 备份）。仓库 `doubao\doubao_acp.py` md5 `C04D73756C9C5953E59011C88A619660`、2921 行、139117 字节，`D:\Tools\doubao-agent\doubao_acp.py` 与它相同。
+  - 千问桥：`D:\Tools\qw-office\qw_acp.py` md5 `76BFA8943684E13454427B176FE230A4`、2366 行、115284 字节。
+  - WorkBuddy 桥：`D:\Tools\wb-agent\wb_acp.py` md5 `11AC2E788C722A3F69942F09E012896E`、2376 行、108223 字节。
+  - 两个桥都是先留 `.bak-deploy-<时间>` 备份再覆盖，覆盖后与仓库文件逐字节相同。
+- 生效情况：豆包test 的桥已经是新代码。主豆包（进程 14744）和分身2（进程 17156）的桥进程还在跑旧代码，下次重启后才生效（分身2 的桥就是当前这个对话所在的进程，没有去动它）。千问、WorkBuddy 的桥当时没有在跑，下次启动就是新代码。
+- 顺带修了 README：12-13 那张表里「发消息工具要自己复制」这一行原来被拆成了两行，已并回一行。
+- 还没做的：没有在 Orca 窗口里看过去掉后的界面；没有在真机上试千问、WorkBuddy 桥；`install.ps1` 没有整跑过；用户最早的交接文档 docx 没有更新。
