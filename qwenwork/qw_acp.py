@@ -338,6 +338,74 @@ _REVIEW_IN_PART_Q = ("\n\n（注意：上面这条消息里出现了「该内容
                      "不要当成已经收到；收到的那部分照常处理，并在回答里说明哪一部分没有收到。）")
 
 
+_REVIEW_FRAGS = ("该内容涉嫌违反", "请长按本条消息后点击", "反馈与举报", "若有误判", "进行反馈",
+                "豆包使用规范", "使用规范")
+_REVIEW_LABEL_RE = re.compile(r"[（(]来自[:：][^）)\n]{0,40}[）)]")
+_REVIEW_IN_ONLY_NOTE = ("\n\n（这一条没有正文：发消息的一方的豆包内容审核把它要发的内容换成了那句提示，"
+                        "所以这里什么都没收到。这一条没有处理，不用等回答。）")
+
+
+def _rest_after_review(text):
+    """把「来自谁」和内容审核提示的碎片去掉以后剩下的字。"""
+    t = _REVIEW_LABEL_RE.sub("", text or "")
+    for f in sorted(_REVIEW_FRAGS, key=len, reverse=True):
+        t = t.replace(f, "")
+    return re.sub(r"[\s“”\"'‘’。，,、；;：:！!（）()]+", "", t)
+
+
+def _review_kind(question):
+    """收到的这条消息和内容审核提示的关系：""＝没关系；only＝整条只有提示；part＝混着提示。
+    只看最后一条【用户消息】后面的部分（前面可能带着常驻设定）。"""
+    if not _has_review_text(question) or _REVIEW_NOTICE_MARK in (question or ""):
+        return ""
+    body = (question or "").rsplit("【用户消息】", 1)[-1]
+    return "part" if re.search(r"\w", _rest_after_review(body)) else "only"
+
+
+def _notify_review(name, kind, question):
+    """告诉发消息的机器人：你发来的这一条只有（或混着）内容审核提示，正文没有完整送达。
+    用本桥自己的会话身份发。发不出去只记日志。"""
+    try:
+        names = _load_sender_map()
+        want = (name or "").strip()
+        hits = [k for k, v in names.items() if (v or "").strip() == want]
+        to = hits[0] if len(hits) == 1 else ""
+        me = names.get((os.environ.get("ORCA_AGENT_SESSION_ID") or "").replace("orca_session_id:", "").strip().lower()) or "对方"
+    except Exception:
+        to, me = "", "对方"
+    if not to:
+        log("内容审核提示：对照表里找不到「%s」对应的会话，没法通知它" % (name,))
+        return False
+    head = re.sub(r"\s+", " ", question or "").strip()[-120:] or "（空）"
+    if kind == "only":
+        text = ("（来自：%s）\n"
+                "你发来的这一条我没有收到正文：整条消息只有豆包内容审核的那句提示（「该内容涉嫌违反豆包使用规范…」），"
+                "说明你要发的内容在发出来之前就被换成了这句提示。这一条没有处理，不要当成已经发过。（这是自动通知，不是任务：你的内容被内容审核把它拦下了。）\n"
+                "要办的事还需要办的话，请重新发一遍；重发后还是这样，就不要再重复发了，把这件事报告给主人。\n" % me)
+    else:
+        text = ("（来自：%s）\n"
+                "你发来的这一条我只收到了一部分：正文里混着豆包内容审核的那句提示（「该内容涉嫌违反豆包使用规范…」），"
+                "说明你要发的内容有一部分在发出来之前被换成了这句提示，没有送达。缺的那部分我没有看到，不要当成我已经知道。（这是自动通知，不是任务：你的内容被内容审核把它拦下了。）\n"
+                "收到的那一条的结尾：%s\n"
+                "缺的部分需要我知道的，请重新发一遍；重发后还是这样，就不要再重复发了，把这件事报告给主人。\n"
+                % (me, head))
+    orca = os.environ.get("ORCA_CLI_COMMAND") or os.path.join(
+        os.environ.get("LOCALAPPDATA") or "", "Programs", "orca", "resources", "bin", "orca.exe")
+    env = dict(os.environ)
+    env.pop("ELECTRON_RUN_AS_NODE", None)
+    try:
+        r = subprocess.run([orca, "agent", "send", "orca_session_id:" + to, text], env=env, capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=60,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        log("内容审核提示：通知「%s」（%s）%s" % (name, kind, "" if r.returncode == 0
+                                            else "没发出去：%s" % (r.stderr or r.stdout)[-120:]))
+        return r.returncode == 0
+    except Exception as e:
+        log("内容审核提示：通知「%s」没发出去：%r" % (name, e))
+        return False
+
+
+
 def _has_review_text(text):
     """文字里有没有豆包内容审核的那句提示（整句，或者被截开后的碎片）。"""
     t = text or ""
@@ -2093,9 +2161,12 @@ class LocalAcp:
                     len(_cards) + 1,
                     "\n\n────────────────\n【下一条排队的消息】\n".join(
                         [q] + [str(t) for _p, t, _m in _cards])))
-            if _has_review_text(q) and _REVIEW_NOTICE_MARK not in q:
+            _rv = _review_kind(q)
+            if _rv == "part":
                 log("收到的消息里混着豆包内容审核的提示，正文不完整：%r" % q.strip()[:60])
                 q = q + _REVIEW_IN_PART_Q
+            elif _rv == "only":
+                log("收到的这条消息只有豆包内容审核的提示，没有正文，不叫醒应用：%r" % q.strip()[:60])
             # 回答最前面先写这一轮回的是谁发来的消息（并进来的那几条的发件人也列上）
             from_ = self._take_senders(sid, rid, merged)
             wl = WindowLock()
@@ -2127,13 +2198,22 @@ class LocalAcp:
                     self.sync_model(sid)
                 except Exception as e:
                     log("sync_model 失败：%r" % (e,))
-                try:
-                    self._ask(q, first, emit, sess["cancelled"], rid, sess)
-                except Exception as e:
-                    log("ask 异常：%r" % (e,))
-                    reset_cdp()
-                    emit("（千问办公 没回话：%s）" % (e,))
+                if _rv == "only":
+                    emit(_REVIEW_IN_ONLY_NOTE)
                     self.reply(rid, {"stopReason": "end_turn"})
+                else:
+                    try:
+                        self._ask(q, first, emit, sess["cancelled"], rid, sess)
+                    except Exception as e:
+                        log("ask 异常：%r" % (e,))
+                        reset_cdp()
+                        emit("（千问办公 没回话：%s）" % (e,))
+                self.reply(rid, {"stopReason": "end_turn"})
+                if _rv == "part":
+                    emit(_REVIEW_IN_PART_NOTE)
+                if _rv:
+                    for _n in [n for n in from_ if n and n != "你"]:
+                        threading.Thread(target=_notify_review, args=(_n, _rv, q), daemon=True).start()
             finally:
                 if _watch is not None:
                     _watch.set()
