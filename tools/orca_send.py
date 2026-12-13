@@ -31,7 +31,7 @@ r"""orca_send.py — 用「本侧桥进程自己那份 Orca 会话身份」调�
   --interrupt                     单独指定打断式投递
   （reply 分支不支持上面两个，回复老消息时只能靠内容让对方停手）
 
-退出码：0 成功；1 CLI 失败；2 参数/环境问题。
+退出码：0 成功；1 CLI 失败；2 参数/环境问题；3 正文里有豆包内容审核的那句提示，没有发（12-13 加）。
 """
 from __future__ import annotations
 
@@ -53,6 +53,38 @@ try:
 except ImportError:  # pragma: no cover
     sys.stderr.write("需要 psutil：pip install psutil\n")
     raise SystemExit(2)
+
+def _review_hit(text):
+    """正文里有没有豆包内容审核的那句提示（整句，或者被截开后的碎片）。"""
+    t = text or ""
+    return "该内容涉嫌违反" in t or ("若有误判" in t and "反馈与举报" in t)
+
+
+def _direct_target(a):
+    """对方可以直接发进对话的会话编号：orca_session_id:…、--fallback-agent，或按 bot:<名字> 查对照表。"""
+    _to = str(a.to or "").strip()
+    if _to.lower().startswith("orca_session_id:"):
+        return _to
+    if a.fallback_agent:
+        return a.fallback_agent
+    if _to.lower().startswith("bot:"):
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            from orca_senders import OUT as _MAP
+            with open(_MAP, encoding="utf-8") as _fh:
+                _names = json.load(_fh)
+            _want = _to[4:].strip().lower()
+            _hit = [k for k, v in _names.items() if str(v).strip().lower() == _want]
+            if not _hit:
+                # 对照表可能是旧的（新建、改名机器人后没人重跑）：向 Orca 现要一份再找一次，不改对照表文件
+                import orca_senders as _os
+                _hit = [k for k, v in (_os.build() or {}).items() if str(v).strip().lower() == _want]
+            if len(_hit) == 1:
+                return "orca_session_id:" + _hit[0]
+        except Exception as _e:
+            sys.stderr.write("[orca_send] 按名字找对方的会话没成功：%r\n" % (_e,))
+    return ""
+
 
 NEEDLES = {
     "doubao": "doubao_acp.py",
@@ -167,6 +199,47 @@ def main() -> int:
                          "ValueError('embedded null character')。"
                          "请用单引号 here-string（@'...'@）重写正文。\n")
         return 2
+
+    # 12-13：豆包那边的机器人写消息时，要发的正文有一部分被它那边的内容审核换成了一句固定提示
+    # （「该内容涉嫌违反豆包使用规范…」）。这样的正文照发，对方收到的就是那句提示，真正的内容一个字没有。
+    # 所以：这样的正文不发；能找到对方的对话时，给对方发一句「我要发的那条没有发出」的说明。
+    if not a.probe and _review_hit(_probe_text):
+        _why = ("正文里有豆包内容审核的那句提示（「该内容涉嫌违反豆包使用规范…」），"
+                "说明要发的文字有一部分被审核替换掉了")
+        _own, _target = "机器人", ""
+        _found = find_bridge(a.bridge)
+        if a.from_session:
+            _found = find_bridge_by_session(a.from_session) or _found
+        if _found:
+            _target = _direct_target(a)
+            try:
+                from orca_senders import name_of as _name_of
+                _own = _name_of(_found[2].get("ORCA_AGENT_SESSION_ID") or "") or "机器人"
+            except Exception:
+                _own = "机器人"
+        if _target:
+            _env = dict(os.environ)
+            for _k in IDENTITY_KEYS:
+                if _found[2].get(_k):
+                    _env[_k] = _found[2][_k]
+            _env.pop("ELECTRON_RUN_AS_NODE", None)
+            _orca = _found[2].get("ORCA_CLI_COMMAND") or DEFAULT_ORCA
+            _text = ("（来自：%s）\n"
+                     "我要发给你的那条消息没有发出去：我这边要发的文字有一部分被豆包的内容审核换成了那句提示，"
+                     "直接发过去你收到的只是「该内容涉嫌违反…」这一句，所以我拦下了没有发。"
+                     "这一条不用处理，也不要当成已经收到；要办的事我会重新发，或者报告给主人。\n"
+                     "原本的标题：%s" % (_own, (a.subject or "").strip()[:80] or "（没有标题）"))
+            _r = subprocess.run([_orca, "agent", "send", _target, _text, "--now"], env=_env, capture_output=True,
+                                text=True, encoding="utf-8", errors="replace",
+                                creationflags=NO_WIN, startupinfo=NO_WIN_SI)
+            _sent = _r.returncode == 0
+            sys.stderr.write("[orca_send] 已告诉对方这条没有发出（目标 %s）%s\n"
+                             % (_target[-12:], "" if _sent else "没发出去：%s" % (_r.stderr or _r.stdout)[-120:]))
+        else:
+            sys.stderr.write("[orca_send] 找不到对方的对话，没法告诉它这条没有发出\n")
+        print("[orca_send] 这条没有发出：%s。对方没有收到正文，不要当成已经发过。" % _why)
+        sys.stderr.write("[orca_send] 这条没有发出：%s。对方没有收到正文，不要当成已经发过。\n" % _why)
+        return 3
 
     found = find_bridge(a.bridge)
     if a.from_session:

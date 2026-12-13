@@ -194,6 +194,156 @@ _QUEUE_NOTE = {
     "": "（上一条还没结束，这条排队等待…）\n\n",
 }
 _QUEUE_NOTE["owner"] = "（这是主人直接发来的消息：已排在所有机器人邮件前面，当前这一轮结束后马上处理）\n\n"
+# ---- 12-13：回答里的文件路径让 Orca 显示成可以点击的链接 ------------------------------------
+# 在 Orca 里实测（让豆包test 回显七种写法）：只有机器人的回答会自动变成链接；路径在磁盘上
+# 存在、并且前后是空格，才会变成链接。另外，路径里点开头的文件夹（.tmp、.orca）前面的那个
+# 反斜杠，在聊天窗口里会被当成排版符号吃掉，路径就错了。
+# 这里做三件事：①路径按原样找不到时，在点开头的文件夹前补一个反斜杠再看，补了以后确实存在
+# 才改用补好的；②路径前后各留一个空格；③不带盘符的路径（如 reports\x.md）在「同一段文字里
+# 出现过的目录、这一轮消息里出现过的目录、会话的工作目录」下面找得到同一个文件时，写成
+# 带盘符的完整路径。其它文字原样不动。想关掉：设环境变量 WB_PATH_FIX=0。
+_WIN_PATH = r"[A-Za-z]:\\[^\s\"'`<>|，。；、）]*"
+_PATH_TAIL = '）」』，。；：、！？)]};,.:!'
+_PUNCT = r'!"#$%&\'()*+,\-./:;<=>?@\[\]^_`{|}~'
+# 不带盘符的路径：至少有一层目录；前一个字符不能是字母、数字、点、斜杠（网址、日期不算）
+_REL_PATH = r"(?<![\w.:/\\~-）」』，。；：、])[\w\-]+(?:[\\/][\w.\-]+)+"
+_ANY_PATH = re.compile("(%s)|(%s)" % (_WIN_PATH, _REL_PATH))
+_REL_FILE = re.compile(r"\.[A-Za-z0-9]{1,8}$")      # 最后一部分要像文件名（带扩展名）
+_path_seen = {}           # 路径 -> (查过的时刻, 在不在)：同一个路径 60 秒内不重复查盘
+
+
+def _path_exists(path):
+    if not path or path.startswith("\\\\"):
+        return False
+    try:
+        now = time.time()
+        hit = _path_seen.get(path)
+        if hit and now - hit[0] < 60:
+            return hit[1]
+        yes = os.path.exists(path)
+        if len(_path_seen) > 5000:
+            _path_seen.clear()
+        _path_seen[path] = (now, yes)
+        return yes
+    except Exception:
+        return False
+
+
+def _md_path(path):
+    """Orca 按 Markdown 显示回答：反斜杠后面跟着标点时会被当成转义符吃掉，写成两个才留得住一个。"""
+    return re.sub(r'\\(?=[%s])' % _PUNCT, r'\\\\', path)
+
+
+def _path_dirs(*texts):
+    """这些文字里出现过的目录（写的是文件就算它所在的目录），按出现先后。只收磁盘上存在的。"""
+    dirs = []
+    for t in texts:
+        if not t:
+            continue
+        for m in re.finditer(_WIN_PATH, t):
+            p = re.sub(r'\\\\(?=[%s])' % _PUNCT, r'\\', m.group())
+            d = p if os.path.isdir(p) else os.path.dirname(p)
+            if d and os.path.isdir(d) and d.lower() not in [x.lower() for x in dirs]:
+                dirs.append(d)
+    return dirs
+
+
+def _fix_paths(text, bases=()):
+    """把一段回答文字里能找到的文件路径整理成 Orca 认得的写法。bases：不带盘符的路径可能相对的目录。"""
+    if not text or (":" not in text and "\\" not in text and "/" not in text):
+        return text
+    if os.environ.get("WB_PATH_FIX") == "0":
+        return text
+    dirs = _path_dirs(text)
+    for b in bases:
+        if b and b.lower() not in [x.lower() for x in dirs]:
+            dirs.append(b)
+    out, pos, last = [], 0, ""
+    for m in _ANY_PATH.finditer(text):
+        whole = m.group()
+        core = whole.rstrip(_PATH_TAIL)
+        tail = whole[len(core):]
+        if m.group(1) is None:
+            # 不带盘符的路径：在这些目录下面找得到同一个文件，才写成完整路径
+            if not dirs or not _REL_FILE.search(core):
+                continue
+            hit = ""
+            for d in dirs:
+                cand = os.path.normpath(os.path.join(d, core))
+                if _path_exists(cand):
+                    hit = cand
+                    break
+            if not hit:
+                continue
+            core = hit
+        elif not _path_exists(core):
+            fixed = re.sub(r'(?<!\\)\.(?=[^\\]*\\)', r'\\.', core)
+            if fixed == core or not _path_exists(fixed):
+                continue
+            core = fixed
+        piece = text[pos:m.start()]
+        out.append(piece)
+        if piece:
+            last = piece[-1]
+        new = _md_path(core)
+        if last and not last.isspace():
+            new = " " + new
+        after = text[m.end():]
+        if tail:
+            new += " " + tail
+        elif after and not after[0].isspace():
+            new += " "
+        out.append(new)
+        last = new[-1]
+        pos = m.end()
+    if not out:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _out_pieces(text, step=400):
+    """长回答分段发出：在空格或换行处断开，免得把一条路径切成两半。"""
+    i = 0
+    while i < len(text):
+        j = min(i + step, len(text))
+        if j < len(text):
+            k = max(text.rfind(" ", i + step // 2, j), text.rfind("\n", i + step // 2, j))
+            if k > i:
+                j = k + 1
+        yield text[i:j]
+        i = j
+
+
+def _hold_from(text):
+    """流式发送时，最后一个还没写完的词先不发：路径可能正写到一半，切开就没法整条处理。"""
+    m = None
+    for m in re.finditer(r"\S+", text):
+        pass
+    if m is None:
+        return len(text)
+    word = m.group()
+    if "\\" in word or "/" in word or "://" in word or re.fullmatch(r"[A-Za-z]:", word):
+        return m.start()
+    return len(text)
+
+# ---- 12-13：收到的消息里混着豆包内容审核的提示 ------------------------------------------------
+# 发消息的一方（豆包那边的机器人）要发的正文，被它那边的内容审核换成了「该内容涉嫌违反…」那句提示，
+# 剩下的部分照样发了过来。这里先说明一句，免得把缺的那部分当成事实。
+_REVIEW_NOTICE_MARK = "内容审核把它拦下了"
+_REVIEW_IN_PART_NOTE = ("\n\n（提醒：这一轮收到的消息里混着豆包内容审核的那句提示，说明发消息的一方要发的正文"
+                        "有一部分没有送达。上面回答里涉及缺失部分的内容不要直接当成事实。）")
+_REVIEW_IN_PART_Q = ("\n\n（注意：上面这条消息里出现了「该内容涉嫌违反豆包使用规范…」那句提示，"
+                     "那是发消息的一方被它那边的内容审核替换掉的部分，不是任务内容。缺失的部分不要猜、"
+                     "不要当成已经收到；收到的那部分照常处理，并在回答里说明哪一部分没有收到。）")
+
+
+def _has_review_text(text):
+    """文字里有没有豆包内容审核的那句提示（整句，或者被截开后的碎片）。"""
+    t = text or ""
+    return "该内容涉嫌违反" in t or ("若有误判" in t and "反馈与举报" in t)
+
+
 _MERGE_NOTE = "（干活时又收到 %d 条消息，已并进这一轮一起处理，不用再排队；内容重复的只按一条处理。）\n\n"
 
 # ---- 12-13：把 Orca 自己扣着的排队消息并进这一轮（做法和豆包桥相同）----------------------
@@ -1642,6 +1792,9 @@ class LocalAcp:
                     len(_cards) + 1,
                     "\n\n────────────────\n【下一条排队的消息】\n".join(
                         [q] + [str(t) for _p, t, _m in _cards])))
+            if _has_review_text(q) and _REVIEW_NOTICE_MARK not in q:
+                log("收到的消息里混着豆包内容审核的提示，正文不完整：%r" % q.strip()[:60])
+                q = q + _REVIEW_IN_PART_Q
             # 回答最前面先写这一轮回的是谁发来的消息（并进来的那几条的发件人也列上）
             from_ = self._take_senders(sid, rid, merged)
             wl = WindowLock()
@@ -1726,8 +1879,8 @@ class LocalAcp:
             except Exception as e:
                 log("图片写盘失败：%r" % (e,))
                 continue
-            emit("\n\n（WorkBuddy 回了张图，%s %d KB，已存到：%s）\n"
-                 % (dim, max(1, len(raw) // 1024), path))
+            emit("\n\n（WorkBuddy 回了张图，%s %d KB，已存到： %s ）\n"
+                 % (dim, max(1, len(raw) // 1024), _md_path(path)))
             log("图片落盘：%s（%d 字节）" % (path, len(raw)))
         for f in cdp.answer_files():
             emit("\n（附件：%s → %s）\n" % ((f.get("name") or "文件")[:60], f.get("url") or ""))
@@ -1909,11 +2062,12 @@ class LocalAcp:
                     log("done in %.1fs, %d chars" % (time.time() - t0, len(sent_text)))
                     _mark_inited((sess or dict()).get("_key"))
                     step = 400
-                    for i in range(0, len(sent_text), step):
+                    _dirs = _path_dirs(question, (sess or {}).get("cwd"))   # 不带盘符的路径可能相对的目录
+                    for _piece in _out_pieces(sent_text):
                         if cancelled.is_set():
                             self._reply_cancelled(rid, emit, sess, first)
                             return
-                        emit(sent_text[i:i + step])
+                        emit(_fix_paths(_piece, _dirs))
                         time.sleep(0.02)
                     try:
                         self._emit_media(cdp, emit, sess)
