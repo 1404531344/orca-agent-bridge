@@ -38,7 +38,16 @@ param(
     ),
     [int[]]$Ports = @(9225, 9223, 9222),
     [switch]$AutoRestart,
-    [switch]$DryRun
+    [switch]$DryRun,
+    # #208 自测开关：只打印「直呼执行位」判定表，不发消息、不落盘
+    [switch]$SelfTestDirect,
+    # 12-13 #202：仅测试用注入点，默认空 = 走真实探测，不影响生产语义
+    [string]$AdbDevicesOverride = '',
+    [string]$QueueFileOverride = '',
+    # 12-13 #209：仅测试用注入点，-1 = 走真实产出时间；>=0 时直接当 $prodAge 用
+    [double]$ProdAgeOverride = -1,
+    # 12-13 #217：仅测试用注入点，空 = 走真实 D:\Tools\orca-env\dispatch.log；给路径时用它算 dAge
+    [string]$DispatchLogOverride = ''
 )
 
 $ErrorActionPreference = 'Continue'
@@ -89,6 +98,71 @@ function Get-OrcaAgents($exe) {
 
 if (-not (Test-Path -LiteralPath $Root)) { L ("ERROR 项目根不存在: $Root"); exit 2 }
 
+# #208：派单闭环告警「直呼执行位」的判定（纯函数，不 wake、不落盘，便于自测）
+# 输入：已派行（含 num/owner）、在场 agent 列表（已排除 paused）、paused 标题、去重状态表、当前时间
+# 输出：plan 数组，每项 { num, title, sid, why, key }，why=wake 才真发
+function Get-DirectWakePlan {
+    param($Rows, $Agents, [string[]]$PausedTitles = @(), $State = @{}, [datetime]$Now = (Get-Date))
+    $pat = @{
+        '豆包test'  = '^豆包test$'
+        '豆包分身2' = '^豆包分身2$'
+        '豆包分身'  = '^豆包分身$'
+        'workBuddy' = '监工|workBuddy'
+        '千问'      = '千问'
+    }
+    $plan = @()
+    foreach ($r in @($Rows)) {
+        $own = [string]$r.owner
+        # #208：队列末几表是 3 列（项|状态|内容）、没有「负责」列，owner 取不到；
+        # 用「整格恰好等于某个 bot 名」兜底定位（只认短格，不扫长散文，避免误命中）。
+        if ((-not $own) -and $r.cells) {
+            foreach ($cell in $r.cells) {
+                if ($cell -match '^(豆包分身2|豆包分身|豆包test|千问|workBuddy|监工)$') { $own = $cell; break }
+            }
+        }
+        if (-not $own) { continue }
+        foreach ($t in $pat.Keys) {
+            if ($own -notmatch $pat[$t]) { continue }
+            # paused 的千问 / workBuddy（以及任何 paused bot）永不 wake
+            if ($PausedTitles -contains $t) { $plan += [pscustomobject]@{ num = $r.num; title = $t; sid = ''; why = 'paused'; key = '' }; continue }
+            $grp = @($Agents | Where-Object { $_.title -eq $t })
+            if ($grp.Count -eq 0) { $plan += [pscustomobject]@{ num = $r.num; title = $t; sid = ''; why = 'no-agent'; key = '' }; continue }
+            $live = @($grp | Where-Object { $_.orcaSessionId -notlike 'bot-group-member-*' } | Sort-Object updatedAt -Descending)
+            if ($live.Count -eq 0) { $plan += [pscustomobject]@{ num = $r.num; title = $t; sid = ''; why = 'no-session'; key = '' }; continue }
+            $key = '直呼#' + $r.num + '@' + $t
+            $la = $null
+            if ($State[$key]) { try { $la = [datetime]$State[$key] } catch { } }
+            if ($la -and ($Now - $la).TotalMinutes -lt 10) { $plan += [pscustomobject]@{ num = $r.num; title = $t; sid = $live[0].orcaSessionId; why = 'cooldown'; key = $key }; continue }
+            $plan += [pscustomobject]@{ num = $r.num; title = $t; sid = $live[0].orcaSessionId; why = 'wake'; key = $key }
+        }
+    }
+    return $plan
+}
+
+# #208 自测：喂固定夹具，打印判定表，不发消息、不落盘（-SelfTestDirect 时才跑）
+if ($SelfTestDirect) {
+    $fitAgents = @(
+        [pscustomobject]@{ title = '豆包'; orcaSessionId = 'fbc5cf9a-0000-0000-0000-000000000000'; state = 'idle'; updatedAt = 0 }
+        [pscustomobject]@{ title = '豆包分身2'; orcaSessionId = 'c5c220cd-0000-0000-0000-000000000000'; state = 'idle'; updatedAt = 0 }
+        [pscustomobject]@{ title = '豆包分身'; orcaSessionId = 'd0f76820-0000-0000-0000-000000000000'; state = 'idle'; updatedAt = 0 }
+        [pscustomobject]@{ title = '千问'; orcaSessionId = 'qwen-0000-0000-0000-000000000000'; state = 'idle'; updatedAt = 0 }
+        [pscustomobject]@{ title = 'workBuddy'; orcaSessionId = 'wb-0000-0000-0000-000000000000'; state = 'idle'; updatedAt = 0 }
+    )
+    $fitRows = @(
+        [pscustomobject]@{ num = '206'; status = '已派'; owner = '豆包分身2' }
+        [pscustomobject]@{ num = '208'; status = '已派'; owner = '豆包分身' }
+        [pscustomobject]@{ num = '209'; status = '已派'; owner = '千问' }
+        [pscustomobject]@{ num = '210'; status = '已派'; owner = 'workBuddy' }
+    )
+    $p1 = Get-DirectWakePlan -Rows $fitRows -Agents $fitAgents -PausedTitles @() -State @{} -Now (Get-Date)
+    L ('SELFTEST-DIRECT 无暂停 -> ' + (($p1 | ForEach-Object { '#{0}:{1}:{2}' -f $_.num, $_.title, $_.why }) -join ' '))
+    $st = @{ '直呼#206@豆包分身2' = (Get-Date).AddMinutes(-5).ToString('s') }
+    $p2 = Get-DirectWakePlan -Rows $fitRows -Agents $fitAgents -PausedTitles @('千问', 'workBuddy') -State $st -Now (Get-Date)
+    L ('SELFTEST-DIRECT 暂停千问/workBuddy+206刚叫过5分钟 -> ' + (($p2 | ForEach-Object { '#{0}:{1}:{2}' -f $_.num, $_.title, $_.why }) -join ' '))
+    exit 0
+}
+
+
 # ---------- 挂起标记 ----------
 if (Test-Path -LiteralPath $pauseFlag) {
     L ('PAUSED 存在挂起标记 ' + $pauseFlag + '，本轮不判定')
@@ -113,8 +187,89 @@ $patterns = @(
     (Join-Path $Root 'reports\inbox\*\*.md')
 )
 $last = $null
+# 12-13 #204：排除看门狗自己写的告警文件，否则 ALERT 一落盘就把下一轮 silent 清零
+# （02:57 那次：01:57 告警 → 02:02 报 silent=4.9min），等于报警后自我掩盖，真停摆会被跳过一轮。
+# 只按文件全名排除，reports 目录整体口径不动；业务报告照旧算落盘。
+$selfLanding = @($alertPath)
+# 12-13 #209：产出窗口（prodAge）排除「非产出型落盘」——worklog 心跳日志、交接卡、心跳卡。
+# 这些是过程记录，不算真机/服务端产出；不排就会让 prodAge 永不涨、「无产出」分支永不触发。
+# 只用于 prodAge；silent（停摆判据）仍按 #204 口径只排 lookafter 自写告警文件，两套名单不共用。
+$nonProductLanding = @('worklog-*.md', '卡-*.md', '心跳-*', '停-*.md', '旧-停-*.md', '待派队列.md')
+# 12-13 #210 追加：`待派队列.md` 是大脑每轮重写的调度账本，不算执行位产出——
+# 不排的话大脑改一次队列就把 prodAge 清零，正好掩盖「在场但没干活」。仅用于 prodAge，silent 口径不动。
+# 12-13 #210：阻塞等待标记。bot 明确在等外部输入（人手指对照、等主人拍板等）时落
+# reports\停-<bot>-<事项>.md（三行：等什么 / 谁在等 / 起始时间）。扫到且未过 TTL 就只留痕不叫，
+# 免得「等外部输入」被当成停摆每 25 分钟刷一次。硬上限 30 分钟，超时自动失效照常告警；
+# 同一时刻只允许 1 个，>=2 个视为集体停摆照常告警（防合法停摆被永久掩盖，#204 同类教训）。
+# 12-13 #215：标记可自带 TTL——首行写 `TTL=<分钟>`（如 `TTL=240m`，m 可省）覆盖本人的 30m 缺省，
+# 夹到上限 480 分钟防「写个 99999 变永久静默」；首行没写就沿用 30；写了但格式错按 30 并留一行日志。
+# 只对「恰好 1 个标记」生效；>=2 个一律走集体停摆，任何人写的 TTL 行都不作数。
+$blockTtlMinutes = 30
+$blockMarkers = @()
+try {
+    $blockMarkers = @(Get-ChildItem -Path (Join-Path $Root 'reports\停-*.md') -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending)
+} catch { }
+$blockActive = $false
+$blockNote = ''
+if ($blockMarkers.Count -eq 1) {
+    $bm = $blockMarkers[0]
+    # 12-13 #215：读标记首行的 TTL=<分钟>，覆盖本人的缺省 TTL（只对本标记生效）。
+    $bmTtl = $blockTtlMinutes
+    $bmTtlBad = $false
+    try {
+        $bmFirst = Get-Content -LiteralPath $bm.FullName -TotalCount 1 -ErrorAction Stop
+        if ($bmFirst -and $bmFirst -match 'TTL\s*=') {
+            if ($bmFirst -match '^\s*TTL\s*=\s*(\d+(?:\.\d+)?)\s*m?\s*$') {
+                $bmTtl = [int][math]::Round([double]$matches[1])
+                if ($bmTtl -gt 480) {
+                    L ('  标记 TTL 超过上限，夹到 480m：' + $bm.Name)
+                    $bmTtl = 480
+                } elseif ($bmTtl -lt 1) {
+                    L ('  标记 TTL 行解析失败（值 <1），按缺省 30m：' + $bm.Name)
+                    $bmTtl = $blockTtlMinutes
+                    $bmTtlBad = $true
+                }
+            } else {
+                L ('  标记 TTL 行解析失败，按缺省 30m：' + $bm.Name)
+                $bmTtl = $blockTtlMinutes
+                $bmTtlBad = $true
+            }
+        }
+    } catch { }
+    $bAge = [math]::Round(((Get-Date) - $bm.LastWriteTime).TotalMinutes, 1)
+    if ($bAge -le $bmTtl) {
+        $blockActive = $true
+        $blockNote = ('BLOCKED {0} 等外部输入 {1}m/{2}m，不叫' -f $bm.Name, $bAge, $bmTtl)
+    } else {
+        # 12-13 #214：TTL 到期自愈——把过期标记改名为「旧-<原名>」（同目录改名，不删文件），
+        # 免得标记躺在 reports 里、之后每 25 分钟走一次 ALERT 还得人来手动改。
+        # 只改名不拦告警：本轮照常判停摆并走被告警逻辑；$blockMarkers 只取一次，改名后本轮不重扫。
+        # 硬约束：≤TTL 绝不动；≥2 个标记一律不动（集体停摆要人看）。
+        $archivedName = '旧-' + $bm.Name
+        $archOk = $false
+        $archErr = ''
+        try {
+            Rename-Item -LiteralPath $bm.FullName -NewName $archivedName -Force -ErrorAction Stop
+            $archOk = $true
+        } catch { $archErr = $_.Exception.Message }
+        if ($archOk) {
+            $blockNote = ('标记过期 {0}m（TTL {1}m），已归档为 {2}，本轮照常判' -f $bAge, $bmTtl, $archivedName)
+        } else {
+            $blockNote = ('标记已过 TTL（{0}m > {1}m）：{2} 归档失败（{3}），照常判' -f $bAge, $bmTtl, $bm.Name, $archErr)
+        }
+    }
+} elseif ($blockMarkers.Count -ge 2) {
+    $blockNote = ('停-*.md 出现 {0} 个 >=2，视为集体停摆，照常告警' -f $blockMarkers.Count)
+}
 foreach ($pat in $patterns) {
     Get-ChildItem -Path $pat -File -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($selfLanding -contains $_.FullName) { return }
+        if ($_.Name -like '告警-停摆*') { return }
+        if ($_.Name -like '停-*.md') { return }
+        # 12-13 #215：归档件（旧-停-*）同样不能算落盘，否则短 TTL 标记一归档就把 silent 清零、
+        # 把本该照常告警的这一轮吞掉（与 #210 的「标记不得清零 silent」同一类自我掩盖）。
+        if ($_.Name -like '旧-停-*.md') { return }
         if (-not $last -or $_.LastWriteTime -gt $last) { $last = $_.LastWriteTime }
     }
 }
@@ -152,6 +307,46 @@ $pausedNames = @($pausedBots | Group-Object agent | ForEach-Object {
     if ($n.Count -gt 0) { $n[0].title } else { $_.Name + '(Home)' }
 })
 L ('silent={0}min apps[{1}] ports[{2}] paused[{3}]' -f $silent, ($appState -join ' '), ($portState -join ' '), ($pausedNames -join ','))
+
+# ---------- 12-13 设备离线降噪（#202） ----------
+# 三条件同时满足才降级：① adb devices 无在线设备（4s 超时按「无设备」）② 队列无「待领」③ 最近落盘来自队列侧
+# （reports\待派队列.md 或 D:\Tools\orca-env\dispatch.log）。命中时只写一行 OK offline-hold，不判停摆、
+# 不叫醒、不落告警文件。任一条件消失立即走原逻辑；下面的 ALERT/wake 分支一行未动。
+$offlineHold = $false
+$offlineIdle = $false
+try {
+    $adbExe = 'D:\Android\platform-tools\adb.exe'
+    $adbOut = ''
+    if ($AdbDevicesOverride) {
+        $adbOut = $AdbDevicesOverride
+    } elseif (Test-Path -LiteralPath $adbExe) {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $adbExe
+        $psi.Arguments = 'devices'
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.CreateNoWindow = $true
+        $ap = [System.Diagnostics.Process]::Start($psi)
+        if ($ap.WaitForExit(4000)) { $adbOut = $ap.StandardOutput.ReadToEnd() } else { try { $ap.Kill() } catch { } }
+    }
+    $onlineDev = @([regex]::Matches([string]$adbOut, '(?m)^\s*\S+\s+device\s*$')).Count
+    $qFile = if ($QueueFileOverride) { $QueueFileOverride } else { Join-Path $Root 'reports\待派队列.md' }
+    $queueTodo = $false
+    if (Test-Path -LiteralPath $qFile) { $queueTodo = [bool](Select-String -LiteralPath $qFile -Pattern '\|\s*待领' -Quiet) }
+    $queueSide = $false
+    foreach ($p in @($qFile, 'D:\Tools\orca-env\dispatch.log')) {
+        if (Test-Path -LiteralPath $p) {
+            if ((Get-Item -LiteralPath $p).LastWriteTime.Ticks -ge $last.Ticks) { $queueSide = $true }
+        }
+    }
+    if (($onlineDev -eq 0) -and (-not $queueTodo) -and $queueSide) { $offlineHold = $true }
+    # 12-13 #205：设备离线 + 队列无待领 时，即使最近落盘不是队列侧，也只降级为 WARN 留痕（不叫醒、不落告警文件）
+    if (($onlineDev -eq 0) -and (-not $queueTodo)) { $offlineIdle = $true }
+} catch { }
+if ($offlineHold) {
+    L ('OK offline-hold 设备离线（adb 在线 0）+ 队列无待领 + 最近落盘为队列侧（{0:HH:mm}），静默 {1} 分钟属正常，不叫醒不告警' -f $last, $silent)
+    exit 0
+}
 
 # ---------- 垫片热替换（编译时被占用 → 落 .pending，这里等它空下来自动换） ----------
 $npmDir = Join-Path $env:APPDATA 'npm'
@@ -215,8 +410,8 @@ if (Test-Path -LiteralPath $queueFile) {
         if ($c[0] -notmatch '^\d+$') { continue }
         $own = ''
         if ($ownerIdx -ge 0 -and $ownerIdx -lt $c.Count) { $own = $c[$ownerIdx] }
-        [void]$rowsAcc.Add([pscustomobject]@{ num = $c[0]; status = $c[1]; owner = $own })
-        [void]$lastRows.Add([pscustomobject]@{ num = $c[0]; status = $c[1]; owner = $own })
+        [void]$rowsAcc.Add([pscustomobject]@{ num = $c[0]; status = $c[1]; owner = $own; cells = $c })
+        [void]$lastRows.Add([pscustomobject]@{ num = $c[0]; status = $c[1]; owner = $own; cells = $c })
     }
     # 终态集合 12-12 扩到 关闭/跳过/作废/已派/撤单/结案/挂起：旧代码只认 完成|留档，
     # 于是关掉的单还挂着 owner 被反复叫（#91/#94/#96 被点过名）。
@@ -236,6 +431,27 @@ if ($orca) {
             try { (Get-Content -LiteralPath $pbPath -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $pb[$_.Name] = $_.Value } } catch { }
         }
         $nowMs = [int64]([DateTime]::UtcNow - (Get-Date '1970-01-01')).TotalMilliseconds
+        # 12-13 #217：BLOCKED 标记降级为 per-bot 抑制——从文件名解析归属（停-<owner名>-<事项>.md）。
+        # 以前 $blockActive 是全局开关：任一支 bot 落了「等人类」标记，就把所有 bot 的直呼告警一起静音
+        # （07:58:38 分身2 的标记把「直呼#193@豆包分身」也吞了）。现在直呼分支只认「该 bot 自己的标记」；
+        # 主停摆判定（全局 silent）仍按 #210 口径由 $blockActive 抑制，不动。
+        # 归属判定：必须带尾随连字符，否则 豆包分身 会误吃 豆包分身2 的标记；多个名称命中时取最长。
+        $blockOwnedBy = @{}      # bot 标题 -> 该 bot 自己的标记文件名（同一 bot 多个取最新一个）
+        $blockUnknown = @()      # 认不出归属的标记（只影响全局 silent，不静音任何单 bot）
+        $knownTitles = @($all | ForEach-Object { $_.title } | Where-Object { $_ } | Sort-Object -Unique)
+        foreach ($bmk in $blockMarkers) {
+            $bmOwner = ''
+            foreach ($kt in $knownTitles) {
+                if ($bmk.Name.StartsWith('停-' + $kt + '-') -and $kt.Length -gt $bmOwner.Length) { $bmOwner = $kt }
+            }
+            if ($bmOwner) {
+                # $blockMarkers 已按 mtime 降序，首次命中即该 bot 最新的那份标记
+                if (-not $blockOwnedBy.ContainsKey($bmOwner)) { $blockOwnedBy[$bmOwner] = $bmk.Name }
+            } else {
+                $blockUnknown += $bmk.Name
+            }
+        }
+        if ($blockUnknown.Count -gt 0) { L ('  BLOCKED 标记认不出归属 bot（只压全局停摆）：' + ($blockUnknown -join '、')) }
         # 12-11 12:1x：原来按 agent 名分组，而 Orca 里「豆包test」的 agent 名也叫 doubao，被并进大脑那组，
         # 而大脑只认「待领」单，于是豆包test 名下「已派」的单永远不会被叫（11:56 派 #77 后它 3 分钟就交了，没人知道）。
         # 同时 doubao4 的 owner 模式只写「分身」，豆包分身2 的单也算进豆包分身那组。
@@ -288,18 +504,40 @@ if ($orca) {
         $dispRows = @()
         if ($lastRows) { $dispRows = @($lastRows | Where-Object { $_ -and $_.status -like '已派*' }) }
         if ($dispRows.Count -gt 0) {
-            $dl = 'D:\Tools\orca-env\dispatch.log'
+            $dl = if ($DispatchLogOverride) { $DispatchLogOverride } else { 'D:\Tools\orca-env\dispatch.log' }
             $dAge = 999
             if (Test-Path -LiteralPath $dl) { $dAge = [math]::Round(((Get-Date) - (Get-Item -LiteralPath $dl).LastWriteTime).TotalMinutes, 1) }
             $dNums = ($dispRows | ForEach-Object { $_.num }) -join ','
             $busyW = @($all | Where-Object { $_.title -ne '豆包' -and $_.state -eq 'working' }).Count
+            # #209：光看 state=working 不够——被消息唤醒进 working 但一分钟真机动作都没有，等于没人动
+            # （05:03 分身2 进 working、server.log 恒 04:38:30，05:07 却判「在场1 不叫」）。
+            # 产出窗口 = max(cave2\server.log, reports\*.md（排除看门狗自产物）, dispatch.log)。
+            $lastProd = $null
+            foreach ($pf in @((Join-Path $Root 'cave2\server.log'), 'D:\Tools\orca-env\dispatch.log')) {
+                if (Test-Path -LiteralPath $pf) {
+                    $t = (Get-Item -LiteralPath $pf).LastWriteTime
+                    if (-not $lastProd -or $t -gt $lastProd) { $lastProd = $t }
+                }
+            }
+            foreach ($rf in @(Get-ChildItem -Path (Join-Path $Root 'reports\*.md') -File -ErrorAction SilentlyContinue)) {
+                if (($selfLanding -contains $rf.FullName) -or ($rf.Name -like '告警-停摆*')) { continue }
+                $skipNonProd = $false
+                foreach ($np in $nonProductLanding) { if ($rf.Name -like $np) { $skipNonProd = $true; break } }
+                if ($skipNonProd) { continue }
+                if (-not $lastProd -or $rf.LastWriteTime -gt $lastProd) { $lastProd = $rf.LastWriteTime }
+            }
+            $prodAge = 999
+            if ($lastProd) { $prodAge = [math]::Round(((Get-Date) - $lastProd).TotalMinutes, 1) }
+            if ($ProdAgeOverride -ge 0) { $prodAge = $ProdAgeOverride }
             $key2 = '派单闭环'
             $la2 = $null
             if ($pb[$key2]) { try { $la2 = [datetime]$pb[$key2] } catch { } }
             $cool2 = (-not $la2) -or (((Get-Date) - $la2).TotalMinutes -ge 30)
-            $need2 = ($busyW -eq 0 -and $dAge -gt 15 -and $cool2)
-            $perbotLog += ('派单闭环 已派#{0} log{1}m 在场{2} -> {3}' -f $dNums, $dAge, $busyW, $(if ($need2) { '叫大脑' } else { '不叫' }))
-            if ($need2 -and -not $DryRun) {
+            $need2 = ((($busyW -eq 0) -or ($prodAge -gt 15)) -and $dAge -gt 15 -and $cool2)
+            $why2 = if ($busyW -eq 0) { '在场0' } elseif ($prodAge -gt 15) { ('在场{0}但无产出{1}m' -f $busyW, $prodAge) } else { ('在场{0}有产出{1}m' -f $busyW, $prodAge) }
+            $perbotLog += ('派单闭环 已派#{0} log{1}m {2} -> {3}' -f $dNums, $dAge, $why2, $(if ($need2 -and -not $blockActive) { '叫大脑' } elseif ($need2) { 'BLOCKED 标记在位，不叫' } else { '不叫' }))
+            if ($need2 -and $blockActive) { L ('  ' + $blockNote) }
+            if ($need2 -and -not $DryRun -and -not $blockActive) {
                 $brain = @($all | Where-Object { $_.title -eq '豆包' -and $_.orcaSessionId -notlike 'bot-group-member-*' } | Sort-Object updatedAt -Descending)
                 if ($brain.Count -gt 0) {
                     $w2 = ('看门狗：队列里有已派单 #{0}，但三支执行 bot 都没在动，dispatch.log 已 {1} 分钟没更新——派单可能没落地。请核对 dispatch.log 和各 bot 回执，必要时用 orca agent send 直派。' -f $dNums, [int]$dAge)
@@ -309,6 +547,24 @@ if ($orca) {
                     $pb[$key2] = (Get-Date).ToString('s')
                     $pbSave = $true
                 }
+            }
+            # #208：判到「在场 0 且 log 超阈值」时，除叫大脑外，把该单负责人也直接叫醒一次，
+            # 免得告警只在大脑那一圈打转、被派的 bot 从没被叫到（05:02 已派#206 无人动就是这形态）。
+            # 去重：同一单同一 bot 10 分钟内只叫一次（pb 里键 直呼#<单>@<bot>）；paused 的 bot 永不叫。
+            $dwPlan = @(Get-DirectWakePlan -Rows $dispRows -Agents $all -State $pb -Now (Get-Date) `
+                    -PausedTitles @($pausedBots | ForEach-Object { $_.title }))
+            foreach ($pd in $dwPlan) {
+                if ($pd.why -ne 'wake') { $perbotLog += ('直呼#{0}@{1}={2}' -f $pd.num, $pd.title, $pd.why); continue }
+                $pdMark = $blockOwnedBy[$pd.title]
+                # 12-13 #217：只有「该 bot 自己的标记在位」才不叫；别人的标记不再替它静音。
+                if (-not $need2) { $perbotLog += ('直呼#{0}@{1}=不叫(未达阈值或BLOCKED标记在位)' -f $pd.num, $pd.title); continue }
+                if ($pdMark) { $perbotLog += ('直呼#{0}@{1}=不叫(本bot自身BLOCKED标记: {2})' -f $pd.num, $pd.title, $pdMark); continue }
+                if ($DryRun) { $perbotLog += ('直呼#{0}@{1}=DRY' -f $pd.num, $pd.title); continue }
+                $w3 = ('看门狗：队列把你标为已派（#{0}），但 dispatch.log 已 {1} 分钟没更新、执行位也没有新产出（最近产出 {2} 分钟前）——这条派单可能没落到你这边。收到就按单开工；若你压根没收到这条单，回一条给大脑说明。' -f $pd.num, [int]$dAge, [int]$prodAge)
+                $r3 = & $orca agent send $pd.sid $w3 --now --json 2>&1
+                $ok3 = ($r3 | Out-String) -match '"ok"\s*:\s*true'
+                L ('  DIRECT ALERT #{0} owner={1} log{2}m -> wake {3} {4}' -f $pd.num, $pd.title, $dAge, $pd.sid.Substring(0, 8), $(if ($ok3) { 'ok' } else { 'failed' }))
+                if ($ok3) { $pb[$pd.key] = (Get-Date).ToString('s'); $pbSave = $true }
             }
         }
         if ($pbSave) { $pb | ConvertTo-Json | Set-Content -LiteralPath $pbPath -Encoding utf8 }
@@ -349,6 +605,19 @@ if ($lastAlert -and ((Get-Date) - $lastAlert).TotalMinutes -lt $CooldownMinutes)
     L ('COOLDOWN 上次告警 {0:HH:mm} 还在冷却期，本轮只记日志' -f $lastAlert)
     exit 0
 }
+
+# ---------- 12-13 #205：离线空转只留痕（<60 分钟；超 60 分钟仍按原逻辑告警） ----------
+if ($offlineIdle -and $silent -lt 60) {
+    L ('WARN 停摆 {0} 分钟（最后落盘 {1:HH:mm}），设备离线 + 队列无待领：不叫醒、不落告警文件，只留痕' -f $silent, $last)
+    exit 0
+}
+
+# ---------- 12-13 #210：阻塞等待标记在位 → 只留痕不叫（TTL/多标记由上方判定） ----------
+if ($blockActive) {
+    L $blockNote
+    exit 0
+}
+if ($blockNote -ne '') { L ('  ' + $blockNote) }
 
 # ---------- 判定停摆 ----------
 $deadApps = @($apps.Keys | Where-Object { -not $appPaused[$_] -and ((Get-Process -Name $apps[$_] -ErrorAction SilentlyContinue) | Measure-Object).Count -eq 0 })
