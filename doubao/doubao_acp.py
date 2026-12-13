@@ -241,6 +241,81 @@ _QUEUE_NOTE = {
 _QUEUE_NOTE["owner"] = "（这是主人直接发来的消息：已排在所有机器人邮件前面，当前这一轮结束后马上处理）\n\n"
 _MERGE_NOTE = "（干活时又收到 %d 条消息，已并进这一轮一起处理，不用再排队；内容重复的只按一条处理。）\n\n"
 
+# ---- 12-13：回答里的文件路径让 Orca 显示成可以点击的链接 ------------------------------------
+# 在 Orca 里实测（让豆包test 回显七种写法）：只有机器人的回答会自动变成链接；路径在磁盘上
+# 存在、并且前后是空格，才会变成链接。另外，路径里点开头的文件夹（.tmp、.orca）前面的那个
+# 反斜杠，在豆包窗口里会被当成排版符号吃掉，路径就错了。
+# 这里做两件事：①路径按原样找不到时，在点开头的文件夹前补一个反斜杠再看，补了以后确实存在
+# 才改用补好的；②路径前后各留一个空格。其它文字原样不动。想关掉：设环境变量 DOUBAO_PATH_FIX=0。
+_WIN_PATH = re.compile(r"[A-Za-z]:\\[^\s\"'`<>|，。；、）]*")
+_PATH_TAIL = '）」』，。；：、！？)]};,.:!'
+_PUNCT = r'!"#$%&\'()*+,\-./:;<=>?@\[\]^_`{|}~'
+
+
+def _path_exists(path):
+    if not path or path.startswith("\\\\"):
+        return False
+    try:
+        return os.path.exists(path)
+    except Exception:
+        return False
+
+
+def _md_path(path):
+    """Orca 按 Markdown 显示回答：反斜杠后面跟着标点时会被当成转义符吃掉，写成两个才留得住一个。"""
+    return re.sub(r'\\(?=[%s])' % _PUNCT, r'\\\\', path)
+
+
+def _fix_paths(text):
+    """把一段回答文字里能找到的文件路径整理成 Orca 认得的写法。"""
+    if not text or (":" not in text and "\\" not in text):
+        return text
+    if os.environ.get("DOUBAO_PATH_FIX") == "0":
+        return text
+    out, pos, last = [], 0, ""
+    for m in _WIN_PATH.finditer(text):
+        whole = m.group()
+        core = whole.rstrip(_PATH_TAIL)
+        tail = whole[len(core):]
+        if not _path_exists(core):
+            fixed = re.sub(r'(?<!\\)\.(?=[^\\]*\\)', r'\\.', core)
+            if fixed == core or not _path_exists(fixed):
+                continue
+            core = fixed
+        piece = text[pos:m.start()]
+        out.append(piece)
+        if piece:
+            last = piece[-1]
+        new = _md_path(core)
+        if last and not last.isspace():
+            new = " " + new
+        after = text[m.end():]
+        if tail:
+            new += " " + tail
+        elif after and not after[0].isspace():
+            new += " "
+        out.append(new)
+        last = new[-1]
+        pos = m.end()
+    if not out:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _hold_from(text):
+    """流式发送时，最后一个还没写完的词先不发：路径可能正写到一半，切开就没法整条处理。"""
+    m = None
+    for m in re.finditer(r"\S+", text):
+        pass
+    if m is None:
+        return len(text)
+    word = m.group()
+    if "\\" in word or "://" in word or re.fullmatch(r"[A-Za-z]:", word):
+        return m.start()
+    return len(text)
+
+
 # ---- 12-13：把 Orca 自己扣着的排队消息并进这一轮 ------------------------------------------
 # 机器人干活时新来的消息，Orca 不送给桥，扣在它自己的排队记录里，等这一轮干完才一条一条放出来，
 # 于是一条消息占一轮；桥里原有的「排队合并」碰不到这些消息。这里在每一轮开始时只读 Orca 的排队表，
@@ -2601,8 +2676,8 @@ class AcpServer:
             self.send_chunk(sid, "\n\n![图片](data:%s;base64,%s)\n\n（已存为文件：%s）\n"
                             % (mime, b64, path or "未落盘"))
         elif path:
-            self.send_chunk(sid, "\n\n（豆包回了张图，%s %s，已存到：%s）\n"
-                            % (dim, "%d KB" % size_kb, path))
+            self.send_chunk(sid, "\n\n（豆包回了张图，%s %s，已存到： %s ）\n"
+                            % (dim, "%d KB" % size_kb, _md_path(path)))
         else:
             self.send_chunk(sid, "\n\n（豆包回了张图，%s %s，但没拿到字节）\n"
                             % (dim, "%d KB" % size_kb))
@@ -2679,6 +2754,9 @@ class AcpServer:
             # 所以含表格的回复先不发，等 round_end 一次发完。
             if not final and re.search(r"(?m)^\s*\|", text):
                 return
+            if not final:
+                # 最后一个还没写完的词先不发，等它写完（后面出现空格）或这一轮收尾再发
+                text = text[:_hold_from(text)]
             if not text.startswith(prev):
                 if not final:
                     return
@@ -2688,12 +2766,12 @@ class AcpServer:
                     _i += 1
                 delta = text[_i:]
                 if delta:
-                    self.send_chunk(sid, delta)
+                    self.send_chunk(sid, _fix_paths(delta))
                     sent[rnd] = text
                 return
             delta = text[len(prev):]
             if delta and not sess["cancelled"].is_set():
-                self.send_chunk(sid, delta)
+                self.send_chunk(sid, _fix_paths(delta))
                 sent[rnd] = text
 
         def on_event(ev):
@@ -2790,12 +2868,12 @@ class AcpServer:
         last = max(sent) if sent else 0
         prev = sent.get(last, "")
         if answer.startswith(prev) and len(answer) > len(prev):
-            self.send_chunk(sid, answer[len(prev):])
+            self.send_chunk(sid, _fix_paths(answer[len(prev):]))
         elif not any(sent.values()):
             for i in range(0, len(answer), 400):
                 if sess["cancelled"].is_set():
                     break
-                self.send_chunk(sid, answer[i:i + 400])
+                self.send_chunk(sid, _fix_paths(answer[i:i + 400]))
                 time.sleep(0.02)
         # 豆包自己的内容审核把这一轮拦下了：回答后面写明没有办成；是别的机器人发来的，再通知它重发
         blocked = _is_review_block(answer)
