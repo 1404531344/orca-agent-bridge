@@ -135,6 +135,50 @@ def test_round():
     return report(checks)
 
 
+def test_break_watch():
+    """干活期间有一条【打断】被扣在 Orca 的排队表里：桥自己发现，停掉正在跑的这一轮，马上单独处理它。"""
+    clear_marks()
+    long, brk = "（来自：豆包）长任务：慢慢做", "（来自：豆包）【打断】先停手，只回一句话：现在卡在哪"
+    build_db([card("dispatched", 50, long)])
+    srv = acp.AcpServer()
+    sent = []
+    srv.send = sent.append
+    ran = []
+
+    def fake_turn(rid, sid, sess, q, first):
+        ran.append(q)
+        if len(ran) == 1:
+            _wait(sess["cancelled"].is_set, limit=12)      # 第一轮：一直干到被打断
+            srv.reply(rid, {"stopReason": "cancelled"})
+        else:
+            srv.reply(rid, {"stopReason": "end_turn"})
+
+    srv._run_prompt_turn = fake_turn
+    srv.handle({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {
+        "cwd": mkdtemp(prefix="bridge_t_"), "_meta": {"doubao": {"systemPrompt": "You are bridge-test-bot."}}}})
+    sid = [o for o in sent if o.get("id") == 1][-1]["result"]["sessionId"]
+    say = lambda i, t: srv.handle({"jsonrpc": "2.0", "id": i, "method": "session/prompt", "params": {  # noqa: E731
+        "sessionId": sid, "prompt": [{"type": "text", "text": t}]}})
+    say(2, long)
+    _wait(lambda: len(ran) >= 1)
+    build_db([card("dispatched", 50, long), card("waiting", 51, brk)])      # 这期间【打断】被 Orca 扣住
+    _wait(lambda: len(ran) >= 2, limit=12)
+    build_db([card("dispatched", 50, long), card("dispatched", 51, brk)])
+    say(3, brk)                                             # 之后 Orca 才把它送来
+    _wait(lambda: any(o.get("id") == 3 and "result" in o for o in sent))
+    time.sleep(0.3)
+    stops = {o.get("id"): (o.get("result") or {}).get("stopReason") for o in sent if "result" in o}
+    checks = [
+        ("正在跑的那一轮被打断（没有等它干完）", stops.get(2) == "cancelled", repr(stops)),
+        ("打断的内容马上单独跑了一轮", len(ran) == 2 and "先停手" in ran[1] and "已经被停下" in ran[1],
+         "实际 %d 轮 %r" % (len(ran), ran[1][:60] if len(ran) > 1 else None)),
+        ("之后 Orca 把它送来时没有再跑一遍", len(ran) == 2, "实际 %d 轮" % len(ran)),
+        ("三条都收到了回执", all(stops.get(i) for i in (2, 3)), repr(stops)),
+        ("没有发出没有编号的回执", all(o.get("id") is not None for o in sent if "result" in o or "error" in o), ""),
+    ]
+    return report(checks)
+
+
 def _wait(cond, limit=8):
     t0 = time.time()
     while not cond() and time.time() - t0 < limit:
@@ -154,5 +198,7 @@ if __name__ == "__main__":
     bad = test_waiting()
     print("并进一轮：")
     bad += test_round()
+    print("干活时来了打断：")
+    bad += test_break_watch()
     print("ALL PASS" if not bad else "有 %d 项没过" % bad)
     sys.exit(1 if bad else 0)
