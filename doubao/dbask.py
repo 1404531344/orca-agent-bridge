@@ -564,6 +564,87 @@ def _to_offscreen(tid: str, wid, home) -> bool:
     return False
 
 
+def _saved_hwnd(tid: str) -> int:
+    """登记文件里记下的这个会话窗口的系统句柄。窗口已经不在了、或者不是这个豆包的窗口，返回 0。"""
+    if os.name != "nt" or not tid or not _is_own_target(tid):
+        return 0
+    try:
+        with open(_win_file(WIN_KEY), encoding="utf-8") as f:
+            hwnd = int((json.load(f) or {}).get("hwnd") or 0)
+        if not hwnd:
+            return 0
+        u32, ctypes, wintypes = _u32()
+        if not u32.IsWindow(hwnd):
+            return 0
+        pid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        own = _own_pids()
+        return hwnd if (own and pid.value in own) else 0
+    except Exception:
+        return 0
+
+
+def _alpha(hwnd: int, on: bool) -> None:
+    """让窗口全透明（on=True）或恢复不透明。
+
+    只在「从最小化出来」和「回到最小化」的一瞬间用：这两下中间窗口要经过屏幕上，
+    透明着走就不会被看见。干活期间窗口在屏幕外、不透明，豆包照常出字。
+    """
+    u32, ctypes, wintypes = _u32()
+    get, put = u32.GetWindowLongPtrW, u32.SetWindowLongPtrW
+    get.argtypes = [wintypes.HWND, ctypes.c_int]
+    get.restype = ctypes.c_ssize_t
+    put.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+    put.restype = ctypes.c_ssize_t
+    u32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.UINT, ctypes.c_byte, wintypes.UINT]
+    GWL_EXSTYLE, WS_EX_LAYERED, LWA_ALPHA = -20, 0x00080000, 2
+    style = get(hwnd, GWL_EXSTYLE)
+    if on:
+        put(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED)
+        u32.SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA)
+    else:
+        put(hwnd, GWL_EXSTYLE, style & ~WS_EX_LAYERED)
+
+
+def _show_offscreen_quiet(hwnd: int, tid: str, home) -> bool:
+    """系统句柄已知时：让会话窗口从最小化出来，直接落到屏幕外，中间不在屏幕上露面。
+
+    以前这一步要经过调试接口：先还原到屏幕上，等豆包回应了再挪走，这段时间窗口是白的，
+    主人看见的就是「一闪」。现在两个动作紧挨着做，而且中间窗口是透明的。
+
+    做完用调试接口核对：这一轮连的页面所在的窗口确实在屏幕外。
+    核对不上说明登记的句柄已经不是这个会话的窗口了（把别人的窗口挪走了）：马上改回去，返回 False。
+    """
+    u32, ctypes, wintypes = _u32()
+    try:
+        _alpha(hwnd, True)
+        u32.ShowWindow(hwnd, 4)                                             # SW_SHOWNOACTIVE：显示，不抢到最前面
+        left = int((home or _HOME)[0])
+        for _ in range(6):
+            u32.SetWindowPos(hwnd, 0, left, _OFF_Y, 0, 0, 0x0001 | 0x0004 | 0x0010)
+            r = wintypes.RECT()
+            u32.GetWindowRect(hwnd, ctypes.byref(r))
+            if r.top > 8000 and not u32.IsIconic(hwnd):
+                break
+            time.sleep(0.05)
+        else:
+            return False
+        try:
+            wid = _browser_call("Browser.getWindowForTarget", {"targetId": tid}).get("windowId")
+            b = (_browser_call("Browser.getWindowBounds", {"windowId": wid}).get("bounds") or {}) if wid else {}
+        except Exception as e:
+            log("核对会话窗口的位置没成功，按对不上处理：%r" % (e,))
+            b = {}
+        if (b.get("top") or 0) <= 8000:
+            log("登记的系统句柄对不上这个会话的窗口，已把它改回最小化，这一轮按老办法还原")
+            _save_win(tid, 0, WIN_KEY)
+            _minimize_at_home(hwnd, {"home": home})
+            return False
+        return True
+    finally:
+        _alpha(hwnd, False)
+
+
 def _minimize_at_home(hwnd: int, rec: dict) -> bool:
     """系统句柄已知时：把窗口放回最小化，并记下它平时待的位置（以后从任务栏点开，会出现在屏幕里）。"""
     try:
@@ -575,9 +656,20 @@ def _minimize_at_home(hwnd: int, rec: dict) -> bool:
             u32.GetWindowRect(hwnd, ctypes.byref(r))
             top = max(r.top - _OFF_Y, 0)
             home = (_HOME[0], max(top, 0), _HOME[0] + (r.right - r.left), max(top, 0) + (r.bottom - r.top))
-        p.rc = ctypes.wintypes.RECT(*[int(x) for x in home])
+        r = ctypes.wintypes.RECT(*[int(x) for x in home])
+        p.rc = r
         p.showCmd = 7                                             # SW_SHOWMINNOACTIVE
         p.flags = 0
+        try:
+            # 12-13：窗口这时在屏幕外。透明着挪回原位、最小化，再把平时位置记回去，屏幕上看不见这一下
+            _alpha(hwnd, True)
+            u32.SetWindowPos(hwnd, 0, r.left, r.top, 0, 0, 0x0001 | 0x0004 | 0x0010)
+            u32.ShowWindow(hwnd, 7)
+            if u32.IsIconic(hwnd):
+                u32.SetWindowPlacement(hwnd, ctypes.byref(p))       # 最小化状态下记下平时的位置
+                return True
+        finally:
+            _alpha(hwnd, False)
         u32.SetWindowPlacement(hwnd, ctypes.byref(p))
         for _ in range(10):
             if u32.IsIconic(hwnd):
@@ -648,6 +740,20 @@ def restore_doubao_window(own_hwnd: int | None = None, tid: str = ""):
     own_target = _is_own_target(tid)
     if tid and (own_target or not own_hwnd):
         try:
+            if own_target:
+                # 12-13：登记文件里记着系统句柄时不再经过调试接口还原（那一段窗口会先白着出现在屏幕上，
+                # 再被挪走，主人看见的就是「一闪」），改成透明着直接落到屏幕外
+                hwnd = _saved_hwnd(tid)
+                if hwnd:
+                    u32, ctypes, p = _placement(hwnd)
+                    if u32.IsIconic(hwnd):
+                        home = tuple(int(v) for v in (p.rc.left, p.rc.top, p.rc.right, p.rc.bottom))
+                        if home[2] - home[0] < 200 or home[3] - home[1] < 200:
+                            home = (_HOME[0], _HOME[1], _HOME[0] + 1100, _HOME[1] + 780)
+                        if _show_offscreen_quiet(hwnd, tid, home):
+                            _OFFSCREEN[tid] = {"hwnd": hwnd, "home": home}
+                            log("窗口原先最小化，已透明着直接落到屏幕外：桥的会话窗口")
+                            return ["桥的会话窗口"]
             wid = _browser_call("Browser.getWindowForTarget", {"targetId": tid}).get("windowId")
             if not wid:
                 return []

@@ -170,10 +170,12 @@ def main(argv):
         if n:
             print("        %s 的旧备份清掉 %d 份" % (os.path.basename(path), n))
     if os.path.exists(TEST):
-        print("\n跑一遍不连应用的排队测试")
-        rc = subprocess.run([sys.executable, TEST] + sorted(changed)).returncode
-        if rc:
-            failed.append("排队测试")
+        # 这个检查是给桥（doubao_acp.py）用的；取字脚本（dbask.py）不是桥，不参加
+        bridges = [p for p in sorted(changed) if os.path.basename(p) != "dbask.py"]
+        if bridges:
+            print("\n跑一遍不连应用的排队测试")
+            if subprocess.run([sys.executable, TEST] + bridges).returncode:
+                failed.append("排队测试")
     # 回答上方要显示「来自谁」，靠的是会话编号和机器人名字的对照表，顺手更新一下
     senders = os.path.join(REPO, "tools", "orca_senders.py")
     if not check_only and os.path.exists(senders):
