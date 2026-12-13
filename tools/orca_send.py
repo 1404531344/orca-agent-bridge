@@ -24,6 +24,9 @@ r"""orca_send.py — 用「本侧桥进程自己那份 Orca 会话身份」调�
   注意：Orca 只认标题行最前面的【打断】/【加急】；CLI 的 --priority urgent 只是排序提示，
         不会让对方插队或停手。回复旧消息（--reply-id）的通道不认这两个标记，
         要打断/插队就另起一条新消息直发。
+  12-13：标题带【加急】或【打断】的新消息不再按邮件发（邮件要等对方干完手上的这一轮才送到），
+        而是直接发进对方的对话并立刻送达（orca agent send --now）。--to 写 bot:<名字> 时按
+        senders.json 找对方的对话，找不到就用 --fallback-agent orca_session_id:<编号> 指定。
   --priority normal|high|urgent   单独指定优先级（不带打断）
   --interrupt                     单独指定打断式投递
   （reply 分支不支持上面两个，回复老消息时只能靠内容让对方停手）
@@ -33,6 +36,7 @@ r"""orca_send.py — 用「本侧桥进程自己那份 Orca 会话身份」调�
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -246,6 +250,49 @@ def main() -> int:
         _want_interrupt = getattr(a, "interrupt", False)
         if _want_interrupt and str(a.to or "").startswith("dispatch:"):
             argv.append("--interrupt")
+
+        # 12-13：带【加急】/【打断】的消息不走邮件。邮件要等对方这一轮干完才送到（Orca 的规矩），
+        # 标记等于没用。改成「直接发进对方对话 + --now」：对方正在干活也会马上送到它的桥里，
+        # 由对方的桥决定是排到最前面（加急）还是停下当前这一轮（打断）。
+        if _subj.startswith(("【打断】", "【加急】")):
+            _to = str(a.to or "").strip()
+            _target = ""
+            if _to.lower().startswith("orca_session_id:"):
+                _target = _to
+            elif a.fallback_agent:
+                _target = a.fallback_agent
+            elif _to.lower().startswith("bot:"):
+                try:
+                    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                    from orca_senders import OUT as _MAP
+                    with open(_MAP, encoding="utf-8") as _fh:
+                        _names = json.load(_fh)
+                    _want = _to[4:].strip().lower()
+                    _hit = [s for s, n in _names.items() if str(n).strip().lower() == _want]
+                    if len(_hit) == 1:
+                        _target = "orca_session_id:" + _hit[0]
+                except Exception as _e:
+                    sys.stderr.write("[orca_send] 按名字找对方的会话没成功：%r\n" % (_e,))
+            if _target:
+                _body = a.body or ""
+                if a.body_file and os.path.exists(a.body_file):
+                    _body = open(a.body_file, encoding="utf-8", errors="replace").read()
+                try:
+                    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                    from orca_senders import name_of as _name_of, note_sent as _note
+                    _own = _name_of(sid)
+                    _note(_target, "（来自：%s）" % _own, _own)
+                except Exception:
+                    _own = "机器人"
+                _text = "（来自：%s）\n%s\n\n%s" % (_own, _subj, _body.strip())
+                argv = [orca, "agent", "send", _target, _text, "--now"]
+                if a.json:
+                    argv.append("--json")
+                sys.stderr.write("[orca_send] 这条带【加急】或【打断】：不按邮件发，直接发进对方对话并立刻送达（--now），目标 %s\n"
+                                 % (_target[-12:],))
+            else:
+                sys.stderr.write("[orca_send] 这条带【加急】或【打断】，但认不出对方的对话（--to 写 orca_session_id:<编号> "
+                                 "或 bot:<对照表里的名字>，或给 --fallback-agent）：仍按邮件发，对方要干完手上的这一轮才收得到\n")
 
     r = subprocess.run(argv, env=child, capture_output=True, text=True,
                        encoding="utf-8", errors="replace",
