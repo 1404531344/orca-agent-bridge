@@ -241,81 +241,189 @@ _QUEUE_NOTE = {
 _QUEUE_NOTE["owner"] = "（这是主人直接发来的消息：已排在所有机器人邮件前面，当前这一轮结束后马上处理）\n\n"
 _MERGE_NOTE = "（前面排队的 %d 条消息已并进这一轮，一并处理；内容重复的只按一条处理。）\n\n"
 
+# ---- 12-13：把 Orca 自己扣着的排队消息并进这一轮 ------------------------------------------
+# 机器人干活时新来的消息，Orca 不送给桥，扣在它自己的排队记录里，等这一轮干完才一条一条放出来，
+# 于是一条消息占一轮；桥里原有的「排队合并」碰不到这些消息。这里在每一轮开始时只读 Orca 的排队表，
+# 把这个机器人还排着、没被主人取消的几条直接并进这一轮；之后 Orca 再把它们一条条送来时只补回执。
+# 主人在 Orca 里点过取消的，排队表里的状态会变成「已撤回」，不会并进来，所以取消是连着一起生效的。
+_ORCA_QUEUE_DB = os.environ.get(
+    "ORCA_QUEUE_DB",
+    os.path.join(os.environ.get("APPDATA", r"C:\Users\fz\AppData\Roaming"), "orca", "agent-session-domain.db"))
+_ORCA_QUEUE_STATES = ("queued", "waiting", "held", "pending")      # 还排着、没送出来的几种状态
+_ORCA_MERGED_MAX = 12                                              # 一轮最多并几条
+_ORCA_MERGED_TTL = 1800                                            # 「已并过」的记录留多久（秒）
 
-# 12-13：豆包自己的内容审核把这一轮拦下时，回答只有一句固定的话（「该内容涉嫌违反豆包使用规范…」）。
-# 只把这一句交回去，发消息的机器人会以为事情已经办了。所以：
-#   1. 回答后面写明「这一轮没有办成、没有执行任何内容」；
-#   2. 这条消息是别的机器人发来的，就另外给那个机器人发一条通知：没有处理，需要的话重新发一遍。
-# 审核本身是豆包那一侧的，桥不改消息内容、不替它重发，只把「没办成」这件事说清楚。
-_REVIEW_BLOCK_RE = re.compile(r"^该内容涉嫌违反.{0,8}使用规范")
-_REVIEW_BLOCK_NOTE = ("\n\n（这一轮没有办成：豆包自己的内容审核把这条消息拦下了，没有执行任何内容，"
-                      "要办的事也没有开始。不要把它当成已经处理过。）")
-_REVIEW_NOTICE_MARK = "内容审核把它拦下了"
-_review_notice_at = {}          # 对方名字 -> 最近发通知的时刻；同一个对方 10 分钟内最多 3 条，免得来回通知
-_REVIEW_NOTICE_MAX = 3
-
-
-def _is_review_block(answer):
-    """豆包的回答是不是只有内容审核的那句提示。纯函数，有测试覆盖（tests/test_urgent.py）。"""
-    t = (answer or "").strip()
-    return bool(t) and len(t) <= 200 and bool(_REVIEW_BLOCK_RE.search(t))
-
-
-def _review_notice_text(me, raw, question):
-    """发给「发消息的那个机器人」的通知正文。第一行写明来自谁（和机器人直发的规矩一样）。"""
-    head = re.sub(r"\s+", " ", question or "").strip()[:80] or "（空）"
-    said = re.sub(r"\s+", " ", raw or "").strip() or "（没有取到）"
-    return ("（来自：%s）\n"
-            "你发来的这一条我没有处理：豆包的内容审核把它拦下了，这一轮没有执行任何内容，不要当成已经办过。\n"
-            "被拦的那一条的开头：%s\n"
-            "豆包的原话：%s\n"
-            "要办的事还需要办的话，请重新发一遍；重发后还被拦，就不要再重复发了，把这件事报告给主人。\n"
-            % (me, head, said))
-
-
-def _session_of_sender(name):
-    """机器人名字 → 它的会话编号（对照表 senders.json）。查不到或重名就返回空，不发通知。"""
-    want = (name or "").strip()
-    hits = [k for k, v in _load_sender_map().items() if (v or "").strip() == want]
-    return hits[0] if want and len(hits) == 1 else ""
-
-
-def _own_name():
-    me = (os.environ.get("ORCA_AGENT_SESSION_ID") or "").replace("orca_session_id:", "").strip().lower()
-    return _load_sender_map().get(me, "")
-
-
-def _notify_review_block(name, question, raw):
-    """告诉发消息的机器人「你那一条被豆包的内容审核拦下了，没有处理」。
-    用本桥自己的会话身份发。发不出去只记日志，不影响这一轮。"""
-    now = time.time()
-    recent = [t for t in _review_notice_at.get(name, []) if now - t < 600]
-    if len(recent) >= _REVIEW_NOTICE_MAX:
-        log("内容审核拦截：给「%s」的通知 10 分钟内已有 %d 条，不再发" % (name, len(recent)))
-        return False
-    to = _session_of_sender(name)
-    if not to:
-        log("内容审核拦截：对照表里找不到「%s」对应的会话，没法通知它" % (name,))
-        return False
-    me = _own_name() or "对方"
-    orca = os.environ.get("ORCA_CLI_COMMAND") or os.path.join(
-        os.environ.get("LOCALAPPDATA") or "", "Programs", "orca", "resources", "bin", "orca.exe")
-    env = dict(os.environ)
-    env.pop("ELECTRON_RUN_AS_NODE", None)
-    argv = [orca, "agent", "send", "orca_session_id:" + to, _review_notice_text(me, raw, question)]
-    try:
-        r = subprocess.run(argv, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=60, creationflags=NO_WIN)
-        ok = r.returncode == 0
-        log("内容审核拦截：已通知「%s」（会话 %s）%s" % (name, to[:8], "" if ok else "没发出去：%s" % (r.stderr or r.stdout)[-120:]))
-    except Exception as e:
-        ok = False
-        log("内容审核拦截：通知「%s」没发出去：%r" % (name, e))
-    if ok:
-        recent.append(now)
-        _review_notice_at[name] = recent
-    return ok
-
+
+def _qnorm(s) -> str:
+    return re.sub(r"\s+", "", str(s or ""))
+
+
+def _orca_agent_id() -> str:
+    return (os.environ.get("ORCA_AGENT_SESSION_ID") or "").replace("orca_session_id:", "").strip().lower()
+
+
+def _orca_merged_dir() -> str:
+    return os.path.join(os.path.dirname(LOG_FILE) or HERE, "orca-merged-done",
+                        _orca_agent_id()[:8] or "none")
+
+
+def _orca_queue_waiting(agent_id, skip_text):
+    """Orca 排队表里这个机器人还排着的消息：[(排队序号, 正文)]，按先后。只读；读不到就当没有。"""
+    import sqlite3
+    out, seen = [], set()
+    if not agent_id or not os.path.exists(_ORCA_QUEUE_DB):
+        return out
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % _ORCA_QUEUE_DB.replace("\\", "/"), uri=True, timeout=2)
+        try:
+            rows = con.execute(
+                "select state, position, payload_json from journal_queue_cards where session_id = ? "
+                "order by position", (agent_id,)).fetchall()
+        finally:
+            con.close()
+    except Exception as e:
+        log("读 Orca 的排队表没成功，这一轮不并排队的消息：%r" % (e,))
+        return out
+    _skip = _qnorm(skip_text)
+    for state, _pos, payload in rows:
+        if (state or "") not in _ORCA_QUEUE_STATES:
+            continue                                   # 已送出 / 已撤回 / 被退回的都不算
+        try:
+            card = json.loads(payload or "{}")
+        except Exception:
+            continue
+        if card.get("holdReason"):
+            continue                                   # Orca 因为别的原因压着没发的，不替它做主
+        text = "\n".join(str(b.get("text") or "") for b in (card.get("body") or {}).get("blocks") or []
+                         if isinstance(b, dict)).strip()
+        _t = _qnorm(text)
+        if not _t or _t in seen or (_skip and (_t == _skip or _t in _skip or _skip in _t)):
+            continue                                   # 就是本轮这一条，或者内容重复的
+        if _orca_merged_seen(text):
+            continue                                   # 前面某一轮已经并过：Orca 还没把它标成「已送出」，不再并第二次
+        seen.add(_t)
+        out.append((_pos, text))
+    return out
+
+
+def _orca_merged_mark(texts):
+    """记下「这几条已经并进某一轮处理过」，之后 Orca 把它们送来时只补回执、不重复处理。"""
+    try:
+        d = _orca_merged_dir()
+        os.makedirs(d, exist_ok=True)
+        now = time.time()
+        for f in os.listdir(d):
+            p = os.path.join(d, f)
+            try:
+                if now - os.path.getmtime(p) > _ORCA_MERGED_TTL:
+                    os.remove(p)                       # 太久的记录不再用来认重复
+            except OSError:
+                pass
+        for t in texts:
+            p = os.path.join(d, hashlib.md5(_qnorm(t).encode("utf-8")).hexdigest() + ".ts")
+            try:
+                with open(p, "x", encoding="utf-8") as fh:
+                    fh.write(str(now))
+            except FileExistsError:
+                pass
+    except Exception as e:
+        log("记「已并进前面某一轮」没成功：%r" % (e,))
+
+
+def _orca_merged_seen(text) -> bool:
+    """这条是不是已经并进过某一轮（只看，不作废记录）。"""
+    p = os.path.join(_orca_merged_dir(), hashlib.md5(_qnorm(text).encode("utf-8")).hexdigest() + ".ts")
+    try:
+        return time.time() - os.path.getmtime(p) <= _ORCA_MERGED_TTL
+    except OSError:
+        return False
+
+
+def _orca_merged_done(text) -> bool:
+    p = os.path.join(_orca_merged_dir(), hashlib.md5(_qnorm(text).encode("utf-8")).hexdigest() + ".ts")
+    try:
+        if time.time() - os.path.getmtime(p) > _ORCA_MERGED_TTL:
+            return False
+        os.remove(p)                                   # 认过一次就作废
+    except OSError:
+        return False
+    return True
+
+
+# 12-13：豆包自己的内容审核把这一轮拦下时，回答只有一句固定的话（「该内容涉嫌违反豆包使用规范…」）。
+# 只把这一句交回去，发消息的机器人会以为事情已经办了。所以：
+#   1. 回答后面写明「这一轮没有办成、没有执行任何内容」；
+#   2. 这条消息是别的机器人发来的，就另外给那个机器人发一条通知：没有处理，需要的话重新发一遍。
+# 审核本身是豆包那一侧的，桥不改消息内容、不替它重发，只把「没办成」这件事说清楚。
+_REVIEW_BLOCK_RE = re.compile(r"^该内容涉嫌违反.{0,8}使用规范")
+_REVIEW_BLOCK_NOTE = ("\n\n（这一轮没有办成：豆包自己的内容审核把这条消息拦下了，没有执行任何内容，"
+                      "要办的事也没有开始。不要把它当成已经处理过。）")
+_REVIEW_NOTICE_MARK = "内容审核把它拦下了"
+_review_notice_at = {}          # 对方名字 -> 最近发通知的时刻；同一个对方 10 分钟内最多 3 条，免得来回通知
+_REVIEW_NOTICE_MAX = 3
+
+
+def _is_review_block(answer):
+    """豆包的回答是不是只有内容审核的那句提示。纯函数，有测试覆盖（tests/test_urgent.py）。"""
+    t = (answer or "").strip()
+    return bool(t) and len(t) <= 200 and bool(_REVIEW_BLOCK_RE.search(t))
+
+
+def _review_notice_text(me, raw, question):
+    """发给「发消息的那个机器人」的通知正文。第一行写明来自谁（和机器人直发的规矩一样）。"""
+    head = re.sub(r"\s+", " ", question or "").strip()[:80] or "（空）"
+    said = re.sub(r"\s+", " ", raw or "").strip() or "（没有取到）"
+    return ("（来自：%s）\n"
+            "你发来的这一条我没有处理：豆包的内容审核把它拦下了，这一轮没有执行任何内容，不要当成已经办过。\n"
+            "被拦的那一条的开头：%s\n"
+            "豆包的原话：%s\n"
+            "要办的事还需要办的话，请重新发一遍；重发后还被拦，就不要再重复发了，把这件事报告给主人。\n"
+            % (me, head, said))
+
+
+def _session_of_sender(name):
+    """机器人名字 → 它的会话编号（对照表 senders.json）。查不到或重名就返回空，不发通知。"""
+    want = (name or "").strip()
+    hits = [k for k, v in _load_sender_map().items() if (v or "").strip() == want]
+    return hits[0] if want and len(hits) == 1 else ""
+
+
+def _own_name():
+    me = (os.environ.get("ORCA_AGENT_SESSION_ID") or "").replace("orca_session_id:", "").strip().lower()
+    return _load_sender_map().get(me, "")
+
+
+def _notify_review_block(name, question, raw):
+    """告诉发消息的机器人「你那一条被豆包的内容审核拦下了，没有处理」。
+    用本桥自己的会话身份发。发不出去只记日志，不影响这一轮。"""
+    now = time.time()
+    recent = [t for t in _review_notice_at.get(name, []) if now - t < 600]
+    if len(recent) >= _REVIEW_NOTICE_MAX:
+        log("内容审核拦截：给「%s」的通知 10 分钟内已有 %d 条，不再发" % (name, len(recent)))
+        return False
+    to = _session_of_sender(name)
+    if not to:
+        log("内容审核拦截：对照表里找不到「%s」对应的会话，没法通知它" % (name,))
+        return False
+    me = _own_name() or "对方"
+    orca = os.environ.get("ORCA_CLI_COMMAND") or os.path.join(
+        os.environ.get("LOCALAPPDATA") or "", "Programs", "orca", "resources", "bin", "orca.exe")
+    env = dict(os.environ)
+    env.pop("ELECTRON_RUN_AS_NODE", None)
+    argv = [orca, "agent", "send", "orca_session_id:" + to, _review_notice_text(me, raw, question)]
+    try:
+        r = subprocess.run(argv, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=60, creationflags=NO_WIN)
+        ok = r.returncode == 0
+        log("内容审核拦截：已通知「%s」（会话 %s）%s" % (name, to[:8], "" if ok else "没发出去：%s" % (r.stderr or r.stdout)[-120:]))
+    except Exception as e:
+        ok = False
+        log("内容审核拦截：通知「%s」没发出去：%r" % (name, e))
+    if ok:
+        recent.append(now)
+        _review_notice_at[name] = recent
+    return ok
+
 def _owner_typed(raw: str) -> bool:
     """主人直接在对话里打字发来的消息：不是机器人邮件，也不是群消息。
 
@@ -2099,6 +2207,15 @@ class AcpServer:
             sent_by = _label_sender(question) or _recorded_sender(_raw)
         if sent_by:
             log("这条是机器人「%s」用普通对话方式发来的，不算主人发来的" % sent_by)
+        if _kind == "user" and _orca_merged_done(question):
+            # 这条之前还排在 Orca 里的时候，已经并进前面某一轮一起处理过了：只补回执，不重复处理
+            log("这条已经并进前面某一轮一起处理过，不重复处理")
+            try:
+                self.send_chunk(sid, "（这条已经并进前面某一轮一起处理过了。）\n")
+            except Exception:
+                pass
+            self.reply(rid, {"stopReason": "end_turn"})
+            return
         if not prio and _kind == "user" and not sent_by and _owner_typed(_raw):
             # 主人直接打字发来的：排在所有机器人邮件（包括加急）前面
             prio = "owner"
@@ -2214,6 +2331,13 @@ class AcpServer:
             if merged is None:
                 # 这条已并进前面那一轮一起处理，不用再单独跑；回执由那一轮结尾补
                 return
+            _cards = _orca_queue_waiting(_orca_agent_id(), question) if _kind == "user" else []
+            _cards = _cards[:_ORCA_MERGED_MAX]
+            if _cards:
+                # Orca 自己扣着、还没送给桥的几条：直接读出来并进这一轮（主人取消过的不会被读出来）
+                log("Orca 里还排着 %d 条发给这个机器人的消息，并进这一轮一起处理（已取消的不算）" % len(_cards))
+                _orca_merged_mark([t for _p, t in _cards])
+                merged = list(merged or []) + [(None, t) for _p, t in _cards]
             if merged:
                 # 前面排着的几条普通消息并进这一轮：只叫醒豆包一次，结尾替它们各补一个回执
                 log("排队的 %d 条消息并进这一轮一起处理（会话 %s）" % (len(merged), sid))
@@ -2272,6 +2396,8 @@ class AcpServer:
         12-12：原来要等这一轮答完后的模型清单重读做完才回执，并进来的那几条要多等十几秒。
         """
         for _m in sess.pop("_merged_ack", None) or []:
+            if not _m[0]:
+                continue          # 从 Orca 排队表里直接并进来的：没有对应的回执编号，不用补
             try:
                 self.reply(_m[0], {"stopReason": "end_turn"})
             except Exception:
