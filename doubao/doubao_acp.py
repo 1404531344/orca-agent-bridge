@@ -267,7 +267,7 @@ def _orca_merged_dir() -> str:
                         _orca_agent_id()[:8] or "none")
 
 
-def _orca_queue_waiting(agent_id, skip_text):
+def _orca_queue_waiting(agent_id, skip_text, with_id=False):
     """Orca 排队表里这个机器人还排着的消息：[(排队序号, 正文)]，按先后。只读；读不到就当没有。"""
     import sqlite3
     out, seen = [], set()
@@ -277,7 +277,7 @@ def _orca_queue_waiting(agent_id, skip_text):
         con = sqlite3.connect("file:%s?mode=ro" % _ORCA_QUEUE_DB.replace("\\", "/"), uri=True, timeout=2)
         try:
             rows = con.execute(
-                "select state, position, payload_json from journal_queue_cards where session_id = ? "
+                "select state, position, payload_json, message_id from journal_queue_cards where session_id = ? "
                 "order by position", (agent_id,)).fetchall()
         finally:
             con.close()
@@ -285,7 +285,7 @@ def _orca_queue_waiting(agent_id, skip_text):
         log("读 Orca 的排队表没成功，这一轮不并排队的消息：%r" % (e,))
         return out
     _skip = _qnorm(skip_text)
-    for state, _pos, payload in rows:
+    for state, _pos, payload, _mid in rows:
         if (state or "") not in _ORCA_QUEUE_STATES:
             continue                                   # 已送出 / 已撤回 / 被退回的都不算
         try:
@@ -302,7 +302,7 @@ def _orca_queue_waiting(agent_id, skip_text):
         if _orca_merged_seen(text):
             continue                                   # 前面某一轮已经并过：Orca 还没把它标成「已送出」，不再并第二次
         seen.add(_t)
-        out.append((_pos, text))
+        out.append((_pos, text, _mid or "") if with_id else (_pos, text))
     # 带【加急】的排在最前面，其余按排队先后
     out.sort(key=lambda x: (0 if _urgent_kind(x[1]) == "rush" else 1, x[0] or 0))
     return out
@@ -339,6 +339,76 @@ def _orca_merged_seen(text) -> bool:
         return time.time() - os.path.getmtime(p) <= _ORCA_MERGED_TTL
     except OSError:
         return False
+
+
+_ORCA_RUNTIME_JSON = os.environ.get(
+    "ORCA_RUNTIME_JSON",
+    os.path.join(os.environ.get("APPDATA", r"C:\Users\fz\AppData\Roaming"), "orca", "orca-runtime.json"))
+_ORCA_QUEUE_WITHDRAW = os.environ.get("ORCA_QUEUE_WITHDRAW", "1") != "0"   # 设成 0 就不去掉排队里的消息
+
+
+def _orca_runtime_call(method, params):
+    """向 Orca 本机的内部通道发一次请求（一行一个 JSON），拿回它的结果。
+    连接地址和令牌每次都从 Orca 自己写的运行时文件里现读：Orca 重启后这两样都会变。"""
+    with open(_ORCA_RUNTIME_JSON, encoding="utf-8-sig") as fh:
+        doc = json.load(fh)
+    pipe = [t.get("endpoint") for t in doc.get("transports") or [] if t.get("kind") == "named-pipe"][0]
+    with open(pipe, "r+b", buffering=0) as f:
+        f.write((json.dumps({"id": str(uuid.uuid4()), "method": method, "params": params,
+                             "authToken": doc.get("authToken") or ""}) + "\n").encode("utf-8"))
+        end = time.time() + 3
+        buf = b""
+        while time.time() < end and b"\n" not in buf:
+            chunk = f.read(65536)
+            if chunk:
+                buf += chunk
+            else:
+                time.sleep(0.05)
+        reply = json.loads(buf.decode("utf-8", "replace").strip())
+    if not reply.get("ok"):
+        raise RuntimeError(json.dumps(reply.get("error") or reply.get("result"), ensure_ascii=False)[:200])
+    return reply.get("result")
+
+
+def _orca_queue_withdraw(session_id, message_id, _call=None):
+    """让 Orca 把一条排队消息从「已排队」里去掉。只动排队记录，不影响正在跑的这一轮。
+
+    Orca 没有公开的命令可以做这件事，这里走的是它本机的内部通道，只做「删除排队消息」这一个动作，
+    用的是 Orca 自己存在本机的运行时令牌。12-13 在 Orca 1.4.302 上试通了。
+    Orca 升级后这一步如果被拒绝，只是排队里那几条照旧挂着、等这一轮干完再逐条消失，别的不受影响。
+    """
+    if not _ORCA_QUEUE_WITHDRAW or not session_id or not message_id:
+        return False
+    try:
+        fields = {"messageId": message_id}
+        # Orca 要求随请求带上「内容的校验值」：把方法和参数按固定格式排好再算 sha256
+        fingerprint = hashlib.sha256(json.dumps(
+            {"method": "agentSession.queuedMessageDelete", "sessionId": session_id, "fields": fields},
+            sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+        result = (_call or _orca_runtime_call)("agentSession.queuedMessageDelete", {
+            "messageId": message_id,
+            "envelope": {"sessionId": session_id,
+                         "clientOperationId": "%d-%s" % (int(time.time() * 1000), uuid.uuid4().hex),
+                         "expectedRuntimeFence": None,
+                         "payloadFingerprint": fingerprint}})
+        return bool(((result or {}).get("value") or {}).get("deleted"))
+    except Exception as e:
+        log("让 Orca 把一条排队消息从「已排队」里去掉没成功（不影响这一轮）：%r" % (e,))
+        return False
+
+
+def _orca_withdraw(session_id, message_ids):
+    """并进这一轮的几条已经一并处理了，不用再挂在 Orca 的「已排队」里：让 Orca 把它们去掉。
+    放在后台做，不耽误这一轮开始干活。"""
+    message_ids = [m for m in (message_ids or []) if m]
+    if not _ORCA_QUEUE_WITHDRAW or not session_id or not message_ids:
+        return
+
+    def _run():
+        done = sum(1 for m in message_ids if _orca_queue_withdraw(session_id, m))
+        log("并进这一轮的 %d 条排队消息，已让 Orca 从「已排队」里去掉 %d 条" % (len(message_ids), done))
+
+    threading.Thread(target=_run, daemon=True).start()
 
 
 def _orca_merged_done(text) -> bool:
@@ -2335,13 +2405,14 @@ class AcpServer:
             if merged is None:
                 # 这条已并进前面那一轮一起处理，不用再单独跑；回执由那一轮结尾补
                 return
-            _cards = _orca_queue_waiting(_orca_agent_id(), question) if _kind == "user" else []
+            _cards = _orca_queue_waiting(_orca_agent_id(), question, True) if _kind == "user" else []
             _cards = _cards[:_ORCA_MERGED_MAX]
             if _cards:
                 # Orca 自己扣着、还没送给桥的几条：直接读出来并进这一轮（主人取消过的不会被读出来）
                 log("Orca 里还排着 %d 条发给这个机器人的消息，并进这一轮一起处理（已取消的不算）" % len(_cards))
-                _orca_merged_mark([t for _p, t in _cards])
-                merged = list(merged or []) + [(None, t) for _p, t in _cards]
+                _orca_merged_mark([t for _p, t, _m in _cards])
+                _orca_withdraw(_orca_agent_id(), [m for _p, _t, m in _cards])
+                merged = list(merged or []) + [(None, t) for _p, t, _m in _cards]
             if merged:
                 # 前面排着的几条普通消息并进这一轮：只叫醒豆包一次，结尾替它们各补一个回执
                 log("排队的 %d 条消息并进这一轮一起处理（会话 %s）" % (len(merged), sid))
@@ -2411,12 +2482,13 @@ class AcpServer:
             return
         while not stop.wait(2.0):
             try:
-                hit = [t for _p, t in _orca_queue_waiting(agent, "") if _urgent_kind(t) == "break"]
+                hit = [(t, m) for _p, t, m in _orca_queue_waiting(agent, "", True) if _urgent_kind(t) == "break"]
                 if not hit:
                     continue
-                text = hit[0]
+                text = hit[0][0]
                 log("发现一条【打断】还扣在 Orca 的排队表里（发的时候没带立刻送达）：现在就停掉正在跑的这一轮，直接处理它")
                 _orca_merged_mark([text])
+                _orca_withdraw(agent, [hit[0][1]])
                 if self._interrupt_running(sid):
                     threading.Thread(target=self._orca_break_turn, args=(sid, sess, text), daemon=True).start()
                 return
