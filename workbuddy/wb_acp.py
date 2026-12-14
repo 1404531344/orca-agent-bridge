@@ -454,6 +454,34 @@ def _has_review_text(text):
 
 _MERGE_NOTE = "（干活时又收到 %d 条消息，已并进这一轮一起处理，不用再排队；内容重复的只按一条处理。）\n\n"
 
+# 12-14：并进来的那几条（尤其是从 Orca 的「已排队」里去掉的那几条）在聊天里看不到原文，
+# 所以在回答里放一个折叠块：默认只显示一行标题，点开才看到每条的原文。
+# Orca 的回答区认 <details> 折叠块，条件是 <details> 单独占一行、下一行紧跟 <summary>标题</summary>。
+# 想关掉：设环境变量 WB_MERGE_DETAILS=0。
+_MERGE_DETAILS = os.environ.get("WB_MERGE_DETAILS", "1") != "0"
+_MERGE_DETAIL_MAX = 2000          # 每条最多显示这么多字
+
+
+def _merge_details(named):
+    """并进这一轮的几条消息 → 回答里的折叠块。named：[(发件人的名字, 消息原文)]，名字可以是空；
+    名字为空时看消息第一行有没有「（来自：某某）」。纯函数，有测试覆盖（tools\\test_merge_details_qw_wb.py）。"""
+    parts = ["<summary>并进这一轮的 %d 条消息（点开看原文）</summary>" % len(named)]
+    for i, item in enumerate(named):
+        name, text = (item if isinstance(item, (tuple, list)) else ("", item))
+        body = str(text or "").strip()
+        if not name:
+            _m = re.match(r"^[（(]来自[:：]([^）)\n]{1,40})[）)]", body)
+            if _m:
+                name = _m.group(1).strip()
+        if len(body) > _MERGE_DETAIL_MAX:
+            body = body[:_MERGE_DETAIL_MAX] + "\n…（后面还有 %d 字，这里没有显示）" % (len(body) - _MERGE_DETAIL_MAX)
+        for tag in ("</details", "<details", "</summary", "<summary"):
+            body = re.sub(re.escape(tag), tag[0] + "\u200b" + tag[1:], body, flags=re.I)
+        parts.append("**第 %d 条%s**\n\n%s" % (i + 1, "（来自：%s）" % name if name else "", body or "（空）"))
+    return "\n\n<details>\n" + parts[0] + "\n\n" + "\n\n".join(parts[1:]) + "\n\n</details>\n\n"
+
+
+
 # ---- 12-13：把 Orca 自己扣着的排队消息并进这一轮（做法和豆包桥相同）----------------------
 # 机器人干活时新来的消息，Orca 不送给桥，扣在它自己的排队记录里，等这一轮干完才一条一条放出来，
 # 于是一条消息占一轮。这里在每一轮开始时只读 Orca 的排队表，把这个机器人还排着、没被主人取消的
@@ -1913,6 +1941,13 @@ class LocalAcp:
                              poll=(0.25 if prio else 2.0))
             if from_:
                 emit("（来自：%s）\n" % "、".join(from_))
+            # 并进这一轮的几条消息：回答里放一个可点开的折叠块（点开才看到每条的原文）
+            try:
+                _merged_texts = [str(m[2]) for m in merged] + [str(t) for _p, t, _m in _cards]
+                if _merged_texts and _MERGE_DETAILS:
+                    emit(_merge_details([("", _t) for _t in _merged_texts]))
+            except Exception as e:
+                log("并进来的消息折叠块没有发出去（不影响这一轮）：%r" % (e,))
             self.active += 1
             self.running[sid] = first
             # 这一轮跑着的时候，盯着 Orca 的排队表：有没有【打断】被扣在里面（发的人没带立刻送达）
