@@ -86,7 +86,7 @@ t0 = time.time()
 while not ran and time.time() - t0 < 8:
     time.sleep(0.05)
 time.sleep(0.2)
-ok("机器人来信：回答的第一段写明来自谁", bool(ran) and texts()[:1] == ["（来自：豆包分身）\n"], texts()[:3])
+ok("机器人来信：回答的第一段写明来自谁", bool(ran) and len(texts()) >= 1 and texts()[0].startswith("（来自：豆包分身｜"), texts()[:3])
 
 # 第二条是主人直接打字的：排队等上一轮，轮到它时写明「来自：你」
 run(2, "把 #12 做完")
@@ -109,14 +109,14 @@ def wait_ran(n):
 
 run(3, "（来自：豆包）\n#170 给你，只读诊断，先不碰设备。")
 wait_ran(3)
-ok("机器人直发（第一行写了来自谁）：写明来自那个机器人", any(t.startswith("（来自：豆包）") for t in texts()), texts())
+ok("机器人直发（第一行写了来自谁）：写明来自那个机器人", any(t.startswith("（来自：豆包｜") for t in texts()), texts())
 m.SENT_LOG_FILE = os.path.join(tmp, "sent-by-bot.jsonl")
 with open(m.SENT_LOG_FILE, "w", encoding="utf-8") as fh:
     fh.write(json.dumps({"t": time.time(), "to": "", "from": "豆包分身",
                          "text": "#171 给你，这条是发消息的工具直接发进对话的"}, ensure_ascii=False) + "\n")
 run(4, "#171 给你，这条是发消息的工具直接发进对话的")
 wait_ran(4)
-ok("机器人直发（工具留了记录）：写明来自那个机器人", any(t.startswith("（来自：豆包分身）") for t in texts()), texts())
+ok("机器人直发（工具留了记录）：写明来自那个机器人", any(t.startswith("（来自：豆包分身｜") for t in texts()), texts())
 ok("记录里没有的句子不乱认", m._recorded_sender("#999 这一句不在记录里") == "")
 print("FAILED(%d)" % len(bad) if bad else "ALL PASS")
 sys.exit(1 if bad else 0)

@@ -462,23 +462,110 @@ _MERGE_DETAILS = os.environ.get("QW_MERGE_DETAILS", "1") != "0"
 _MERGE_DETAIL_MAX = 2000          # 每条最多显示这么多字
 
 
+def _short(text, limit):
+    """压成一行并截短：超过 limit 个字时，尽量断在标点处，末尾加「…」。"""
+    t = re.sub(r"\s+", " ", (text or "").strip())
+    if len(t) <= limit:
+        return t
+    cut = t[:limit]
+    last = None
+    for mm in re.finditer(r"[，。；、！？,;!?]", cut[8:]):
+        last = mm
+    if last:
+        return cut[:8 + last.start()] + "…"
+    return cut.rstrip("，、；,; ") + "…"
+
+
+_MAIL_TAG_RE = re.compile(r"──── From:[^\n]*?\(\s*([a-z_]+)\s*\)[^\n]*?────")
+_MAIL_SUBJ_RE = re.compile(r"(?m)^[ \t]*Subject:[ \t]*(.+?)[ \t]*$")
+_LABEL_START_RE = re.compile(r"^[（(]来自[:：]([^）)\n]{1,30})[）)]")
+_MAIL_KIND = {"status": "回信", "question": "提问", "handoff": "派单", "escalation": "求救",
+              "result": "交结果", "report": "报告"}
+
+
+def _digest_parts(name, text):
+    """一条收到的消息 → (抬头, 开头那句话的前缀, 开头那句话, 正文)。纯函数，有测试覆盖。
+
+    抬头   ：「来自：豆包分身｜回信 #328「遗忘之穴进洞崩…」」
+    前缀   ：对方是在提问就写「问」，其它写「说」
+    开头   ：正文第一句，最多 50 个字
+    正文   ：去掉邮件头（From / Subject 行）和邮件工具自动加的固定说明以后的原文
+    """
+    t = (text or "").replace("\r\n", "\n")
+    lines = t.split("\n")
+    want = (name or "").strip()
+    mt = _MAIL_TAG_RE.search(t)
+    tag = (mt.group(1).lower() if mt else "")
+    ms = _MAIL_SUBJ_RE.search(t)
+    subj = (ms.group(1).strip() if ms else "")
+    label_at, rest = -1, ""
+    for i, ln in enumerate(lines[:8]):
+        mm = _LABEL_START_RE.match(ln.strip())
+        if mm:
+            if not want:
+                want = mm.group(1).strip()
+            label_at, rest = i, ln.strip()[len(mm.group(0)):].strip()
+            break
+    start = 0
+    if mt:
+        start = [k for k, ln in enumerate(lines) if "──── From:" in ln][0] + 1
+    if label_at >= start:
+        start = label_at + 1
+    kept = [rest] if rest else []
+    for ln in lines[start:]:
+        s = ln.strip()
+        if s.startswith("[Reply:") or s.startswith("[Agent mail") or s.startswith("────"):
+            break
+        if s.startswith("Subject:"):
+            continue
+        kept.append(ln)
+    body = "\n".join(kept).strip()
+    replied = False
+    while True:
+        mm = re.match(r"^(?:Re|RE|回复|答复|回答)\s*[:：]\s*", subj)
+        if not mm:
+            break
+        replied, subj = True, subj[mm.end():].strip()
+    subj = re.sub(r"^(?:[\【\[][^\】\]]{1,12}[\】\]]\s*)+", "", subj).strip()
+    task = ""
+    for src in (subj, body):
+        mm = re.search(r"#\d{2,6}", src or "")
+        if mm:
+            task = mm.group(0)
+            break
+    kind = ("回信" if replied else _MAIL_KIND.get(tag, tag or ""))
+    parts = ["来自：" + (want or "未署名")]
+    if kind:
+        parts.append(kind + (" " + task if task else ""))
+    if subj:
+        parts.append("「%s」" % _short(subj, 30))
+    lead = "问" if (tag == "question" and not replied) else "说"
+    return "｜".join(parts), lead, _short(body, 50), body
+
+
+def _incoming_line(name, text):
+    """回答最前面的那一行：谁发来的、是回信还是提问、关于哪个任务、开头说了什么。主人自己打字的照旧写「你」。"""
+    if (name or "").strip() == "你":
+        return "（来自：你）"
+    head, lead, said, _body = _digest_parts(name, text)
+    return ("（%s｜%s：%s）" % (head, lead, said)) if said else ("（%s）" % head)
+
+
 def _merge_details(named):
-    """并进这一轮的几条消息 → 回答里的折叠块。named：[(发件人的名字, 消息原文)]，名字可以是空；
-    名字为空时看消息第一行有没有「（来自：某某）」。纯函数，有测试覆盖（tools\\test_merge_details_qw_wb.py）。"""
+    """并进这一轮的几条消息 → 回答里的折叠块。named：[(发件人的名字, 消息原文)]，名字可以是空。
+    纯函数，有测试覆盖。"""
     parts = ["<summary>并进这一轮的 %d 条消息（点开看原文）</summary>" % len(named)]
     for i, item in enumerate(named):
         name, text = (item if isinstance(item, (tuple, list)) else ("", item))
-        body = str(text or "").strip()
-        if not name:
-            _m = re.match(r"^[（(]来自[:：]([^）)\n]{1,40})[）)]", body)
-            if _m:
-                name = _m.group(1).strip()
+        head, _lead, _said, body = _digest_parts(name, text)
         if len(body) > _MERGE_DETAIL_MAX:
             body = body[:_MERGE_DETAIL_MAX] + "\n…（后面还有 %d 字，这里没有显示）" % (len(body) - _MERGE_DETAIL_MAX)
         for tag in ("</details", "<details", "</summary", "<summary"):
             body = re.sub(re.escape(tag), tag[0] + "\u200b" + tag[1:], body, flags=re.I)
-        parts.append("**第 %d 条%s**\n\n%s" % (i + 1, "（来自：%s）" % name if name else "", body or "（空）"))
+        parts.append("**第 %d 条 · %s**\n\n%s" % (i + 1, head, body or "（空）"))
     return "\n\n<details>\n" + parts[0] + "\n\n" + "\n\n".join(parts[1:]) + "\n\n</details>\n\n"
+
+
 
 
 
@@ -2243,7 +2330,7 @@ class LocalAcp:
                 poll=(0.25 if prio else 2.0),
                 max_wait=BUSY_MAX_WAIT)
             if from_:
-                emit("（来自：%s）\n" % "、".join(from_))
+                emit(_incoming_line(from_[0], question) + "\n")
             # 并进这一轮的几条消息：回答里放一个可点开的折叠块（点开才看到每条的原文）
             try:
                 _merged_texts = [str(m[2]) for m in merged] + [str(t) for _p, t, _m in _cards]

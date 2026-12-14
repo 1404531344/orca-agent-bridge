@@ -280,7 +280,7 @@ def test_sender():
         t0 = time.time()
         while not ran and time.time() - t0 < 8:
             time.sleep(0.05)
-        ok = bool(ran) and first_text(0) == "（来自：豆包分身）\n"
+        ok = bool(ran) and first_text(0).startswith("（来自：豆包分身｜回信")
         bad += 0 if ok else 1
         print(("  PASS  " if ok else "  FAIL  ") + "机器人来信：回答的第一段写明来自谁" + ("" if ok else "  实际 %r" % (first_text(0) if sent else None)))
         srv.handle({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {
@@ -307,7 +307,7 @@ def test_sender():
             time.sleep(0.05)
         hold.set()
         time.sleep(0.3)
-        ok = any(t.startswith("（来自：豆包）") for t in live_texts())
+        ok = any(t.startswith("（来自：豆包｜") for t in live_texts())
         bad += 0 if ok else 1
         print(("  PASS  " if ok else "  FAIL  ") + "机器人直发（第一行写了来自谁）：写明来自那个机器人" + ("" if ok else "  实际 %r" % texts[-3:]))
         hold.clear()
@@ -323,7 +323,7 @@ def test_sender():
             time.sleep(0.05)
         hold.set()
         time.sleep(0.3)
-        ok = any(t.startswith("（来自：豆包分身）") for t in live_texts())
+        ok = any(t.startswith("（来自：豆包分身｜") for t in live_texts())
         bad += 0 if ok else 1
         print(("  PASS  " if ok else "  FAIL  ") + "机器人直发（工具留了记录）：写明来自那个机器人" + ("" if ok else "  实际 %r" % live_texts()[-3:]))
         acp.SENT_LOG_FILE = old_log
