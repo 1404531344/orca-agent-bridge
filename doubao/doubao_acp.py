@@ -240,6 +240,34 @@ _QUEUE_NOTE = {
 }
 _QUEUE_NOTE["owner"] = "（这是主人直接发来的消息：已排在所有机器人邮件前面，当前这一轮结束后马上处理）\n\n"
 _MERGE_NOTE = "（干活时又收到 %d 条消息，已并进这一轮一起处理，不用再排队；内容重复的只按一条处理。）\n\n"
+# 12-14：并进来的那几条已经从 Orca 的「已排队」里去掉了，聊天里就看不到它们原来写了什么。
+# 所以在回答里放一个折叠块：默认只显示一行标题，点开才看到每条的原文。
+# Orca 的回答区认 <details> 折叠块，条件是 <details> 单独占一行、下一行紧跟 <summary>标题</summary>。
+# 想关掉：设环境变量 DOUBAO_MERGE_DETAILS=0。
+_MERGE_DETAILS = os.environ.get("DOUBAO_MERGE_DETAILS", "1") != "0"
+_MERGE_DETAIL_MAX = 2000          # 每条最多显示这么多字
+
+
+def _merge_details(named):
+    """并进这一轮的几条消息 → 回答里的折叠块。named：[(发件人的名字, 消息原文)]，名字可以是空。
+    纯函数，有测试覆盖（tests/test_merge_details.py）。"""
+    parts = ["<summary>并进这一轮的 %d 条消息（点开看原文）</summary>" % len(named)]
+    for i, item in enumerate(named):
+        name, text = (item if isinstance(item, (tuple, list)) else ("", item))
+        body = str(text or "").strip()
+        if not name:
+            # 排队的那几条在对照表里查不到发件人：用消息第一行的「（来自：谁）」
+            _m = re.match(r"^[（(]来自[:：]([^）)\n]{1,40})[）)]", body)
+            if _m:
+                name = _m.group(1).strip()
+        if len(body) > _MERGE_DETAIL_MAX:
+            body = body[:_MERGE_DETAIL_MAX] + "\n…（后面还有 %d 字，这里没有显示）" % (len(body) - _MERGE_DETAIL_MAX)
+        for tag in ("</details", "<details", "</summary", "<summary"):
+            body = re.sub(re.escape(tag), tag[0] + "\u200b" + tag[1:], body, flags=re.I)
+        parts.append("**第 %d 条%s**\n\n%s" % (i + 1, "（来自：%s）" % name if name else "", body or "（空）"))
+    return "\n\n<details>\n" + parts[0] + "\n\n" + "\n\n".join(parts[1:]) + "\n\n</details>\n\n"
+
+
 
 # ---- 12-13：回答里的文件路径让 Orca 显示成可以点击的链接 ------------------------------------
 # 在 Orca 里实测（让豆包test 回显七种写法）：只有机器人的回答会自动变成链接；路径在磁盘上
@@ -2696,13 +2724,21 @@ class AcpServer:
             self.active += 1
             # 回答最前面先写这一轮回的是谁发来的消息（并进来的那几条的发件人也列上）
             from_ = []
-            for key in [(sid, rid)] + [(sid, m[0]) for m in merged]:
+            _merged_named = []        # 并进来的每一条：(发件人的名字, 原文)，回答里放折叠块用
+            for _i, key in enumerate([(sid, rid)] + [(sid, m[0]) for m in merged]):
                 n = self._senders.pop(key, "")
                 if n and n not in from_:
                     from_.append(n)
+                if _i:
+                    _merged_named.append((n, merged[_i - 1][1]))
             sess["_from_names"] = list(from_)      # 这一轮是哪些机器人发来的（内容审核拦截时要通知它们）
             if from_:
                 self.send_chunk(sid, "（来自：%s）\n" % "、".join(from_))
+            if _merged_named and _MERGE_DETAILS:
+                try:
+                    self.send_chunk(sid, _merge_details(_merged_named))
+                except Exception as e:
+                    log("并进来的消息折叠块没有发出去（不影响这一轮）：%r" % (e,))
             try:
                 if _review_in == "only":
                     log("收到的这条消息只有豆包内容审核的提示，没有正文，不叫醒豆包：%r" % q.strip()[:60])
