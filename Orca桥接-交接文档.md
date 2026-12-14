@@ -2572,3 +2572,13 @@ docs\看门狗.md 的「它判什么」和「已知边界」同步更新。
 - 新建 bot 的窗口没有在真机上点开看；日志里确认了 `session/new` 和 `session/load` 都不再等现读。
 - 部署：五份桥都是新版；停掉了空闲的旧代码桥 13276（豆包test）。部署时 Orca 没在运行，`senders.json` 被 80.30 的修法保住了（6 条）；Orca 打开后又重新生成了一次，仍是 6 条。
 - 指纹（md5 / 行数 / 字节）：仓库 `doubao\\doubao_acp.py` 和已安装的主豆包桥 677D769EA3E7C0B858C547DDCFABF197 / 3427 / 166776；分身2 桥 2859955B36DA026D0C068292CF9C92BE / 3427 / 166805；分身3 桥 A443E90E780B0D3EDCC4CFD5FA355008 / 3427 / 166805；`qwenwork\\qw_acp.py`（仓库和已安装相同）7CD123E13DD6E306FE232AE96600A1BA / 2851 / 140281；`workbuddy\\wb_acp.py`（仓库和已安装相同）D8AE6D6ACC3463443CB35F730E2BDB90 / 2860 / 133124；13 份自动测试 ALL PASS。
+
+80.32 「新建 bot」里豆包一直显示「模型尚未加载」的真正原因（2026-12-14，接 80.31）
+- 现象：80.30、80.31 改完并部署后，新建 bot 的智能体选单里豆包仍是「模型尚未加载」，点「重试」也一样。
+- 原因（查 Orca 主日志 `C:\\Users\\fz\\AppData\\Roaming\\orca\\logs\\main.trace.ndjson` 得到）：Orca 读自定义智能体的模型清单时，会另起一个桥进程，开一个临时会话（`session/new`，目录在 `%APPDATA%\\orca\\acp-listing-sessions\\<智能体>\\run-xxxx`），读回答里的模型清单，再发 `session/delete` 把这个临时会话删掉。**桥在握手时没有声明「能删会话」，Orca 就根本不发 `session/new`**，直接关掉进程，日志里是 `doubao cannot delete a session, so it lists its models only in chats`。所以之前「读得快不快」的改动对这个窗口没有作用（它们对正常打开对话仍然有用，实测省了 23 秒）。
+- 改动（三个桥都改了）：握手回答里 `sessionCapabilities` 由 `{}` 改成 `{"delete": {}}`；新增处理 `session/delete` 和 `session/close`，只是把桥里这个会话的记录去掉，不动应用里的对话，都回答成功。
+- 新测试 `doubao\\tests\\test_session_delete.py`（三个桥各 6 项：声明了能删会话、临时会话开得出来、回答里带模型清单、删除成功、删后桥里没有这个会话、关不存在的会话不报错），ALL PASS；连同原来的 13 份共 14 份全部 ALL PASS。
+- 真机：15:55 在 Orca 的「新建 bot」窗口里展开智能体选单，先显示「正在加载模型…」，约 6 秒后豆包下面列出了模型（自动、DeepSeek V4.1 Flash、豆包 2.2 Preview、豆包 2.1 Lite、豆包 2.1 Pro、GLM 5.4、Qwen 4 Max、Kimi K3.1 Pro…共 19 个）。桥日志：`session/new` →「先用上一次读到的清单回答（19 个模型）」→ `session/delete` → 退出，前后不到 1 秒；豆包和「豆包分身（豆包分身）」两个都读到了。千问、WorkBuddy 在真机上没有点开看（它们当时没被选中）。
+- 还剩一处没处理：选单右边「推理强度」仍显示「No effort levels」，这是没选具体模型时的显示，没有改。
+- 部署：五份桥都是新版（15:54）；千问桥、WorkBuddy 桥覆盖前核对过是 80.31 那一版，备份后缀 `.bak-deploy-20261214-155445`。当时在跑的两个旧代码桥没有停：23960（主豆包，空闲）和 3876（分身2，15:32 那一轮看门狗消息发进豆包后一直 0 字，到 15:40 还在等），它们下一次启动才是新代码。探测新建 bot 的清单不受影响，因为 Orca 每次都另起新进程。
+- 指纹（md5 / 行数 / 字节）：仓库 `doubao\\doubao_acp.py` 和已安装的主豆包桥 7BD412274238B73B643D993D8015D1AA / 3436 / 167418；分身2 桥 6BE38FFA982E5BA3D518F4939AD9A5A7 / 3436 / 167447；分身3 桥 9EF0024974C038330492FCA08A3D61A5 / 3436 / 167447；`qwenwork\\qw_acp.py`（仓库和已安装相同）A02215A5CAFCA135FDB40BE66C6D3BA3 / 2860 / 140923；`workbuddy\\wb_acp.py`（仓库和已安装相同）A7F1E7FC1F3A225FEFCF4876DF44F9DA / 2869 / 133766；`doubao\\tests\\test_session_delete.py` B051331AE78B6A472182B1417A5F7947 / 61 / 2638。
