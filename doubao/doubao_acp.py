@@ -2528,7 +2528,10 @@ class AcpServer:
                         "audio": False,
                         "embeddedContext": True,
                     },
-                    "sessionCapabilities": {},
+                    # 12-14：Orca 新建 bot 前会先开一个临时会话读模型清单、读完删掉它。
+                    # 桥不声明「能删会话」，Orca 就不读清单（日志：cannot delete a session, so it
+                    # lists its models only in chats），下拉里一直是「模型尚未加载」。
+                    "sessionCapabilities": {"delete": {}},
                 },
                 "authMethods": [],
             })
@@ -2588,6 +2591,12 @@ class AcpServer:
             # 实测缓存过期时现读要 23 秒，Orca 在这段时间里不把消息送给桥。
             self.reply(rid, {"configOptions": self.config_options(quick=True)})
             self.refresh_async(sid)
+            return
+        if method in ("session/delete", "session/close"):
+            # 只是忘掉这个会话在桥里的记录，不动应用里的对话
+            with self.lock:
+                self.sessions.pop(params.get("sessionId"), None)
+            self.reply(rid, {})
             return
         if method in ("session/set_mode", "session/set_session_mode"):
             self.reply(rid, {})
