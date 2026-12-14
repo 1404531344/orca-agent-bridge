@@ -1,6 +1,6 @@
 # Orca 桥接（豆包 / WorkBuddy）交接文档
 
-> 日期：2026-12-05 首版，2026-12-14 多次更新（最近一次 11:30）
+> 日期：2026-12-05 首版，2026-12-14 多次更新（最近一次 14:50，见 80.30）
 > 范围：Orca 客户端把「豆包桌面版」和「WorkBuddy」当作原生聊天 agent 使用的本地桥
 > 状态：暂停传导、首轮设定、请求解析均已通过完整回归（第 14 节）；**一键安装还没接入豆包注入，全新 Orca 需手动跑 5.5**
 
@@ -31,6 +31,7 @@
 | --- | --- |
 | 豆包桥：加急和打断的识别、排队顺序、消息进来后开始跑、模型清单不重复读、日志轮转 | 在 `doubao` 目录下 `python tests\test_urgent.py` |
 | 任意一份桥：主人消息识别、排队合并 | 在仓库根目录 `python tools\test_merge_owner.py <桥文件>` |
+| 任意一份桥：没写「来自」的消息，是不是按 Orca 的记录认出主人打字的 | 在仓库根目录 `python doubao\tests\test_typed_by_host.py`（三个桥各 10 项） |
 | 千问桥、WorkBuddy 桥：消息进来、排队、合并、回执 | `python tools\test_prompt_path.py --bridge <千问桥> --bridge <WorkBuddy 桥>` |
 | 三处豆包的桥和取字脚本是不是和仓库一致 | `python tools\deploy_doubao.py --check` |
 
@@ -2550,3 +2551,15 @@ docs\看门狗.md 的「它判什么」和「已知边界」同步更新。
 - 部署与进程：三份豆包桥用 `tools\\deploy_doubao.py` 更新；千问桥、WorkBuddy 桥手动覆盖（覆盖前核对过是 80.28 部署的那一版，备份后缀 `.bak-deploy-20261214-111239`）。停掉过两个空闲的旧代码桥进程：主豆包的 4028（11:12 停，11:22 在 Orca 里给豆包发了一条测试消息后它自己用新代码重新起来，进程 21604，回了「看到了」）；豆包分身的 28560 没有手动停，它在 11:23 自己退出了（日志写「stdin EOF -> exit」），之后没有再起来。到 11:26 为止只有主豆包的桥在运行，而且已经是新代码；千问、WorkBuddy、豆包test、豆包分身、分身2、分身3 的桥当时都没有在运行，它们下次启动时才会用上新代码。
 - 没有处理的：Orca 命令行发邮件报 terminal_not_found 的原因没有查明；折叠块和新的一行在 Orca 窗口里的显示效果没有亲眼看；千问、WorkBuddy 桥没有真机实测。
 - 指纹（md5 / 行数 / 字节）：仓库 `doubao\\doubao_acp.py` 和已安装的主豆包桥 BB0CB4D4876EF4574E013C7B6F61ACA2 / 3332 / 161365；分身2 桥 1D455EFFEA76DBBAACB27DB9417F062A / 3332 / 161394；分身3 桥 857E8ACB6F692AD00DC2E25ACA4CD72B / 3332 / 161394；`qwenwork\\qw_acp.py`（仓库和已安装相同）6056CC326296D8EDE0677CFD4601BC5D / 2762 / 135583；`workbuddy\\wb_acp.py`（仓库和已安装相同）4D691ED93B9F8E4E1B6A87EF736C3953 / 2772 / 128521；`doubao\\tests\\test_merge_details.py` 979DE687EFBC51A0DC15D703DA55CFF9 / 101 / 6593；`tools\\test_merge_details_qw_wb.py` 8676FE957F42954EB4E6097B557595AE / 92 / 5748；`doubao\\tests\\test_urgent.py` 90731BAD4183DECB26FC2A67D76E99A3 / 389 / 21130；`tools\\test_sender_qw_wb.py` 88206E95983476A15AD0ACE4303F5200 / 148 / 6903。
+
+80.30 没写「（来自：某某）」的机器人消息不再显示成「（来自：你）」；新建 bot 时豆包模型清单不再等 27 秒（2026-12-14，接 80.29）
+- 现象一：用户没有给豆包分身发消息，它的回答上方却出现「（来自：你）」。实际是会话 A79AF0EB 用普通对话发了「#333 续（单号不变…）」，没写「（来自：某某）」、没有邮件头，桥查不到发件人，就默认当成主人发的，还按主人消息排到了队首。
+- 依据：只读打开 Orca 数据库 `C:\\Users\\fz\\AppData\\Roaming\\orca\\agent-session-domain.db`，表 `journal_items`，`payload_json` 里 `body.typedBy` 为 `{"by": "host"}` 的是主人在窗口里打字发的；机器人用 agent send 发来的没有这个字段。13:27:59 那条（会话 d0f76820…，sequence 6273）没有标记；13:26:31 主人打给豆包的「现在任务到哪？」有标记。
+- 改动一（豆包桥、千问桥、WorkBuddy 桥都改了）：新增 `ORCA_DB_FILE`（可用环境变量改）和 `_typed_by_host(question, db_file=None, session_id=None, wait=1.2, now=None)`。只查自己这个会话最近 12 条 user 记录；8 个字以上的按结尾 120 字或互相包含对，不到 8 个字的要整句一样才算对上（两个字以下不查）。查到没有标记 → 发件人记成「机器人」，日志写「Orca 的记录里这一句不是主人打字发来的」；查到有标记 → 日志写「…是主人在窗口里打字的」；没查到 → 照旧。只读打开，最多等 1.2 秒。
+- 改动二（只改豆包桥）：`load_catalog(force=False, quick=False)`。`session/new`（新建 bot）时先用缓存文件 `D:\\Tools\\doubao-agent\\models.json` 里上一次读到的清单回答，后台再重读；现读失败时也沿用上一次的清单，不再用兜底清单。日志写「catalog: 先用上一次读到的清单回答（N 个模型），后台再重读」。
+- 验证：新增 `doubao\\tests\\test_typed_by_host.py`（三个桥各 10 项，临时建库），连同原来 12 份共 13 份自动测试全部 ALL PASS。
+- 部署：三份豆包桥用 `tools\\deploy_doubao.py` 更新；千问桥、WorkBuddy 桥手动覆盖（覆盖前核对过是 80.29 那一版，备份后缀 `.bak-deploy-20261214-144348`）。停掉了空闲的旧代码桥 19260（分身2 路径，14:32 启动，那一轮因为「新开的豆包窗口 30 秒内没有加载出来」没拿到答案）。到 14:50 没有任何桥在运行，下次启动用的都是新代码。
+- 部署时顺带修的一个坑：`tools\\deploy_doubao.py` 每次都会跑 `tools\\orca_senders.py` 重新生成 `D:\\Tools\\doubao-agent\\senders.json`；Orca 没在运行时列表是空的，原来会把对照表清成 `{}`，所有机器人的名字就都查不到。现在列表为空时保留原来那份、不覆盖（仓库和 `D:\\Tools\\orca-env\\` 两份都已更新）。这次的对照表已按 6 个机器人恢复。
+- **真机没有做成**：部署完时 Orca 已经关着（`orca status` 显示 not_running，只剩 crashpad-handler 和 daemon-entry 两个残留进程），没法在窗口里发消息验证。两个不确定点仍然没验证：①桥收到消息时 Orca 是否已经把这条记录写进数据库（若写在后面，主人打字的短消息会多等 1.2 秒后照旧处理，机器人消息则仍会显示「（来自：你）」）；②新建 bot 时模型下拉是否不再显示「模型尚未加载」。
+- 没有处理的：会话 A79AF0EB 不在 Orca 名单和 `senders.json` 里，它的邮件显示成「机器人 A79AF0EB」。
+- 指纹（md5 / 行数 / 字节）：仓库 `doubao\\doubao_acp.py` 和已安装的主豆包桥 6FD749906AFF3AFC59478EE912CF3D35 / 3413 / 165707；分身2 桥 6DD607C2B5AEF12AEBDCB6149E02898F / 3413 / 165736；分身3 桥 8D8948EBE30F9603A0314F2B37EF87EF / 3413 / 165736；`qwenwork\\qw_acp.py`（仓库和已安装相同）2F45433D010C4952A65999F5FE969FC0 / 2832 / 139001；`workbuddy\\wb_acp.py`（仓库和已安装相同）1112D08C07D8AAD3FD1ABFD7CB8BCFF9 / 2842 / 131939；`doubao\\tests\\test_typed_by_host.py` ACD9329530D5C4DD316A70C65F25A317 / 95 / 5071；`tools\\orca_senders.py`（仓库和 orca-env 相同）2BE1B55703CD499D01F18D741A79E37A / 125 / 5200。

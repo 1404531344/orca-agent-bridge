@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -846,6 +847,67 @@ SENT_LOG_FILE = os.environ.get("ORCA_SENT_LOG") or os.path.join(
 _LABEL_RE = re.compile(
     r"^\s*(?:[\【\[](?:加急|打断)[\】\]]\s*)?[（(]来自[:：]\s*([^）)\n]{1,30})[）)]")   # 前面带【加急】也认
 _LABEL_LEAD = re.compile(r"[（(]来自[:：]\s*[^）)\n]{1,30}[）)]\s*")              # 行首的「（来自：某某）」，认标记时跳过它
+
+
+ORCA_DB_FILE = os.environ.get("ORCA_DB_FILE") or os.path.join(
+    os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Roaming"),
+    "orca", "agent-session-domain.db")
+
+
+def _typed_by_host(question, db_file=None, session_id=None, wait=1.2, now=None):
+    """这一句是不是主人在 Orca 窗口里打字发来的：到 Orca 自己的记录里查。
+
+    12-14 实测：Orca 的记录里，主人打字发的消息上带着 typedBy: {by: host}；机器人用 agent send
+    发来的没有这个标记。机器人发消息时没在第一行写「（来自：某某）」、发消息的工具也没留记录的，
+    原来只能当成主人发来的，回答上方就写成「（来自：你）」，还排到队首。现在多这一步。
+    只读打开数据库。返回 True（主人打字）/ False（不是主人打字）/ ""（记录里还没找到这一句）。
+    纯函数，有测试覆盖（tests/test_typed_by_host.py）。
+    """
+    q = re.sub(r"\s+", "", question or "")
+    if len(q) < 2:
+        return ""
+    sid = (session_id or (os.environ.get("ORCA_AGENT_SESSION_ID") or ""))
+    sid = sid.replace("orca_session_id:", "").strip().lower()
+    path = db_file or ORCA_DB_FILE
+    if not sid or not path or not os.path.exists(path):
+        return ""
+    try:
+        import sqlite3
+    except Exception:
+        return ""
+    tail = q[-120:]
+    t0 = time.time() if now is None else now
+    while True:
+        try:
+            con = sqlite3.connect("file:%s?mode=ro" % path.replace("\\", "/"), uri=True, timeout=1)
+            try:
+                rows = con.execute(
+                    "select payload_json from journal_items where session_id=? and message_role='user' "
+                    "order by sequence desc limit 12", (sid,)).fetchall()
+            finally:
+                con.close()
+        except Exception:
+            return ""
+        for (p,) in rows:
+            try:
+                j = json.loads(p)
+            except Exception:
+                continue
+            body = j.get("body") if isinstance(j, dict) else None
+            if not isinstance(body, dict):
+                continue
+            text = "".join(b.get("text") or "" for b in body.get("blocks") or [] if isinstance(b, dict))
+            t = re.sub(r"\s+", "", text)
+            if len(q) < 8:
+                # 短消息（「继续」「好的」）不能用「谁包含谁」去对，要整句一样才算
+                if t == q:
+                    return bool(body.get("typedBy"))
+                continue
+            if len(t) >= 8 and (t[-120:] == tail or t in q or q in t):
+                return bool(body.get("typedBy"))
+        if time.time() - t0 >= wait:
+            return ""
+        time.sleep(0.2)
 
 
 def _label_sender(question):
@@ -1917,6 +1979,14 @@ class LocalAcp:
         sent_by = ""
         if _kind == "user" and not ("──── From:" in _raw or "room message" in _raw):
             sent_by = _label_sender(question) or _recorded_sender(_raw)
+            if not sent_by:
+                _host = _typed_by_host(question)
+                if _host is False:
+                    # Orca 的记录里找到了这一句，上面没有「主人在窗口里打字」的标记：是别的会话发来的
+                    sent_by = "机器人"
+                    log("Orca 的记录里这一句不是主人打字发来的（没有 typedBy 标记），按机器人发来的处理")
+                elif _host is True:
+                    log("Orca 的记录里这一句是主人在窗口里打字的（typedBy: host）")
         if sent_by:
             log("这条是机器人「%s」用普通对话方式发来的，不算主人发来的" % sent_by)
         if _kind == "user" and _orca_merged_done(question):

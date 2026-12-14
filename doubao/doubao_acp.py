@@ -17,6 +17,7 @@ import heapq
 import json
 import os
 import re
+import sqlite3
 import subprocess
 
 # 12-08：子进程一律无窗口启动。dbask / dbmodel 是控制台程序，不加这个会自己
@@ -1241,6 +1242,67 @@ _LABEL_RE = re.compile(
 _LABEL_LEAD = re.compile(r"[（(]来自[:：]\s*[^）)\n]{1,30}[）)]\s*")              # 行首的「（来自：某某）」，认标记时跳过它
 
 
+ORCA_DB_FILE = os.environ.get("ORCA_DB_FILE") or os.path.join(
+    os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Roaming"),
+    "orca", "agent-session-domain.db")
+
+
+def _typed_by_host(question, db_file=None, session_id=None, wait=1.2, now=None):
+    """这一句是不是主人在 Orca 窗口里打字发来的：到 Orca 自己的记录里查。
+
+    12-14 实测：Orca 的记录里，主人打字发的消息上带着 typedBy: {by: host}；机器人用 agent send
+    发来的没有这个标记。机器人发消息时没在第一行写「（来自：某某）」、发消息的工具也没留记录的，
+    原来只能当成主人发来的，回答上方就写成「（来自：你）」，还排到队首。现在多这一步。
+    只读打开数据库。返回 True（主人打字）/ False（不是主人打字）/ ""（记录里还没找到这一句）。
+    纯函数，有测试覆盖（tests/test_typed_by_host.py）。
+    """
+    q = re.sub(r"\s+", "", question or "")
+    if len(q) < 2:
+        return ""
+    sid = (session_id or (os.environ.get("ORCA_AGENT_SESSION_ID") or ""))
+    sid = sid.replace("orca_session_id:", "").strip().lower()
+    path = db_file or ORCA_DB_FILE
+    if not sid or not path or not os.path.exists(path):
+        return ""
+    try:
+        import sqlite3
+    except Exception:
+        return ""
+    tail = q[-120:]
+    t0 = time.time() if now is None else now
+    while True:
+        try:
+            con = sqlite3.connect("file:%s?mode=ro" % path.replace("\\", "/"), uri=True, timeout=1)
+            try:
+                rows = con.execute(
+                    "select payload_json from journal_items where session_id=? and message_role='user' "
+                    "order by sequence desc limit 12", (sid,)).fetchall()
+            finally:
+                con.close()
+        except Exception:
+            return ""
+        for (p,) in rows:
+            try:
+                j = json.loads(p)
+            except Exception:
+                continue
+            body = j.get("body") if isinstance(j, dict) else None
+            if not isinstance(body, dict):
+                continue
+            text = "".join(b.get("text") or "" for b in body.get("blocks") or [] if isinstance(b, dict))
+            t = re.sub(r"\s+", "", text)
+            if len(q) < 8:
+                # 短消息（「继续」「好的」）不能用「谁包含谁」去对，要整句一样才算
+                if t == q:
+                    return bool(body.get("typedBy"))
+                continue
+            if len(t) >= 8 and (t[-120:] == tail or t in q or q in t):
+                return bool(body.get("typedBy"))
+        if time.time() - t0 >= wait:
+            return ""
+        time.sleep(0.2)
+
+
 def _label_sender(question):
     """正文第一行是不是机器人自己写的「（来自：某某）」；是就返回名字。"""
     m = _LABEL_RE.match(question or "")
@@ -1613,24 +1675,31 @@ def _conversation_pages():
             if t.get("type") == "page" and CONV_URL.search(t.get("url") or "")]
 
 
-def load_catalog(force=False):
+def load_catalog(force=False, quick=False):
 
     """返回 {models, efforts, current_model, current_effort}，优先用缓存。
 
     注意：推理强度档位是**跟着模型走的**（有的模型只有「自动」一档），
     所以缓存里额外记一个 efforts_model；模型变了就得重读。
     """
-    if not force and os.path.exists(CATALOG_CACHE):
+    _prev = None
+    if os.path.exists(CATALOG_CACHE):
         try:
             with open(CATALOG_CACHE, encoding="utf-8") as fh:
                 data = json.load(fh)
-            if (time.time() - float(data.get("ts") or 0) < CATALOG_TTL and data.get("models")
-                    and not data.get("fallback")
+            if (data.get("models") and not data.get("fallback")
                     and set(data.get("models") or []) != set(FALLBACK_MODELS)
                     and not _looks_like_efforts(data.get("models"))):
-                return data
+                if not force and (quick or time.time() - float(data.get("ts") or 0) < CATALOG_TTL):
+                    # 12-14：新建机器人时 Orca 要先拿到模型清单才显示下拉。现读一次要十几秒
+                    # （豆包窗口不在对话页时更久），下拉就一直显示「模型尚未加载」。
+                    # quick 时先用上一次读到的清单回答，后台再重读（refresh_async）。
+                    if quick:
+                        log("catalog: 先用上一次读到的清单回答（%d 个模型），后台再重读" % len(data["models"]))
+                    return data
+                _prev = data
         except Exception:
-            pass
+            _prev = None
     data = {"ts": time.time(), "models": list(FALLBACK_MODELS),
             "efforts": list(FALLBACK_EFFORTS), "current_model": None, "current_effort": None,
             "efforts_model": None}
@@ -1693,6 +1762,10 @@ def load_catalog(force=False):
         # 读不到时用兜底清单，但不写缓存：写了会被当成有效结果用 6 小时
         data["fallback"] = True
         log("catalog: 读不到豆包浮层，用兜底清单（不写缓存，下次重读）")
+    if data.get("fallback") and _prev:
+        # 这次没读到真的清单：用上一次读到的，不用兜底清单
+        log("catalog: 这次没读到清单，沿用上一次读到的（%d 个模型）" % len(_prev.get("models") or []))
+        return _prev
     if not data.get("fallback"):
         try:
             with open(CATALOG_CACHE, "w", encoding="utf-8") as fh:
@@ -2142,12 +2215,12 @@ class AcpServer:
         self.intended = {}          # Orca 明确要求过的 model / effort
         self.reported = {}          # 上一次报给 Orca 的 model / effort
 
-    def get_catalog(self):
+    def get_catalog(self, quick=False):
         if self.catalog is None:
-            self.catalog = load_catalog()
+            self.catalog = load_catalog(quick=quick)
         return self.catalog
 
-    def config_options(self, refresh=False):
+    def config_options(self, refresh=False, quick=False):
         """当前会话的 configOptions。
 
         - mode 必须带 category='mode'，否则 Orca 读不到权限模式，会被判成
@@ -2158,7 +2231,7 @@ class AcpServer:
           session/new 会被卡住、模型下拉迟迟不出现。真实值由 refresh_async
           （后台读一次）和每轮 dbask 回报的 model 事件来纠正。
         """
-        cat = self.get_catalog()
+        cat = self.get_catalog(quick=quick)
         models = cat.get("models") or list(FALLBACK_MODELS)
         efforts = cat.get("efforts") or list(FALLBACK_EFFORTS)
         if refresh:
@@ -2480,7 +2553,7 @@ class AcpServer:
             log("session/new -> %s (cwd=%s, systemPrompt=%d chars, 落盘=%s)"
                 % (sid, cwd, len(sys_prompt), settings_file or "无"))
             # 先拿缓存立刻回，模型下拉秒出；真实值在后台读到了再推
-            self.reply(rid, {"sessionId": sid, "configOptions": self.config_options()})
+            self.reply(rid, {"sessionId": sid, "configOptions": self.config_options(quick=True)})
             self.refresh_async(sid)
             return
         if method == "session/load":
@@ -2632,6 +2705,14 @@ class AcpServer:
         sent_by = ""
         if _kind == "user" and not ("──── From:" in _raw or "room message" in _raw):
             sent_by = _label_sender(question) or _recorded_sender(_raw)
+            if not sent_by:
+                _host = _typed_by_host(question)
+                if _host is False:
+                    # Orca 的记录里找到了这一句，上面没有「主人在窗口里打字」的标记：是别的会话发来的
+                    sent_by = "机器人"
+                    log("Orca 的记录里这一句不是主人打字发来的（没有 typedBy 标记），按机器人发来的处理")
+                elif _host is True:
+                    log("Orca 的记录里这一句是主人在窗口里打字的（typedBy: host）")
         if sent_by:
             log("这条是机器人「%s」用普通对话方式发来的，不算主人发来的" % sent_by)
         if _kind == "user" and _orca_merged_done(question):
