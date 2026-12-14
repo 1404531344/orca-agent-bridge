@@ -99,6 +99,17 @@ def main(argv):
             print("  %s  →  %s" % (k, v))
         return 0
     data = build()
+    if not data:
+        # 12-14：Orca 没在运行时列表是空的，原来会把已有的对照表清成空的，回答上方的发件人名字就全查不到。
+        # 列表为空时保留原来那份，不清空。
+        try:
+            with open(OUT, encoding="utf-8") as fh:
+                old = json.load(fh)
+        except Exception:
+            old = {}
+        if old:
+            print("这次没有列到机器人（Orca 没在运行？），保留原来的 %s（%d 条），没有覆盖" % (OUT, len(old)))
+            return 1
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     tmp = OUT + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
