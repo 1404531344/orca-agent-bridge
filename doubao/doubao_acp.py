@@ -2208,6 +2208,7 @@ class AcpServer:
         # 每个会话一个带优先级的排队闸门（见 _TurnGate）：【打断】【加急】排到普通消息前面
         self.turn_gates = {}
         self._senders = {}       # (会话, 请求编号) -> 这条消息是谁发来的
+        self._host_seen = {}     # (会话, 请求编号) -> (这一句的原文, 是不是已确认主人打字)
         self.current = None         # 正在跑的 prompt 线程信息
         self.active = 0             # 正在跑的轮数（stdin EOF 时据此决定要不要按停）
         self.mode = "default"       # 当前上报给 Orca 的权限模式（agent 侧取值）
@@ -2583,7 +2584,9 @@ class AcpServer:
                 }
             log("session/load -> %s (systemPrompt=%d chars, 落盘=%s, 复用=%s)"
                 % (sid, len(sys_prompt), settings_file or "无", _old_chat or "无"))
-            self.reply(rid, {"configOptions": self.config_options()})
+            # 12-14：打开已有机器人的对话也一样，先用上一次读到的清单回答，后台再重读。
+            # 实测缓存过期时现读要 23 秒，Orca 在这段时间里不把消息送给桥。
+            self.reply(rid, {"configOptions": self.config_options(quick=True)})
             self.refresh_async(sid)
             return
         if method in ("session/set_mode", "session/set_session_mode"):
@@ -2703,6 +2706,7 @@ class AcpServer:
         question, _kind = _extract_user_text(parts, user_parts)
         # 是不是机器人用普通对话方式发来的：正文第一行的「（来自：某某）」，或者发消息的工具留的记录
         sent_by = ""
+        _host = None
         if _kind == "user" and not ("──── From:" in _raw or "room message" in _raw):
             sent_by = _label_sender(question) or _recorded_sender(_raw)
             if not sent_by:
@@ -2734,6 +2738,7 @@ class AcpServer:
                                          sent_by or _sender_name(_raw, _load_sender_map()))
         except Exception:
             self._senders[(sid, rid)] = ""
+        self._host_seen[(sid, rid)] = (question if _kind == "user" else "", _host is True)
         if _kind == "sys_only":
             log("Orca 只发了宿主管控前缀、没有用户话，这一轮不发")
             sess["first"] = False
@@ -2894,6 +2899,15 @@ class AcpServer:
             _merged_named = []        # 并进来的每一条：(发件人的名字, 原文)，回答里放折叠块用
             for _i, key in enumerate([(sid, rid)] + [(sid, m[0]) for m in merged]):
                 n = self._senders.pop(key, "")
+                _seen = self._host_seen.pop(key, None)
+                if n == "你" and _seen and not _seen[1] and _seen[0]:
+                    # 出回答前再查一次 Orca 的记录（这时这一句肯定已经写进去了）
+                    try:
+                        if _typed_by_host(_seen[0], wait=0) is False:
+                            n = "机器人"
+                            log("出回答前又查了一次 Orca 的记录：这一句不是主人打字发来的，回答上方不写「来自：你」")
+                    except Exception:
+                        pass
                 if n and n not in from_:
                     from_.append(n)
                 if _i:

@@ -1151,14 +1151,17 @@ def load_catalog(force=False):
     Orca 的模型下拉里就只剩下几个模型。）
     """
     fallback = list(FALLBACK_MODELS)
-    if not force and os.path.exists(CATALOG_CACHE):
+    cached = None
+    if os.path.exists(CATALOG_CACHE):
         try:
             with open(CATALOG_CACHE, encoding="utf-8") as fh:
                 data = json.load(fh)
-            if (time.time() - float(data.get("ts") or 0) < CATALOG_TTL and data.get("models")
+            if (data.get("models")
                     and not data.get("fallback")
                     and set(data.get("models") or []) != set(fallback)):
-                return data
+                if not force and time.time() - float(data.get("ts") or 0) < CATALOG_TTL:
+                    return data
+                cached = data       # 过期了，但仍是上一次读到的有效清单：现读失败时沿用
         except Exception:
             pass
     data = {"ts": time.time(), "models": fallback, "current": None}
@@ -1174,6 +1177,9 @@ def load_catalog(force=False):
     except Exception as e:
         log("读模型菜单失败：%r" % (e,))
         reset_cdp()
+    if not models and cached:
+        log("catalog: 这次没读到模型菜单，沿用上一次读到的清单（%d 个模型）" % len(cached["models"]))
+        return cached
     if models:
         data["models"] = models
     else:
@@ -1550,6 +1556,7 @@ class LocalAcp:
         # 排队闸门（见 _TurnGate）：【打断】【加急】排到普通消息前面
         self.turn_gate = _TurnGate()
         self._senders = {}          # (会话, 请求编号) -> 这条消息是谁发来的，留给回答的最前面显示
+        self._host_seen = {}     # (会话, 请求编号) -> (这一句的原文, 是不是已确认主人打字)
         self.running = {}         # 正在跑的轮：会话 id -> 是否首轮（带着设定）
         self.catalog = None
         self.intended = {}
@@ -1561,7 +1568,7 @@ class LocalAcp:
             self.catalog = load_catalog()
         return self.catalog
 
-    def config_options(self, refresh=True):
+    def config_options(self, refresh=True, quick=False):
         """configOptions：mode（必须带 category='mode'）、model（category='model'）。
 
         currentValue 一定现读应用里的真实模型——Orca 有 adoptSatisfiedWrite：
@@ -1569,12 +1576,12 @@ class LocalAcp:
         「在 Orca 里换模型 → WorkBuddy 真的换」成立。
         """
         cat = self.get_catalog()
-        if refresh and cat.get("fallback"):
+        if refresh and not quick and cat.get("fallback"):
             # 上次没读到菜单：现在重读一次，别让内置短名单一直占着模型下拉
             self.catalog = cat = load_catalog(force=True)
         models = list(cat.get("models") or FALLBACK_MODELS)
         cur = None
-        if refresh:
+        if refresh and not quick:
             try:
                 cur = live_current()
             except Exception as e:
@@ -1715,7 +1722,7 @@ class LocalAcp:
                                       "cancelled": threading.Event()}
             log("session/new -> %s（%s，instructions %d 字，来自 %s）"
                 % (sid, "首轮" if _first else "续用当前对话", len(instr), src or "无"))
-            self.reply(rid, {"sessionId": sid, "configOptions": self.config_options()})
+            self.reply(rid, {"sessionId": sid, "configOptions": self.config_options(quick=True)})
             return
         if method == "session/load":
             sid = params.get("sessionId") or ("wb-%s" % uuid.uuid4().hex[:16])
@@ -1906,6 +1913,15 @@ class LocalAcp:
         out = []
         for key in [(sid, rid)] + [(m[1], m[0]) for m in merged if isinstance(m, tuple) and len(m) > 2]:
             n = self._senders.pop(key, "")
+            _seen = self._host_seen.pop(key, None)
+            if n == "你" and _seen and not _seen[1] and _seen[0]:
+                # 出回答前再查一次 Orca 的记录（这时这一句肯定已经写进去了）
+                try:
+                    if _typed_by_host(_seen[0], wait=0) is False:
+                        n = "机器人"
+                        log("出回答前又查了一次 Orca 的记录：这一句不是主人打字发来的，回答上方不写「来自：你」")
+                except Exception:
+                    pass
             if n and n not in out:
                 out.append(n)
         return out
@@ -1977,6 +1993,7 @@ class LocalAcp:
         question, _kind = _extract_user_text(parts, user_parts)
         # 是不是机器人用普通对话方式发来的：正文第一行的「（来自：某某）」，或者发消息的工具留的记录
         sent_by = ""
+        _host = None
         if _kind == "user" and not ("──── From:" in _raw or "room message" in _raw):
             sent_by = _label_sender(question) or _recorded_sender(_raw)
             if not sent_by:
@@ -2034,6 +2051,7 @@ class LocalAcp:
             self._senders[(sid, rid)] = sent_by or _sender_name(_raw, _load_sender_map())
         except Exception:
             self._senders[(sid, rid)] = ""
+        self._host_seen[(sid, rid)] = (question if _kind == "user" else "", _host is True)
         first = sess["first"] and _kind != "tidy"     # 整理记忆不涉及设定注入
         sess["first"] = False
         sys_prompt = (sess.get("system_prompt") or "").strip()
