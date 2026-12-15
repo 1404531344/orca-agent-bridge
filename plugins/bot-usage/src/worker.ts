@@ -600,7 +600,7 @@ function barInfo(now: number, s: ReturnType<typeof scheduleInfo>): { src: string
   // 基础条图片 840x132，条区域 x=20..820；下方指针行是整宽的百分比
   const pct = ((20 + frac * 800) / 840) * 100
   return {
-    src: 'assets/bar.png',
+    src: 'assets/bar-small.png',
     alt: s.text,
     text: s.text,
     peak: s.peak,
