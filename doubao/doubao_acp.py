@@ -1104,6 +1104,20 @@ def _load_sender_map():
         return {}
 
 
+def _refresh_sender_map(names):
+    """对照表里查不到这个会话编号时，向 Orca 现要一份最新的（同进程 30 秒内只试一次，见 orca_senders.refresh）。
+    拿不到新表就原样返回 names。"""
+    try:
+        p = r"D:\Tools\orca-env"
+        if p not in sys.path:
+            sys.path.insert(0, p)
+        import orca_senders
+        fresh = orca_senders.refresh(names, path=SENDER_MAP_FILE)
+        return fresh if fresh else names
+    except Exception:
+        return names
+
+
 def _mail_sender(raw, names):
     """机器人邮件的头部写着发件人的会话编号，换成名字。"""
     m = re.search(r"──── From:\s*(.+?)\s*────", raw or "")
@@ -1112,7 +1126,13 @@ def _mail_sender(raw, names):
         return ""
     uid = _UUID_RE.search(head)
     if uid:
-        return names.get(uid.group(0).lower()) or ("机器人 " + uid.group(0)[:8])
+        sid = uid.group(0).lower()
+        name = names.get(sid)
+        if not name:
+            # 新建/改名机器人后对照表可能是旧的：当场向 Orca 现要一份（节流，失败不影响显示）
+            names = _refresh_sender_map(names) or {}
+            name = names.get(sid)
+        return name or ("机器人 " + uid.group(0)[:8])
     return re.sub(r"\([^)]*\)", "", head).strip() or ""      # 没有编号：按原来写的名字
 
 

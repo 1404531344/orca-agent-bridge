@@ -56,6 +56,18 @@ function speedText(s: number | null): string {
   return s == null ? '—' : s.toFixed(1) + ' tok/s'
 }
 
+/** 缓存命中率 = 缓存命中 token ÷ 全部输入 token（未命中输入 + 缓存读 + 缓存写）；没有输入数据时为 null。 */
+function hitRate(u: { input: number; cacheRead: number; cacheWrite: number }): number | null {
+  const prompt = u.input + u.cacheRead + u.cacheWrite
+  if (prompt <= 0) return null
+  return u.cacheRead / prompt
+}
+
+function hitText(u: { input: number; cacheRead: number; cacheWrite: number }): string {
+  const r = hitRate(u)
+  return r == null ? '—' : (r * 100).toFixed(1) + '%'
+}
+
 function pad2(n: number): string {
   return n < 10 ? '0' + n : String(n)
 }
@@ -312,14 +324,14 @@ function BotCard({ b, snap }: { b: BotUsageItem; snap: UsageSnapshot }) {
         {b.session.total > 0 || b.today.cost != null ? (
           <KeyValue
             items={[
-              { label: '今日', value: tok(b.today.total) + ' · ' + money(b.today.cost) },
-              { label: '累计', value: tok(b.session.total) + ' · ' + money(b.session.cost) }
+              { label: '今日', value: tok(b.today.total) + ' · ' + money(b.today.cost) + ' · 命中 ' + hitText(b.today) },
+              { label: '累计', value: tok(b.session.total) + ' · ' + money(b.session.cost) + ' · 命中 ' + hitText(b.session) }
             ]}
           />
         ) : null}
         {latest ? (
           <Row justify="between">
-            <Text size="xs" muted>最近一轮</Text>
+            <Text size="xs" muted>最近一轮 · 命中 {hitText(latest.usage)}</Text>
             <Text size="xs">
               {turnTime(latest.endAt, snap.at)} · {turnDur(latest)} · {money(latest.usage.cost)}
             </Text>

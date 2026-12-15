@@ -9,11 +9,15 @@
 
 什么时候要重跑：在 Orca 里新建、删除、改名机器人以后。`deploy_doubao.py` 部署完也会自动跑一次。
 查不到的编号，桥会显示成「机器人 编号前 8 位」，不影响收发消息。
+
+2026-12-15 起自动：三处桥（doubao_acp / wb_acp / qw_acp）查到对照表里没有的编号时，
+会自动调这里的 refresh() 向 Orca 现要一份最新表并写回，不用再手动重跑；手动重跑也仍然可以。
 """
 import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 OUT = os.environ.get("DOUBAO_SENDER_MAP") or r"D:\Tools\doubao-agent\senders.json"
@@ -84,6 +88,54 @@ def build():
             # 同一个机器人有多个对话时，保留先有的名字；没有的才补上
             out.setdefault(sid, name)
     return out
+
+
+_REFRESH_LOCK = threading.Lock()
+_last_refresh_at = [0.0]
+
+
+def refresh(names=None, path=None, min_interval=30.0, force=False):
+    """向 Orca 现要一份最新的「会话编号 → 机器人名字」表，合并写回对照文件，返回合并后的表。
+
+    给桥用：收到某条机器人消息、它的会话编号在对照表里查不到时当场刷新一次，
+    新建/删除/改名机器人后不用等谁手动重跑脚本。
+    - names：调用方手里现有的表（会并进去）；不传就读 path。
+    - path：对照文件路径；默认 OUT（也认环境变量 DOUBAO_SENDER_MAP）。
+    - min_interval：同一个进程里两次 refresh 至少隔这么久（秒）；force=True 例外。
+    - Orca 没在运行、或没列到任何机器人时，不改文件，原样返回现有的表（可能是空 dict）。
+    """
+    target = path or OUT
+    now = time.time()
+    with _REFRESH_LOCK:
+        if not force and now - _last_refresh_at[0] < min_interval:
+            return dict(names) if names else {}
+        _last_refresh_at[0] = now
+        try:
+            fresh = build() or {}
+        except Exception:
+            fresh = {}
+        if not fresh:
+            return dict(names) if names else {}
+        merged = {}
+        try:
+            with open(target, encoding="utf-8") as fh:
+                old = json.load(fh)
+            if isinstance(old, dict):
+                merged.update(old)
+        except Exception:
+            pass
+        if names:
+            merged.update(names)
+        merged.update(fresh)          # 最新的 Orca 名字优先（改名后立刻生效）
+        try:
+            os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+            tmp = "%s.%d.tmp" % (target, os.getpid())
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(merged, fh, ensure_ascii=False, indent=1)
+            os.replace(tmp, target)
+        except Exception:
+            pass
+        return merged
 
 
 def main(argv):
