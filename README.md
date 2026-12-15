@@ -154,6 +154,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 | 改了什么 | 以前 → 现在 |
 |---|---|
 | 机器人互发消息显示「来自：机器人」 | Orca 的 `orca agent send` 只传正文、不带发件人；桥只能靠「正文第一行（来自：某某）」或 `sent-by-bot.jsonl` 认出谁发的，两样都没有就显示「（来自：机器人｜说：…）」 → 新增统一发送入口 `tools/bot_send.py`（部署到 `D:\Tools\orca-env\bot_send.py`）：`python D:\Tools\orca-env\bot_send.py bot:<对方名字> --from <自己的名字> --text "<正文>"`。自动在正文第一行补「（来自：名字）」（【打断】/【加急】开头时排在标记后）、记 `sent-by-bot.jsonl`、带标记时自动补 `--now`；6 个在用机器人的 SOUL.md 和仓库两份人设模板改成统一走它。桥侧保留 `_echo_sender` 作兜底（到发件方回答里找「消息内容：…」回执，12-14 起已部署）。自测：`python tools\test_bot_send.py`、`python doubao\tests\test_echo_sender.py` |
+| 看门狗叫醒会把长任务打断 | 看门狗/停摆判定的提醒消息带 `--now`，Orca 收到后会先 `session/cancel` 打断对方正在跑的那一轮，再送新消息；长任务被顶掉，而新消息又排在豆包还没停的任务后面、等到超时（显示「等答案超时了（豆包在跑长任务）」） → `watchdog.ps1` 4 处与 `stall_judge.py` 1 处去掉 `--now`，改走正常排队：空闲 bot 立刻收到，正在跑长任务的等这一轮结束后照常处理 |
 
 </details>
 
