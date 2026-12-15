@@ -30,6 +30,7 @@ import time
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_BRIDGE = os.path.join(REPO, "doubao", "doubao_acp.py")
 SRC_DBASK = os.path.join(REPO, "doubao", "dbask.py")
+SRC_COMMON = os.path.join(REPO, "bridge_common.py")
 TEST = os.path.join(REPO, "tools", "test_merge_owner.py")
 KEEP_BACKUPS = 2
 
@@ -68,9 +69,10 @@ def render(inst):
     bridge = _swap(bridge, MARK_DBASK, 'r"%s")' % inst["dbask"], "取字脚本路径")
     dbask = _swap(dbask, MARK_CDP, '"http://127.0.0.1:%d")' % inst["port"], "调试端口")
     dbask = _swap(dbask, MARK_PORT, '"DOUBAO_CDP_PORT", "%d"))' % inst["port"], "调试端口（端口值）")
+    common = _read(SRC_COMMON).decode("utf-8").replace("\r\n", "\n")
     out = {}
-    for name, text in (("bridge", bridge), ("dbask", dbask)):
-        path = inst[name]
+    for name, text in (("bridge", bridge), ("dbask", dbask), ("common", common)):
+        path = inst[name] if name in inst else os.path.join(os.path.dirname(inst["bridge"]), "bridge_common.py")
         crlf = os.path.exists(path) and b"\r\n" in _read(path)
         out[name] = text.replace("\n", "\r\n") if crlf else text
     return out
@@ -131,7 +133,9 @@ def main(argv):
     changed, failed = {}, []
     for inst in INSTANCES:
         want = render(inst)
-        for kind in ("bridge", "dbask"):
+        for kind in ("bridge", "dbask", "common"):
+            if kind == "common":
+                inst = dict(inst, common=os.path.join(os.path.dirname(inst["bridge"]), "bridge_common.py"))
             path = inst[kind]
             have = _read(path) if os.path.exists(path) else None
             label = "%s 的 %s" % (inst["name"], os.path.basename(path))
@@ -142,23 +146,27 @@ def main(argv):
                 print("不一致  " + label)
                 failed.append(label)
                 continue
-            if have is None:
+            if have is None and kind != "common":
                 failed.append(label + "（文件不存在）")
                 print("没部署  " + label + "：原来的文件不在，不新建")
                 continue
-            bak = "%s.bak-deploy-%s" % (path, stamp)
-            shutil.copy2(path, bak)
+            bak = None
+            if have is not None:
+                bak = "%s.bak-deploy-%s" % (path, stamp)
+                shutil.copy2(path, bak)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "wb") as fh:
                 fh.write(want[kind].encode("utf-8"))
             try:
                 py_compile.compile(path, doraise=True)
             except Exception as e:
-                shutil.copy2(bak, path)
+                if bak:
+                    shutil.copy2(bak, path)
                 failed.append(label)
                 print("没部署  %s：写进去的文件有语法错误，已换回原来的（%r）" % (label, e))
                 continue
             changed[path] = inst["name"]
-            print("已更新  %s（备份 %s）" % (label, os.path.basename(bak)))
+            print("已更新  %s（%s）" % (label, ("备份 " + os.path.basename(bak)) if bak else "新文件，无备份"))
     if check_only:
         print("\n" + ("有 %d 处和仓库源码不一致" % len(failed) if failed else "各处都和仓库源码一致"))
         return 1 if failed else 0
@@ -171,7 +179,7 @@ def main(argv):
             print("        %s 的旧备份清掉 %d 份" % (os.path.basename(path), n))
     if os.path.exists(TEST):
         # 这个检查是给桥（doubao_acp.py）用的；取字脚本（dbask.py）不是桥，不参加
-        bridges = [p for p in sorted(changed) if os.path.basename(p) != "dbask.py"]
+        bridges = [p for p in sorted(changed) if os.path.basename(p).endswith("_acp.py")]
         if bridges:
             print("\n跑一遍不连应用的排队测试")
             if subprocess.run([sys.executable, TEST] + bridges).returncode:

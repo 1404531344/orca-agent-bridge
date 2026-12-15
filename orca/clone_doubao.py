@@ -21,7 +21,7 @@ import sys
 import time
 
 BRIDGE_FILES = ("dbask.py", "dom.json", "keywords.json",
-                "labels.json", "replace.json", "mode.txt")
+                "labels.json", "replace.json", "mode.txt", "bridge_common.py")
 
 
 def _deploy_root() -> str:
