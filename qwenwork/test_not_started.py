@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 
-BRIDGE = sys.argv[1] if len(sys.argv) > 1 else r"D:\Tools\qw-office\qw_acp.py"
+BRIDGE = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "qw_acp.py")
 os.environ["QW_NOT_STARTED_TIMEOUT"] = "4"
 os.environ["QW_NOT_STARTED_BUSY_TIMEOUT"] = "12"
 
