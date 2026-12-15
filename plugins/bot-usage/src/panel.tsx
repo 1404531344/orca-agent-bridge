@@ -1,6 +1,7 @@
 import {
   atom,
   Badge,
+  Box,
   Card,
   Collapsible,
   Heading,
@@ -278,7 +279,20 @@ function BotCard({ b, snap }: { b: BotUsageItem; snap: UsageSnapshot }) {
   return (
     <Card>
       <Stack gap="xs">
-        {isDeepSeekBot(b) && snap.barSrc ? <Image src={snap.barSrc} alt={snap.barAlt} size="full" fit="contain" /> : null}
+        {isDeepSeekBot(b) && snap.barSrc ? (
+          <Stack gap="none">
+            <Row justify="end">
+              <Text size="sm" weight="semibold" tone={snap.barPeak ? 'warning' : 'accent'}>
+                {snap.barText}
+              </Text>
+            </Row>
+            <Row gap="none" align="center" wrap={false} width="100%">
+              <Box width={(Math.round(snap.barPct) + '%') as any} height={16} shrink={false} />
+              <Text size="xs" muted>▼</Text>
+            </Row>
+            <Image src={snap.barSrc} alt={snap.barAlt} size="full" fit="contain" />
+          </Stack>
+        ) : null}
         <Row justify="between" align="center">
           <Text weight="semibold">{b.name}</Text>
           <BalanceText snap={snap} b={b} />
