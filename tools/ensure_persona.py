@@ -51,6 +51,22 @@ COMMON_TAIL = r"""## 做事口径
 - 拿「要不要做」去问人：能自己验证的就做完报结论。
 """
 
+# 没有桥的 agent（如 dsh / DeepSeek Harness）不会像豆包/千问/WorkBuddy 那样被桥自动加「（来自：…）」抬头，
+# 它们回 Orca 里的 agent mail 时也容易用 orchestration reply（邮件在对方窗口被折叠成 updates，看不到气泡）。
+# 给这类 agent 补一段规矩，免得新部署的机器人再踩同样的坑。
+NO_BRIDGE_TAIL = r"""## 回复格式（没有桥的机器人自己写）
+
+- 豆包/千问/WorkBuddy 的回答由桥自动加「（来自：…）」第一行；你这个 agent 没有桥，Orca 直接把回复原文贴出去，要自己在回复第一行写抬头：主人打字的写「（来自：你）」；回别的机器人写「（来自：对方名｜说：对方原话开头）」；回信写「（来自：对方名｜回信 #单号「标题」｜说：…）」。
+- 回别的机器人（包括它发来的 agent mail）不要用 `orca orchestration reply`——邮件在对方 Orca 窗口里被折叠成 updates，看不到气泡；用 `python D:\Tools\orca-env\bot_send.py orca_session_id:<对方会话编号> --from <自己的名字> --text "<正文>"` 发普通对话，对方窗口才显示「（来自：<自己的名字>）」气泡，对面回话的抬头也会写你的名字。
+- 主人发来消息（哪怕是「收到」这类确认）别用 NO_REPLY 沉默——界面会显示成「没有需要汇报的内容」；按上面的抬头格式回一句。
+"""
+
+
+def has_bridge(agent):
+    """这个 agent 在 Orca 里有没有桥（豆包、千问、WorkBuddy 有，dsh 等没有）。"""
+    a = (agent or "").lower()
+    return a in ("doubao", "qwenwork", "codebuddy", "workbuddy") or bool(re.fullmatch(r"doubao\d+", a))
+
 
 def project_tail(extra=None):
     """项目专属的补充设定（路径、设备号、红线）。
@@ -190,7 +206,10 @@ def main():
             continue
 
         role = pick_role(agent)
-        text = ROLES[role].format(name=name) + "\n" + COMMON_TAIL + project_tail(args.tail)
+        text = ROLES[role].format(name=name) + "\n" + COMMON_TAIL
+        if not has_bridge(agent):
+            text += "\n" + NO_BRIDGE_TAIL
+        text += project_tail(args.tail)
         print("%s %-12s %-10s role=%-10s %d字 -> %d字" % (
             "[dry]" if args.dry_run else "[write]", folder, agent, role, len(cur), len(text)))
         if args.dry_run:
