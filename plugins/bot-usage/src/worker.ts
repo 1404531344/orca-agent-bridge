@@ -609,11 +609,11 @@ function findPluginDir(): string | null {
   return null
 }
 
-const BAR_PS = `param([string]$Out,[string]$TextB64,[int]$Peak)
+const BAR_PS = `param([string]$Out,[string]$TextB64,[int]$Peak,[int]$Minutes)
 Add-Type -AssemblyName System.Drawing
 $ErrorActionPreference='Stop'
 $text=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($TextB64))
-$W=760; $H=56
+$W=760; $H=64
 $bmp=New-Object System.Drawing.Bitmap $W,$H
 $g=[System.Drawing.Graphics]::FromImage($bmp)
 $g.SmoothingMode=[System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
@@ -621,21 +621,38 @@ $g.TextRenderingHint=[System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
 $g.Clear([System.Drawing.Color]::Transparent)
 $gray=New-Object System.Drawing.SolidBrush ([System.Drawing.ColorTranslator]::FromHtml('#9CA3AF'))
 $orange=New-Object System.Drawing.SolidBrush ([System.Drawing.ColorTranslator]::FromHtml('#F97316'))
-$rad=$H/2
-# 左圆头 + 中间分段 + 右圆头：0-9 灰，9-12 橙，12-14 灰，14-18 橙，18-24 灰
-$g.FillEllipse($gray,0,0,$H,$H)
-$g.FillRectangle($gray,[int]$rad,0,[int](0.375*$W)-[int]$rad,$H)
-$g.FillRectangle($orange,[int](0.375*$W),0,[int](0.125*$W),$H)
-$g.FillRectangle($gray,[int](0.5*$W),0,[int](0.0834*$W),$H)
-$g.FillRectangle($orange,[int](0.5834*$W),0,[int](0.1666*$W),$H)
-$g.FillRectangle($gray,[int](0.75*$W),0,[int](0.25*$W)-[int]$rad,$H)
-$g.FillEllipse($gray,$W-$H,0,$H,$H)
-$font=New-Object System.Drawing.Font('Microsoft YaHei UI',24,[System.Drawing.FontStyle]::Bold,[System.Drawing.GraphicsUnit]::Pixel)
+$barW=450; $barH=28; $barY=12; $rad=$barH/2
+# 圆角时间条（左端 0 点，右端 24 点）：灰=低谷，橙=高峰
+$g.FillEllipse($gray,0,$barY,$barH,$barH)
+$g.FillRectangle($gray,[int]$rad,$barY,[int](0.375*$barW)-[int]$rad,$barH)
+$g.FillRectangle($orange,[int](0.375*$barW),$barY,[int](0.125*$barW),$barH)
+$g.FillRectangle($gray,[int](0.5*$barW),$barY,[int](0.0834*$barW),$barH)
+$g.FillRectangle($orange,[int](0.5834*$barW),$barY,[int](0.1666*$barW),$barH)
+$g.FillRectangle($gray,[int](0.75*$barW),$barY,[int](0.25*$barW)-[int]$rad,$barH)
+$g.FillEllipse($gray,$barW-$barH,$barY,$barH,$barH)
+# 刻度（每 3 小时）与底部时间数字
+$tickPen=New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(110,255,255,255)),1
+for($i=0;$i -le 8;$i++){ $x=[int]($i*$barW/8); $g.DrawLine($tickPen,$x,$barY,$x,$barY+$barH) }
+$labelFont=New-Object System.Drawing.Font('Microsoft YaHei UI',10,[System.Drawing.FontStyle]::Regular,[System.Drawing.GraphicsUnit]::Pixel)
+$labelBrush=New-Object System.Drawing.SolidBrush ([System.Drawing.ColorTranslator]::FromHtml('#6B7280'))
 $sf=New-Object System.Drawing.StringFormat
 $sf.Alignment=[System.Drawing.StringAlignment]::Center
 $sf.LineAlignment=[System.Drawing.StringAlignment]::Center
-$brush=New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::White)
-$g.DrawString($text,$font,$brush,(New-Object System.Drawing.RectangleF(0,0,$W,$H)),$sf)
+$labs=@('00','06','12','18','24'); $lpos=@(0.0,0.25,0.5,0.75,1.0); for($i=0;$i -lt 5;$i++){ $lx=[double]$lpos[$i]*$barW; $ly=$barY+$barH+2; $g.DrawString($labs[$i],$labelFont,$labelBrush,(New-Object System.Drawing.RectangleF(($lx-16),$ly,32,16)),$sf) }
+# 当前时间指针（像时钟的指针/游标）
+$mx=[int]$Minutes
+if($mx -lt 2){$mx=2}; if($mx -gt $barW-2){$mx=$barW-2}
+$needlePen=New-Object System.Drawing.Pen ([System.Drawing.ColorTranslator]::FromHtml('#111827')),2
+$g.DrawLine($needlePen,$mx,$barY-5,$mx,$barY+$barH+3)
+$g.FillEllipse((New-Object System.Drawing.SolidBrush ([System.Drawing.ColorTranslator]::FromHtml('#111827'))),$mx-4,$barY-9,8,8)
+# 右侧文字
+$font=New-Object System.Drawing.Font('Microsoft YaHei UI',20,[System.Drawing.FontStyle]::Bold,[System.Drawing.GraphicsUnit]::Pixel)
+$sfR=New-Object System.Drawing.StringFormat
+$sfR.Alignment=[System.Drawing.StringAlignment]::Far
+$sfR.LineAlignment=[System.Drawing.StringAlignment]::Center
+$color= if($Peak -eq 1){'#EA580C'} else {'#2563EB'}
+$brush=New-Object System.Drawing.SolidBrush ([System.Drawing.ColorTranslator]::FromHtml($color))
+$g.DrawString($text,$font,$brush,(New-Object System.Drawing.RectangleF(468,0,282,$H)),$sfR)
 $bmp.Save($Out,[System.Drawing.Imaging.ImageFormat]::Png)
 $g.Dispose(); $bmp.Dispose()
 `
@@ -690,9 +707,11 @@ function scheduleInfo(now: number): { peak: boolean; label: string; nextLabel: s
 function barImage(now: number, s: ReturnType<typeof scheduleInfo>): { src: string; alt: string } | null {
   const dir = findPluginDir()
   if (!dir) return null
+  const nowDate = new Date(now)
+  const mins = nowDate.getHours() * 60 + nowDate.getMinutes()
   const hash = (() => {
     let h = 5381
-    const key = 'v3|' + s.text + (s.peak ? '|P' : '|O')
+    const key = 'v7|' + s.text + (s.peak ? '|P' : '|O') + '|' + mins
     for (let i = 0; i < key.length; i++) h = ((h * 33) ^ key.charCodeAt(i)) >>> 0
     return h.toString(36)
   })()
@@ -703,9 +722,9 @@ function barImage(now: number, s: ReturnType<typeof scheduleInfo>): { src: strin
       const assets = path.join(dir, 'assets')
       fs.mkdirSync(assets, { recursive: true })
       const psFile = path.join(os.tmpdir(), 'orca-bot-usage-pricebar.ps1')
-      fs.writeFileSync(psFile, BAR_PS, 'utf8')
+      fs.writeFileSync(psFile, '\uFEFF' + BAR_PS.replace(/\r?\n/g, '\r\n'), 'utf8')
       const b64 = Buffer.from(s.text, 'utf8').toString('base64')
-      execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', psFile, '-Out', out, '-TextB64', b64, '-Peak', s.peak ? '1' : '0'], { timeout: 20000, windowsHide: true })
+      execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', psFile, '-Out', out, '-TextB64', b64, '-Peak', s.peak ? '1' : '0', '-Minutes', String(Math.max(2, Math.min(448, Math.round((mins / 1440) * 450))))], { timeout: 20000, windowsHide: true })
       try {
         for (const f of fs.readdirSync(assets)) {
           if (/^pricebar-.*\.png$/.test(f) && f !== path.basename(out)) fs.unlinkSync(path.join(assets, f))
