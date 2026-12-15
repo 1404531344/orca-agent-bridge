@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
+import { execFileSync } from 'node:child_process'
 
 type Usage = {
   input: number
@@ -59,6 +60,8 @@ type Snapshot = {
   totalTodayTokens: number
   totalAllCost: number | null
   totalAllTokens: number
+  barSrc: string | null
+  barAlt: string
 }
 
 type Price = { hit: number; input: number; output: number; currency: string }
@@ -539,6 +542,184 @@ function codexEventsFor(wsPath: string, now: number): { events: NetEvent[]; mode
 
 // ---------------- 主逻辑 ----------------
 
+let pluginDirCache: { dir: string | null } | null = null
+
+function findPluginDir(): string | null {
+  if (pluginDirCache) return pluginDirCache.dir
+  const roots: string[] = []
+  try {
+    const base = process.env.ORCA_USER_DATA_PATH || path.join(os.homedir(), 'AppData', 'Roaming', 'orca')
+    const profDir = path.join(base, 'profiles')
+    for (const name of fs.readdirSync(profDir)) {
+      const db = path.join(profDir, name, 'profile-state.db')
+      if (!fs.existsSync(db)) continue
+      try {
+        const txt = fs.readFileSync(db).toString('utf8')
+        const m = /"devPluginPaths":(\[[^\]]*\])/.exec(txt)
+        if (m) {
+          const arr = JSON.parse(m[1])
+          if (Array.isArray(arr)) for (const x of arr) if (typeof x === 'string') roots.push(x)
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  // 兜底：可能装成普通插件的位置
+  try {
+    const base = process.env.ORCA_USER_DATA_PATH || path.join(os.homedir(), 'AppData', 'Roaming', 'orca')
+    for (const sub of ['plugins', 'plugin-data']) {
+      const d = path.join(base, sub)
+      if (fs.existsSync(d)) roots.push(d)
+    }
+  } catch {
+    /* ignore */
+  }
+  const walk = (d: string, depth: number): string | null => {
+    if (depth > 4) return null
+    try {
+      if (fs.existsSync(path.join(d, 'orca-plugin.json'))) {
+        try {
+          const mj = JSON.parse(fs.readFileSync(path.join(d, 'orca-plugin.json'), 'utf8'))
+          if (mj.id === 'bot-usage') return d
+        } catch {
+          /* ignore */
+        }
+      }
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        if (!e.isDirectory()) continue
+        const r = walk(path.join(d, e.name), depth + 1)
+        if (r) return r
+      }
+    } catch {
+      /* ignore */
+    }
+    return null
+  }
+  for (const r of roots) {
+    const d = walk(r, 0)
+    if (d) {
+      pluginDirCache = { dir: d }
+      return d
+    }
+  }
+  pluginDirCache = { dir: null }
+  return null
+}
+
+const BAR_PS = `param([string]$Out,[string]$TextB64,[int]$Peak)
+Add-Type -AssemblyName System.Drawing
+$ErrorActionPreference='Stop'
+$text=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($TextB64))
+$W=760; $H=56
+$bmp=New-Object System.Drawing.Bitmap $W,$H
+$g=[System.Drawing.Graphics]::FromImage($bmp)
+$g.SmoothingMode=[System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+$g.TextRenderingHint=[System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+$g.Clear([System.Drawing.Color]::Transparent)
+$gray=New-Object System.Drawing.SolidBrush ([System.Drawing.ColorTranslator]::FromHtml('#9CA3AF'))
+$orange=New-Object System.Drawing.SolidBrush ([System.Drawing.ColorTranslator]::FromHtml('#F97316'))
+$rad=$H/2
+# 左圆头 + 中间分段 + 右圆头：0-9 灰，9-12 橙，12-14 灰，14-18 橙，18-24 灰
+$g.FillEllipse($gray,0,0,$H,$H)
+$g.FillRectangle($gray,[int]$rad,0,[int](0.375*$W)-[int]$rad,$H)
+$g.FillRectangle($orange,[int](0.375*$W),0,[int](0.125*$W),$H)
+$g.FillRectangle($gray,[int](0.5*$W),0,[int](0.0834*$W),$H)
+$g.FillRectangle($orange,[int](0.5834*$W),0,[int](0.1666*$W),$H)
+$g.FillRectangle($gray,[int](0.75*$W),0,[int](0.25*$W)-[int]$rad,$H)
+$g.FillEllipse($gray,$W-$H,0,$H,$H)
+$font=New-Object System.Drawing.Font('Microsoft YaHei UI',24,[System.Drawing.FontStyle]::Bold,[System.Drawing.GraphicsUnit]::Pixel)
+$sf=New-Object System.Drawing.StringFormat
+$sf.Alignment=[System.Drawing.StringAlignment]::Center
+$sf.LineAlignment=[System.Drawing.StringAlignment]::Center
+$brush=New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::White)
+$g.DrawString($text,$font,$brush,(New-Object System.Drawing.RectangleF(0,0,$W,$H)),$sf)
+$bmp.Save($Out,[System.Drawing.Imaging.ImageFormat]::Png)
+$g.Dispose(); $bmp.Dispose()
+`
+
+function scheduleInfo(now: number): { peak: boolean; label: string; nextLabel: string; remain: string; range: string; nextTime: string; text: string } {
+  const d = new Date(now)
+  const day = d.getDay()
+  const weekday = day >= 1 && day <= 5
+  const mins = d.getHours() * 60 + d.getMinutes() + d.getSeconds() / 60
+  const pad2 = (n: number) => (n < 10 ? '0' + n : String(n))
+  const fmtRemain = (ms: number): string => {
+    const totalMin = Math.max(1, Math.ceil(ms / 60000))
+    if (totalMin < 60) return totalMin + ' 分钟'
+    const h = Math.floor(totalMin / 60)
+    const m = totalMin % 60
+    if (h < 24) return h + ' 小时' + (m ? ' ' + m + ' 分钟' : '')
+    const dd = Math.floor(h / 24)
+    const hh = h % 24
+    return dd + ' 天' + (hh ? ' ' + hh + ' 小时' : '')
+  }
+  const at = (dayOffset: number, m: number): number => {
+    const x = new Date(now)
+    x.setHours(0, 0, 0, 0)
+    x.setDate(x.getDate() + dayOffset)
+    x.setMinutes(m)
+    return x.getTime()
+  }
+  let peak = false
+  let range = ''
+  let nextTime = ''
+  let nextAt = 0
+  if (weekday && mins >= 540 && mins < 720) {
+    peak = true; range = '09:00–12:00'; nextTime = '12:00'; nextAt = at(0, 720)
+  } else if (weekday && mins >= 840 && mins < 1080) {
+    peak = true; range = '14:00–18:00'; nextTime = '18:00'; nextAt = at(0, 1080)
+  } else if (weekday && mins < 540) {
+    range = '18:00–09:00'; nextTime = '09:00'; nextAt = at(0, 540)
+  } else if (weekday && mins >= 720 && mins < 840) {
+    range = '12:00–14:00'; nextTime = '14:00'; nextAt = at(0, 840)
+  } else if (weekday) {
+    range = '18:00–09:00'; nextTime = day === 5 ? '周一 09:00' : '09:00'; nextAt = at(day === 5 ? 3 : 1, 540)
+  } else {
+    range = '周末全天'; nextTime = '周一 09:00'; nextAt = at(day === 6 ? 2 : 1, 540)
+  }
+  const label = peak ? '高峰' : '平价'
+  const nextLabel = peak ? '平价' : '高峰'
+  const remain = fmtRemain(Math.max(0, nextAt - now))
+  void pad2
+  return { peak, label, nextLabel, remain, range, nextTime, text: label + ' · ' + remain + '后进入' + nextLabel }
+}
+
+function barImage(now: number, s: ReturnType<typeof scheduleInfo>): { src: string; alt: string } | null {
+  const dir = findPluginDir()
+  if (!dir) return null
+  const hash = (() => {
+    let h = 5381
+    const key = 'v3|' + s.text + (s.peak ? '|P' : '|O')
+    for (let i = 0; i < key.length; i++) h = ((h * 33) ^ key.charCodeAt(i)) >>> 0
+    return h.toString(36)
+  })()
+  const rel = 'assets/pricebar-' + hash + '.png'
+  const out = path.join(dir, rel)
+  try {
+    if (!fs.existsSync(out)) {
+      const assets = path.join(dir, 'assets')
+      fs.mkdirSync(assets, { recursive: true })
+      const psFile = path.join(os.tmpdir(), 'orca-bot-usage-pricebar.ps1')
+      fs.writeFileSync(psFile, BAR_PS, 'utf8')
+      const b64 = Buffer.from(s.text, 'utf8').toString('base64')
+      execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', psFile, '-Out', out, '-TextB64', b64, '-Peak', s.peak ? '1' : '0'], { timeout: 20000, windowsHide: true })
+      try {
+        for (const f of fs.readdirSync(assets)) {
+          if (/^pricebar-.*\.png$/.test(f) && f !== path.basename(out)) fs.unlinkSync(path.join(assets, f))
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    return { src: rel, alt: s.text }
+  } catch {
+    return null
+  }
+}
+
 let balanceCache: { at: number; info: BalanceInfo | null } = { at: 0, info: null }
 
 async function fetchBalance(now: number): Promise<BalanceInfo | null> {
@@ -727,7 +908,9 @@ async function collect(orca: OrcaWorkerApi): Promise<Snapshot> {
     if (b.session.cost != null) totalAllCost = (totalAllCost ?? 0) + b.session.cost
   }
   const balance = await fetchBalance(now)
-  return { at: now, peak: isPeak(now), currency: '¥', bots, balance, totalTodayCost, totalTodayTokens, totalAllCost, totalAllTokens }
+  const sch = scheduleInfo(now)
+  const bar = barImage(now, sch)
+  return { at: now, peak: isPeak(now), currency: '¥', bots, balance, totalTodayCost, totalTodayTokens, totalAllCost, totalAllTokens, barSrc: bar ? bar.src : null, barAlt: bar ? bar.alt : sch.text }
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
