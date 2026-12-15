@@ -1547,6 +1547,10 @@ def looks_cut(text: str) -> bool:
     # 表现就是「豆包明明写完了，Orca 还在转」。
     if last_line.startswith("|") and last_line.endswith("|") and len(last_line) > 1:
         return False
+    # 列表最后一条也常常不带句号（12-15 实测：「- 我这边：无后续动作，继续待命」）。
+    # 不特判会被当成没写完：白等 45 秒后还要补「继续」，豆包就在窗口里自己接着说下去了。
+    if re.match(r"^(?:[-*•]|\d+[.、)])\s+\S", last_line) and len(last_line) > 4:
+        return False
     closed = last_line[-1] in "。！？.!?」”』）)】]…~"   # 结尾有收尾符号
     if len(t) <= 60:
         # 「好的」「正常」这种短回答不算。但 12-06 19:10 又实测到：只读到 21 个字
@@ -1573,6 +1577,10 @@ def looks_done(text: str) -> bool:
         return False
     if re.search(r"(接下来|下面|下一步|继续|如下|然后)[:：]?$", t[-20:]):
         return False
+    # 列表最后一条不带句号是常态（12-15 实测：「- 我这边：无后续动作，继续待命」）：
+    # 不算写到半句，否则会去补「继续」，豆包就在窗口里自己接着往下说了。
+    if re.match(r"^(?:[-*•]|\d+[.、)])\s+\S", _last[-1]) and len(_last[-1]) > 4:
+        return True
     if (re.search(r"[，、；：]", t) and t[-1] not in "。！？.!?」”』）)】]…~"
             and not t.endswith("```")):
         return False        # 句中有逗号冒号、结尾却没有收尾符号：多半是写到半句停了

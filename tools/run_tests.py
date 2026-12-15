@@ -27,6 +27,7 @@ TESTS = [
     ("doubao-echo-sender", [r"doubao\tests\test_echo_sender.py"]),
     ("doubao-typed-by-host", [r"doubao\tests\test_typed_by_host.py"]),
     ("doubao-timeout-retry", [r"doubao\tests\test_timeout_retry.py"]),
+    ("doubao-ask-tail", [r"doubao\tests\test_ask_tail.py"]),
     ("bot-send", [r"tools\test_bot_send.py"]),
     ("merge-owner", [r"tools\test_merge_owner.py"]),
     ("merge-details-qw-wb", [r"tools\test_merge_details_qw_wb.py"]),

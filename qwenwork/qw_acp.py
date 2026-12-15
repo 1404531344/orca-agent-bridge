@@ -992,6 +992,27 @@ def _label_sender(question):
     return m.group(1).strip() if m else ""
 
 
+def _merged_sender_name(text):
+    """并进这一轮的排队消息没记过发件人：从原文里认名字，别让折叠块写成「未署名」。
+    邮件看头部会话编号（走对照表）；直接发的看首行「（来自：某某）」；都没有再按主人/机器人规则认。"""
+    t = text or ""
+    try:
+        names = _load_sender_map()
+        if "──── From:" in t:
+            n = _mail_sender(t, names)
+            if n:
+                return n
+        n = _label_sender(t)
+        if n:
+            return n
+        n = _sender_name(t, names)
+        if n:
+            return n
+    except Exception:
+        pass
+    return ""
+
+
 def _recorded_sender(raw):
     try:
         with open(SENT_LOG_FILE, encoding="utf-8") as fh:
@@ -2330,7 +2351,7 @@ class LocalAcp:
             try:
                 _merged_texts = [str(m[2]) for m in merged] + [str(t) for _p, t, _m in _cards]
                 if _merged_texts and _MERGE_DETAILS:
-                    emit(_merge_details([("", _t) for _t in _merged_texts]))
+                    emit(_merge_details([(_merged_sender_name(_t), _t) for _t in _merged_texts]))
             except Exception as e:
                 log("并进来的消息折叠块没有发出去（不影响这一轮）：%r" % (e,))
             if not got:

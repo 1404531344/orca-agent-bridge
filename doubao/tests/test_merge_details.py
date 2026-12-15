@@ -97,5 +97,23 @@ ok("特别长的消息只显示前面一部分，并写明后面还有多少字"
 
 ok("空消息写「（空）」", "（空）" in acp._merge_details([("豆包", "")]))
 ok("开关默认是开着的", acp._MERGE_DETAILS is True)
+
+# 并进这一轮的排队消息没记过发件人时从原文里认名字（12-15：Orca 的自动催办通知曾被写成「来自：未署名」）
+import json  # noqa: E402
+_saved_map = acp.SENDER_MAP_FILE
+_tmp_map = os.path.join(_TMP, "senders_merged_test.json")
+with open(_tmp_map, "w", encoding="utf-8") as _fh:
+    json.dump({"d0f76820-f0c5-4c60-b10e-2e8c6803650c": "豆包分身"}, _fh, ensure_ascii=False)
+acp.SENDER_MAP_FILE = _tmp_map
+try:
+    ok("排队并入的邮件：按会话编号查到名字，不写「未署名」",
+       acp._merged_sender_name(MAIL) == "豆包分身", acp._merged_sender_name(MAIL))
+    ok("排队并入的直接消息：取首行「（来自：某某）」",
+       acp._merged_sender_name("（来自：豆包）\n#211 请继续追崩溃点") == "豆包",
+       acp._merged_sender_name("（来自：豆包）\n#211 请继续追崩溃点"))
+    ok("排队并入的主人消息：写「你」", acp._merged_sender_name("继续") == "你",
+       acp._merged_sender_name("继续"))
+finally:
+    acp.SENDER_MAP_FILE = _saved_map
 print("ALL PASS" if not bad else "有 %d 项没过" % len(bad))
 sys.exit(1 if bad else 0)
