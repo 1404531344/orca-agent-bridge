@@ -2,6 +2,8 @@
 
 **一句话**：把豆包、WorkBuddy、千问办公这三个桌面应用，接成 Orca 里能直接用的机器人。
 
+![Orca 窗口：Bots 列表](docs/images/orca-window.png)
+
 **目前只支持 Windows，不需要 API key。**
 
 ## 目录
