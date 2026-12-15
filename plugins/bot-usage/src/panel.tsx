@@ -280,18 +280,24 @@ function BotCard({ b, snap }: { b: BotUsageItem; snap: UsageSnapshot }) {
     <Card>
       <Stack gap="xs">
         {isDeepSeekBot(b) && snap.barSrc ? (
-          <Stack gap="none">
-            <Row justify="end">
-              <Text size="sm" weight="semibold" tone={snap.barPeak ? 'warning' : 'accent'}>
-                {snap.barText}
-              </Text>
-            </Row>
-            <Row gap="none" align="center" wrap={false} width="100%">
-              <Box width={(Math.round(snap.barPct) + '%') as any} height={16} shrink={false} />
-              <Text size="xs" muted>▼</Text>
-            </Row>
-            <Image src={snap.barSrc} alt={snap.barAlt} size="full" fit="contain" />
-          </Stack>
+          <Row gap="sm" align="center" width="100%" wrap={false}>
+            <Box width="54%">
+              <Stack gap="none">
+                <Row gap="none" align="center" wrap={false} width="100%">
+                  <Box width={(Math.round(snap.barPct) + '%') as any} height={12} shrink={false} />
+                  <Text size="xs" muted>▼</Text>
+                </Row>
+                <Image src={snap.barSrc} alt={snap.barAlt} size="full" fit="contain" />
+              </Stack>
+            </Box>
+            <Box grow>
+              <Row justify="end">
+                <Text size="sm" weight="semibold" tone={snap.barPeak ? 'warning' : 'accent'}>
+                  {snap.barText}
+                </Text>
+              </Row>
+            </Box>
+          </Row>
         ) : null}
         <Row justify="between" align="center">
           <Text weight="semibold">{b.name}</Text>

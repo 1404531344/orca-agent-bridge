@@ -597,10 +597,10 @@ function barInfo(now: number, s: ReturnType<typeof scheduleInfo>): { src: string
   const d = new Date(now)
   const mins = d.getHours() * 60 + d.getMinutes()
   const frac = mins / 1440
-  // 基础条图片 840x132，条区域 x=20..820；下方指针行是整宽的百分比
-  const pct = ((20 + frac * 800) / 840) * 100
+  // 基础条图片 420x92，条区域 x=8..412；上方指针行是整宽的百分比
+  const pct = ((8 + frac * 404) / 420) * 100
   return {
-    src: 'assets/bar-small.png',
+    src: 'assets/bar-row.png',
     alt: s.text,
     text: s.text,
     peak: s.peak,
