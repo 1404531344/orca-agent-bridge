@@ -910,6 +910,58 @@ def _typed_by_host(question, db_file=None, session_id=None, wait=1.2, now=None):
         time.sleep(0.2)
 
 
+def _echo_sender(question, db_file=None, session_id=None, span=1800, now=None, names=None):
+    """这一句是哪个机器人发来的：到别的会话的回答里找发消息的回执。
+
+    12-14 实测：机器人用 Orca 自带的「给别的机器人发消息」工具发消息时，Orca 的记录里只写「这个会话
+    收到了这一句」，不写是谁发的；但发消息的那个机器人，它的回答里会带上工具给它的回执——
+    「ID: orca_session_id:<对方的会话编号>」和「消息内容：<发出去的原文>」。所以拿自己的会话编号和
+    收到的这一句，到别的会话的回答里找：都写得上的那个会话就是发件人。
+    返回发件人的名字（对照表里没有这个名字就写「机器人 加会话编号前 8 位」），找不到返回 ""。
+    只读打开数据库。纯函数，有测试覆盖（tests/test_echo_sender.py）。
+    """
+    q = re.sub(r"\s+", "", question or "")
+    if len(q) < 2:
+        return ""
+    sid = (session_id or (os.environ.get("ORCA_AGENT_SESSION_ID") or ""))
+    sid = sid.replace("orca_session_id:", "").strip().lower()
+    path = db_file or ORCA_DB_FILE
+    if not sid or not path or not os.path.exists(path):
+        return ""
+    try:
+        import sqlite3
+        con = sqlite3.connect("file:%s?mode=ro" % path.replace("\\", "/"), uri=True, timeout=1)
+        try:
+            rows = con.execute(
+                "select session_id, payload_json from journal_items where message_role='assistant' "
+                "and session_id<>? order by rowid desc limit 600", (sid,)).fetchall()
+        finally:
+            con.close()
+    except Exception:
+        return ""
+    since = (time.time() * 1000 if now is None else now) - span * 1000
+    names = names if names is not None else _load_sender_map()
+    for other, p in rows:
+        if sid not in (p or "").lower():
+            continue
+        try:
+            j = json.loads(p)
+        except Exception:
+            continue
+        if not isinstance(j, dict) or (j.get("observedAt") or 0) < since:
+            continue
+        body = j.get("body") if isinstance(j.get("body"), dict) else {}
+        text = "".join(b.get("text") or "" for b in body.get("blocks") or [] if isinstance(b, dict))
+        if len(q) < 8:
+            # 短消息要整句一样才算（「消息内容：你好」后面就得换行或结束）
+            if not re.search(r"消息内容[:：]" + re.escape(q) + r"(?:\n|$)", text):
+                continue
+        elif re.sub(r"\s+", "", text).find(q[:40]) < 0:
+            continue
+        return names.get(other) or ("机器人 " + other[:8])
+    return ""
+
+
 def _label_sender(question):
     m = _LABEL_RE.match(question or "")
     return m.group(1).strip() if m else ""
@@ -1931,6 +1983,15 @@ class LocalAcp:
                         log("出回答前又查了一次 Orca 的记录：这一句不是主人打字发来的，回答上方不写「来自：你」")
                 except Exception:
                     pass
+            if n == "机器人" and _seen and _seen[0]:
+                # 进来时还没找到发件人：出回答前再到别的会话的回答里找一次
+                try:
+                    _who = _echo_sender(_seen[0])
+                    if _who:
+                        n = _who
+                        log("出回答前找到了发件人：这一句是「%s」发来的" % _who)
+                except Exception:
+                    pass
             if n and n not in out:
                 out.append(n)
         return out
@@ -2009,8 +2070,13 @@ class LocalAcp:
                 _host = _typed_by_host(question)
                 if _host is False:
                     # Orca 的记录里找到了这一句，上面没有「主人在窗口里打字」的标记：是别的会话发来的
+                    # 再到别的会话的回答里找发消息的回执，能找到就写发件人的名字，找不到才写「机器人」
                     sent_by = "机器人"
-                    log("Orca 的记录里这一句不是主人打字发来的（没有 typedBy 标记），按机器人发来的处理")
+                    try:
+                        sent_by = _echo_sender(question) or "机器人"
+                    except Exception:
+                        pass
+                    log("Orca 的记录里这一句不是主人打字发来的（没有 typedBy 标记），发件人查到是「%s」" % sent_by)
                 elif _host is True:
                     log("Orca 的记录里这一句是主人在窗口里打字的（typedBy: host）")
         if sent_by:
