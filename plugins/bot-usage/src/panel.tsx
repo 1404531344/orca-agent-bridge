@@ -4,6 +4,7 @@ import {
   Card,
   Collapsible,
   Heading,
+  Image,
   Input,
   KeyValue,
   plugin,
@@ -277,6 +278,7 @@ function BotCard({ b, snap }: { b: BotUsageItem; snap: UsageSnapshot }) {
   return (
     <Card>
       <Stack gap="xs">
+        {isDeepSeekBot(b) && snap.barSrc ? <Image src={snap.barSrc} alt={snap.barAlt} size="full" fit="contain" /> : null}
         <Row justify="between" align="center">
           <Text weight="semibold">{b.name}</Text>
           <BalanceText snap={snap} b={b} />
@@ -323,9 +325,6 @@ export default function Panel() {
         <Heading level={3}>Bot 用量</Heading>
         <Text size="xs" muted>北京时间 {pad2(new Date(snap.at).getHours())}:{pad2(new Date(snap.at).getMinutes())}</Text>
       </Row>
-      <Card>
-        <PriceBar now={snap.at} />
-      </Card>
       {err ? <Text size="xs" tone="danger">{err}</Text> : null}
       <Stack gap="sm">
         {snap.bots.map((b) => (
