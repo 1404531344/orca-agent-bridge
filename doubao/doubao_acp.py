@@ -1540,6 +1540,13 @@ def _cwd_key(cwd: str) -> str:
         return "cwd:" + str(cwd or "")
 
 
+def _is_wait_timeout(err: str) -> bool:
+    """dbask 的返回像不像「等回答超时 / 被排在别人后面太久」。12-15 加：超时不再直接放弃。"""
+    e = err or ""
+    low = e.lower()
+    return ("退出码 3" in e) or ("timeout" in low) or ("no-first-token" in low) or ("等待超时" in e) or ("queued-unsent" in e)
+
+
 def _why_no_answer(err: str) -> str:
     """把 dbask 的退出码/内部原因翻成用户在 Orca 里能照着做的一句话。
 
@@ -3304,6 +3311,29 @@ class AcpServer:
 
             on_event=on_event, cancel_flag=sess["cancelled"],
             chat_id=pin_chat, win_key=sid)
+        # 12-15：等豆包回答超时（常见于豆包还在跑上一个长任务）时不要立刻把这条消息丢掉——
+        # 过一会儿用同一会话再问一遍；长任务结束后这条仍能办完，发消息的一方也能拿到回信。
+        _tries = 0
+        while ((not answer or not str(answer).strip()) and (not sent) and err
+               and _is_wait_timeout(err) and err != "cancelled"
+               and _tries < int(os.environ.get("DOUBAO_TIMEOUT_RETRIES", "2"))
+               and not sess["cancelled"].is_set()):
+            _tries += 1
+            _rw = int(os.environ.get("DOUBAO_TIMEOUT_RETRY_WAIT", "60"))
+            log("等待超时（%s），%d 秒后第 %d 次再问一遍（等豆包把上一个任务跑完）" % ((err or "")[:80], _rw, _tries))
+            self.send_chunk(sid, "\n\n（等豆包回话超时了，豆包可能还在跑上一个任务；先不放弃，%d 秒后自动再问一次…）\n" % _rw)
+            _t_end = time.time() + _rw
+            while time.time() < _t_end and not sess["cancelled"].is_set():
+                time.sleep(0.5)
+            if sess["cancelled"].is_set():
+                break
+            try:
+                ok, answer, err = run_dbask_stream(
+                    question, new_task=False, want_model=want_model, want_effort=want_effort,
+                    on_event=on_event, cancel_flag=sess["cancelled"],
+                    chat_id=sess.get("chat_id") or pin_chat, win_key=sid)
+            except Exception as _e:
+                err = repr(_e)
         # 用户在桌面版换过模型（超过 10 秒）→ 不强制切回，改为读真实值回推给 Orca
         if (time.time() - float(getattr(self, "model_ack_at", 0) or 0)) > 10:
             try:
