@@ -40,3 +40,10 @@ asar_packed/
 _*.py
 _*/
 doubao/bridge_window.json
+*.bak_*
+*.bak_before*
+*.stop
+bridge_windows/
+orca-merged-done/
+*.tmp
+sent-by-bot.jsonl

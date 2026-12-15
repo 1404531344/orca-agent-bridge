@@ -1,0 +1,81 @@
+# -*- coding: utf-8 -*-
+"""run_tests.py — 一键跑全部离线测试（不连 Orca、不点豆包/千问/WorkBuddy 窗口）。
+
+用法：
+  python tools\\run_tests.py
+  python tools\\run_tests.py -k merge     # 只跑名字里带 merge 的
+
+CI 里也跑这一个脚本（见 .github/workflows/tests.yml）。
+"""
+import argparse
+import os
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PY = sys.executable
+
+# (显示名, [参数...])，全部从仓库根目录运行
+TESTS = [
+    ("prompt-parse", [r"tests\test_prompt_parse.py"]),
+    ("doubao-urgent", [r"doubao\tests\test_urgent.py"]),
+    ("doubao-merge-details", [r"doubao\tests\test_merge_details.py"]),
+    ("doubao-orca-queue", [r"doubao\tests\test_orca_queue.py"]),
+    ("doubao-path-fix", [r"doubao\tests\test_path_fix.py"]),
+    ("doubao-session-delete", [r"doubao\tests\test_session_delete.py"]),
+    ("doubao-echo-sender", [r"doubao\tests\test_echo_sender.py"]),
+    ("doubao-typed-by-host", [r"doubao\tests\test_typed_by_host.py"]),
+    ("doubao-timeout-retry", [r"doubao\tests\test_timeout_retry.py"]),
+    ("bot-send", [r"tools\test_bot_send.py"]),
+    ("merge-owner", [r"tools\test_merge_owner.py"]),
+    ("merge-details-qw-wb", [r"tools\test_merge_details_qw_wb.py"]),
+    ("notice-send", [r"tools\test_notice_send.py"]),
+    ("orca-send-review", [r"tools\test_orca_send_review.py"]),
+    ("prompt-path", [r"tools\test_prompt_path.py", "--bridge", r"qwenwork\qw_acp.py", "--bridge", r"workbuddy\wb_acp.py"]),
+    ("review-qw-wb", [r"tools\test_review_qw_wb.py"]),
+    ("sender-qw-wb", [r"tools\test_sender_qw_wb.py"]),
+    ("qwen-not-started", [r"qwenwork\test_not_started.py"]),
+]
+
+
+def main():
+    ap = argparse.ArgumentParser(description="一键跑全部离线测试")
+    ap.add_argument("-k", default="", help="只跑名字里包含这个词的测试")
+    a = ap.parse_args()
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    failed = []
+    passed = 0
+    t_all = time.time()
+    for name, argv in TESTS:
+        if a.k and a.k.lower() not in name.lower():
+            continue
+        cmd = [PY, "-X", "utf8"] + argv
+        t0 = time.time()
+        r = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=300)
+        dt = time.time() - t0
+        ok = r.returncode == 0
+        tail = ""
+        for ln in (r.stdout or "").splitlines()[::-1]:
+            if ln.strip():
+                tail = ln.strip()
+                break
+        print("%s %-24s %5.1fs  %s" % ("PASS" if ok else "FAIL", name, dt, tail[:90]))
+        if ok:
+            passed += 1
+        else:
+            failed.append((name, r))
+    print("-" * 70)
+    print("共 %d 项：PASS %d / FAIL %d，用时 %.1fs" % (passed + len(failed), passed, len(failed), time.time() - t_all))
+    for name, r in failed:
+        print("\n===== %s 输出末尾 =====" % name)
+        out = ((r.stdout or "") + "\n" + (r.stderr or "")).splitlines()
+        print("\n".join(out[-25:]))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

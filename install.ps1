@@ -569,6 +569,12 @@ if (-not $DryRun) {
             Bad "缺少机器人互发署名入口：$botSendPy（重跑安装即可补上）"
         }
     }
+    # 发件人名字对照表：Orca 开着就顺手生成/更新一次，省得新装后名字显示成「机器人 编号前8位」
+    $sendersPy = Join-Path $DeployRoot 'orca-env\orca_senders.py'
+    if (Test-Path -LiteralPath $sendersPy) {
+        $all = @(& $Python $sendersPy 2>&1); $rc = $LASTEXITCODE
+        if ($rc -eq 0) { Ok "发件人名字对照表已更新" } else { Warn "发件人名字对照表没生成（Orca 没开着？开 Orca 后再跑一次 python $sendersPy 即可）" }
+    }
 }
 
 Write-Host ""

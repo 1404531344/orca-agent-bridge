@@ -158,8 +158,13 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 | 机器人互发消息显示「来自：机器人」 | Orca 的 `orca agent send` 只传正文、不带发件人；桥只能靠「正文第一行（来自：某某）」或 `sent-by-bot.jsonl` 认出谁发的，两样都没有就显示「（来自：机器人｜说：…）」 → 新增统一发送入口 `tools/bot_send.py`（部署到 `D:\Tools\orca-env\bot_send.py`）：`python D:\Tools\orca-env\bot_send.py bot:<对方名字> --from <自己的名字> --text "<正文>"`。自动在正文第一行补「（来自：名字）」（【打断】/【加急】开头时排在标记后）、记 `sent-by-bot.jsonl`、带标记时自动补 `--now`；6 个在用机器人的 SOUL.md 和仓库两份人设模板改成统一走它。桥侧保留 `_echo_sender` 作兜底（到发件方回答里找「消息内容：…」回执，12-14 起已部署）。自测：`python tools\test_bot_send.py`、`python doubao\tests\test_echo_sender.py` |
 | 看门狗叫醒会把长任务打断 | 看门狗/停摆判定的提醒消息带 `--now`，Orca 收到后会先 `session/cancel` 打断对方正在跑的那一轮，再送新消息；长任务被顶掉，而新消息又排在豆包还没停的任务后面、等到超时（显示「等答案超时了（豆包在跑长任务）」） → `watchdog.ps1` 4 处与 `stall_judge.py` 1 处去掉 `--now`，改走正常排队：空闲 bot 立刻收到，正在跑长任务的等这一轮结束后照常处理 |
 | 等豆包回答超时会丢消息 | 豆包还在跑上一个任务时，这一轮新消息等满 1800 秒按无响应结束，只回一句「等答案超时了（豆包在跑长任务）」，发消息的一方等不到回信 → 豆包桥遇到超时不再立刻放弃：隔 60 秒用同一会话自动再问一遍，**默认不限次数一直重试，直到豆包答完或这一轮被取消**（`DOUBAO_TIMEOUT_RETRIES` 设正数可限次数，间隔 `DOUBAO_TIMEOUT_RETRY_WAIT` 默认 60 秒），首次重试时在对话里提示一次；被取消或会话切走不重试。自测 `python doubao\tests\test_timeout_retry.py` |
+| 千问/WorkBuddy 长任务行为对齐 | 两桥等回答有 1 小时总超时、等应用空闲最多 600 秒就放弃；长任务跑久了同样会丢消息 → 改成有产出/界面计时器在走就续期，`QW_BUSY_WAIT`/`WB_BUSY_WAIT` 默认 0（等它做完或取消为止）；三桥的 orca-prompt 公共段重新对齐（`tests/test_prompt_parse.py` 恢复全过） |
+| 全新安装自动生成发件人对照表 | install.ps1 只装了 `orca_senders.py` 没执行，新机器名字会显示成「机器人 编号前8位」 → 安装自检里顺手跑一次（Orca 没开则只警告，开后再跑即可） |
+| 一键自测与 CI / 仓库卫生 | 测试散在各处、无 CI；仓库里残留 .stop/.bak 草稿 → `tools/run_tests.py` 一键跑 18 项离线测试；`.github/workflows/tests.yml` 每次推送跑测试 + PowerShell 语法检查；补 `.gitattributes`、`.gitignore` 运行态、MIT `LICENSE` |
 
-</details>
+
+
+> 一键自测：`python -X utf8 tools\run_tests.py`（全部离线测试）；GitHub Actions 每次推送自动跑同一份测试 + PowerShell 语法检查（`.github/workflows/tests.yml`）。</details>
 
 
 ### 2026-12-14
@@ -304,7 +309,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 
 - 旧行为（`watchdog.ps1` 第 171-179 行）：`Orca 进程为 0` **或** `桥进程为 0` 都打一行 `SKIP ... 本轮不判停摆` 然后 `exit 0`。桥按新架构可以不常驻，于是「机器人卡住」这件事整轮没人看 —— 12-12 13:22、13:27 连着两轮 SKIP 就是这么来的。
 - 现在：只有 `Orca 进程 0 个` 才跳过；桥 0 个时打一行 `桥进程 0 个：改按 orca agent list 的 state 判停摆（不再整轮跳过）` 然后照常往下判。
-- 为什么能这么改：按 bot 判停摆用的是 `orca agent list --json` 的 `state` 与 `updatedAt`（不经过桥）；叫醒用 `orca agent send <sid> --now`（注释里本来就写明「桥挂了也能发」）。桥只影响 orca_send.py 那条老通道。
+- 为什么能这么改：按 bot 判停摆用的是 `orca agent list --json` 的 `state` 与 `updatedAt`（不经过桥）；叫醒用 `orca agent send <sid>`（2026-12-15 已去掉 `--now`，改成正常排队，避免打断对方正在跑的长任务；旧文里写的 `--now` 已作废）。桥只影响 orca_send.py 那条老通道。
 - 覆盖范围（按会话标题分组，owner 精确匹配队列「负责」格）：`豆包`（大脑，只盯「待领」单）、`豆包test`、`豆包分身`、`豆包分身2`、`workBuddy`（匹配「监工」或「workBuddy」）、`千问`。暂停的机器人（`paused`）整组跳过，不判也不叫。
 - 验证：`-DryRun -Root <临时目录> -BotIdleMinutes 0` 造四行测试单，perbot 打出 `豆包分身=idle … open#902 DRY`、`豆包分身2=idle … open#903 DRY`、`豆包=working`、`豆包test=working`，四支都在名单里。
 - 已知边界：队列状态 `已派` 算终态，所以「派出去了但对方一直没开工」不会被这个 perbot 判盯住（那个由 `queue_dispatch.py` 与人工催办管）。

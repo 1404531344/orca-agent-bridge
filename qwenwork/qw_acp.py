@@ -1681,32 +1681,6 @@ def _user_after_first_run_rules(text: str) -> str:
     return "\n".join(rest).strip()
 
 
-def _wait_idle(cdp, cancelled, max_wait, name, emit) -> bool:
-    """应用里有没有任务正在生成；有就先等它做完。True = 可以发了，False = 等不到。"""
-    try:
-        if not cdp.busy():
-            return True
-    except Exception:
-        return True
-    t0 = time.time()
-    log("%s 正在处理另一个任务，等它做完再发（最多 %d 秒）" % (name, max_wait))
-    emit("（%s 正在处理另一个任务，这条等它做完再发……）\n\n" % name)
-    while time.time() - t0 < max_wait:
-        if cancelled.is_set():
-            return False
-        time.sleep(2.0)
-        try:
-            if not cdp.busy():
-                time.sleep(1.5)
-                log("另一个任务做完了，用了 %.0f 秒" % (time.time() - t0))
-                return True
-        except Exception:
-            return True
-    log("等了 %d 秒还在忙，这一条不发出" % max_wait)
-    emit("（%s 正在处理另一个任务，等了 %d 秒还没做完，这一条没有发出；稍后重发。）" % (name, max_wait))
-    return False
-
-
 def _is_ping(text: str) -> bool:
     """只有一个问号/句号这类标点：没有可答的内容，不值得开一轮豆包。"""
     t = (text or "").strip()
@@ -1757,7 +1731,9 @@ def _dump_prompt(params: dict) -> None:
 _ROOM_RE = re.compile(r"<quoted_room_history>(.*?)</quoted_room_history>", re.S)
 _ORIG_ROOM_RE = re.compile(r"Original human instruction\s*\(room message[^)]*\)\s*:\s*", re.I)
 
-
+# 12-12：回答最前面显示「这条消息是谁发来的」。Orca 聊天窗口里的灰色消息是谁发的，桥改不了，
+# 只能在回答上方写一行。发件人的名字从一个对照文件里查（会话编号 → 机器人名字），
+# 对照文件由 tools\orca_senders.py 生成；查不到就显示会话编号的前 8 位。
 def _clean_room_wrap(text: str) -> str:
     """把 Orca 群聊的包装换成应用看得懂的普通文字。
 
@@ -1879,6 +1855,34 @@ def _extract_user_text(parts, user_parts):
         return question, "onboarding"
     return question, "user"
 # <<< orca-prompt
+def _wait_idle(cdp, cancelled, max_wait, name, emit) -> bool:
+    """应用里有没有任务正在生成；有就先等它做完。True = 可以发了，False = 等不到。
+
+    12-15：max_wait <= 0 表示不设上限，一直等到它做完或这条被取消（长任务可能跑很久）。
+    """
+    try:
+        if not cdp.busy():
+            return True
+    except Exception:
+        return True
+    t0 = time.time()
+    log("%s 正在处理另一个任务，等它做完再发%s" % (name, ("（最多 %d 秒）" % max_wait) if max_wait > 0 else "（不设上限）"))
+    emit("（%s 正在处理另一个任务，这条等它做完再发……）\n\n" % name)
+    while (max_wait <= 0) or (time.time() - t0 < max_wait):
+        if cancelled.is_set():
+            return False
+        time.sleep(2.0)
+        try:
+            if not cdp.busy():
+                time.sleep(1.5)
+                log("另一个任务做完了，用了 %.0f 秒" % (time.time() - t0))
+                return True
+        except Exception:
+            return True
+    log("等了 %d 秒还在忙，这一条不发出" % max_wait)
+    emit("（%s 正在处理另一个任务，等了 %d 秒还没做完，这一条没有发出；稍后重发。）" % (name, max_wait))
+    return False
+
 
 
 
@@ -2665,7 +2669,7 @@ class LocalAcp:
             # 豆包那边当天踩过（PITFALLS 第 77 条）。
             if _resume:
                 pass
-            elif not _wait_idle(cdp, cancelled, int(os.environ.get("QW_BUSY_WAIT", "600")),
+            elif not _wait_idle(cdp, cancelled, int(os.environ.get("QW_BUSY_WAIT", "0")),
                                 "千问办公", emit):
                 self.reply(rid, {"stopReason": "end_turn"})
                 return
@@ -2725,6 +2729,7 @@ class LocalAcp:
                         best_text = cur
                     sent_text = cur
                     last_change = time.time()
+                    deadline = time.time() + ASK_TIMEOUT   # 12-15：有产出就续期，长任务不因总时长被砍
                 # 「这一轮有了新内容」有两种表现：多出一条 .cr-agent（常见），
                 # 或者还是同一个气泡但正文变了（消息续在原轮里）。早先只看条数，
                 # 第二种情况会一直 started=False，硬等满 ASK_TIMEOUT —— 表现就是
@@ -2779,6 +2784,7 @@ class LocalAcp:
                     if _pg and _pg != _pg_last:
                         _pg_last = _pg
                         last_change = time.time()
+                        deadline = time.time() + ASK_TIMEOUT   # 12-15：界面计时器在走就续期
                 idle_ok = (time.time() - last_change >= 1.0 and not _busy)
                 # 12-08 实测：应用会卡在「生成中」但一个字都不出（界面一直转，Orca 显示 done）。
                 # 以前用「20 秒没变化就算完成」兜底，把卡死当成了答完。现在改成：仍在生成 +

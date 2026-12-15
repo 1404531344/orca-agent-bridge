@@ -1167,6 +1167,127 @@ _ORIG_ROOM_RE = re.compile(r"Original human instruction\s*\(room message[^)]*\)\
 # 12-12：回答最前面显示「这条消息是谁发来的」。Orca 聊天窗口里的灰色消息是谁发的，桥改不了，
 # 只能在回答上方写一行。发件人的名字从一个对照文件里查（会话编号 → 机器人名字），
 # 对照文件由 tools\orca_senders.py 生成；查不到就显示会话编号的前 8 位。
+def _clean_room_wrap(text: str) -> str:
+    """把 Orca 群聊的包装换成应用看得懂的普通文字。
+
+    12-06 实测：给群发消息时 Orca 会在用户那句前面塞 `<quoted_room_history>[JSON]`
+    和 `Original human instruction (room message ...):`。原来的剥离只认
+    `[Orca: ...]` 前缀，这段会原样送进应用，它接不住话，群里就「都停下来了」。
+
+    12-07：群历史只留提到自己名字（含 @）的发言；另外无论有没有点到自己，
+    都兜底带上最后一条 —— 群里很多是广播式汇报，不点名但决定下一步。
+    """
+    t = text or ""
+    _m = re.search(r'as "([^"]+)"', t)
+    me = _m.group(1) if _m else ""
+
+    def _repl(m):
+        raw = (m.group(1) or "").strip()
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return "\n"
+        if isinstance(data, dict):
+            data = [data]
+        items = [it for it in (data if isinstance(data, list) else []) if isinstance(it, dict)]
+        lines = []
+        last_line = ""
+        for idx, it in enumerate(items):
+            au = it.get("author") or {}
+            if au.get("kind") == "owner":
+                name = "主人"
+            else:
+                name = au.get("name") or au.get("id") or "群成员"
+            body = (it.get("text") or "").strip()
+            if not body:
+                continue
+            line = "%s：%s" % (name, body)
+            if me and me not in body:
+                if idx == len(items) - 1:
+                    last_line = line
+                continue
+            lines.append(line)
+        if last_line and (not lines or lines[-1] != last_line):
+            lines.append("（最新一条，供参考）" + last_line)
+        if not lines:
+            return "\n（群里最近没有与你相关的发言）\n"
+        return "\n【群里最近与你相关的发言】\n" + "\n\n".join(lines) + "\n\n"
+
+    t = _ROOM_RE.sub(_repl, t)
+    t = re.sub(r"</?quoted_room_history>", "", t)
+    t = _ORIG_ROOM_RE.sub("", t)
+    return t.strip()
+
+
+def _extract_user_text(parts, user_parts):
+    """从 Orca 发来的 prompt 块里取出用户真正说的话，返回 (用户话, 类型)。
+
+    类型四种：user（正常提问）、sys_only（只有宿主管控文本）、ping（只有一个标点）、
+    onboarding（新建 bot 的首轮设置指令）。只做判断、没有副作用，
+    tests/test_prompt_parse.py 直接测它；遇到新格式时先往那里加一条用例。
+
+    Orca 会在 prompt 前面塞宿主管控前缀：`[Orca: ...]`（first-run 规则、上下文提醒）
+    或 `[Your SOUL.md was updated; ...]`，而**用户这句话常常就拼在前缀后面**。
+    原样发给豆包会答非所问（回「Hi! What should I start on?」）；整条丢掉又会把
+    用户的话一起吞掉。实测过的几种形状（都收录在测试里）：
+      "[Orca: ...] 你是谁？"
+      "[Your SOUL.md was updated; ...] <<<SOUL.md ... >>>\\n[Orca: ...]\\n测试四：你是谁"
+      "[Orca: 规则一路铺到最后一句，没有 ]Explain a feature when it comes up. 你是谁？"
+      "[Orca: ...] ## First run\\n- 规则条目…\\n你是谁？\\nOrca: you were just created. ..."
+    """
+    question = "\n".join(p for p in parts if p).strip()
+    # Orca 每晚的「整理记忆」：整段都是要机器人照着做的指令，后面还带着以前的聊天当资料。
+    # 按下面的规则剥前缀，会只剩资料里的旧话，应用就把它当成又问了一遍（12-07 起每晚如此）。
+    # 这种请求不剥：去掉开头那段「其他聊天一览」，其余原样交给应用。
+    _ti = question.find("Tidy-up: tidy your memory")
+    if _ti >= 0:
+        log("Orca 的整理记忆指令（%d 字）：去掉开头的其他聊天一览，其余原样发出（%d 字）"
+            % (len(question), len(question) - _ti))
+        return question[_ti:].strip(), "tidy"
+    # 多条前缀会串在一起发，循环剥，直到剩下的不再以 [Orca: / [Your SOUL.md 开头。
+    for _ in range(4):
+        if question.startswith("[Your SOUL.md"):
+            _tag = "SOUL 变更提醒"
+        elif question.startswith("[Orca:"):
+            _tag = "宿主管控指令"
+        else:
+            break
+        if _tag == "SOUL 变更提醒" and ">>>" in question:
+            _cut = question.rfind(">>>") + 3          # SOUL 正文以 >>> 收尾
+        elif question.rfind("]") >= 0:
+            _cut = question.rfind("]") + 1            # 指令以 ] 收尾
+        elif "## First run" in question:
+            _cut = 0          # 没有 ] 的首轮规则：不能整条丢掉，交给 _orca_tail 按规则结束句切
+        else:
+            _cut = len(question)
+        if _cut >= len(question):
+            _cut = len(question)
+        _before = question
+        question = question[_cut:].strip()
+        log("剥掉一段 Orca 的%s（%d 字 → 剩 %d 字）" % (_tag, len(_before), len(question)))
+    if not question or _is_onboarding(question):
+        # 分块发的那一半：把「不是 [Orca: 开头」的块捞回来当用户话。
+        _uo = "\n".join(user_parts).strip()
+        if _uo and not _is_onboarding(_uo):
+            log("从独立块取到用户话（%d 字）" % len(_uo))
+            question = _uo
+    if _is_onboarding(question):
+        # 用户的话可能夹在规则正文和结尾那句 Orca 提示之间，先从中间抠出来再判断。
+        _tail = _orca_tail(question)
+        if _tail and not _is_onboarding(_tail):
+            log("从 onboarding 文本里取到用户话（%d 字）" % len(_tail))
+            question = _tail
+    if not question:
+        return "", "sys_only"
+    question = _clean_room_wrap(question)
+    if not question:
+        return "", "sys_only"
+    if _is_ping(question):
+        return question, "ping"
+    if _is_onboarding(question):
+        return question, "onboarding"
+    return question, "user"
+# <<< orca-prompt
 SENDER_MAP_FILE = os.environ.get("DOUBAO_SENDER_MAP") or os.path.join(
     os.path.dirname(LOG_FILE) or HERE, "senders.json")
 _UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
@@ -1392,128 +1513,6 @@ def _recorded_sender(raw):
         found = str(r.get("from") or "")
     return found
 
-
-def _clean_room_wrap(text: str) -> str:
-    """把 Orca 群聊的包装换成应用看得懂的普通文字。
-
-    12-06 实测：给群发消息时 Orca 会在用户那句前面塞 `<quoted_room_history>[JSON]`
-    和 `Original human instruction (room message ...):`。原来的剥离只认
-    `[Orca: ...]` 前缀，这段会原样送进应用，它接不住话，群里就「都停下来了」。
-
-    12-07：群历史只留提到自己名字（含 @）的发言；另外无论有没有点到自己，
-    都兜底带上最后一条 —— 群里很多是广播式汇报，不点名但决定下一步。
-    """
-    t = text or ""
-    _m = re.search(r'as "([^"]+)"', t)
-    me = _m.group(1) if _m else ""
-
-    def _repl(m):
-        raw = (m.group(1) or "").strip()
-        try:
-            data = json.loads(raw)
-        except Exception:
-            return "\n"
-        if isinstance(data, dict):
-            data = [data]
-        items = [it for it in (data if isinstance(data, list) else []) if isinstance(it, dict)]
-        lines = []
-        last_line = ""
-        for idx, it in enumerate(items):
-            au = it.get("author") or {}
-            if au.get("kind") == "owner":
-                name = "主人"
-            else:
-                name = au.get("name") or au.get("id") or "群成员"
-            body = (it.get("text") or "").strip()
-            if not body:
-                continue
-            line = "%s：%s" % (name, body)
-            if me and me not in body:
-                if idx == len(items) - 1:
-                    last_line = line
-                continue
-            lines.append(line)
-        if last_line and (not lines or lines[-1] != last_line):
-            lines.append("（最新一条，供参考）" + last_line)
-        if not lines:
-            return "\n（群里最近没有与你相关的发言）\n"
-        return "\n【群里最近与你相关的发言】\n" + "\n\n".join(lines) + "\n\n"
-
-    t = _ROOM_RE.sub(_repl, t)
-    t = re.sub(r"</?quoted_room_history>", "", t)
-    t = _ORIG_ROOM_RE.sub("", t)
-    return t.strip()
-
-
-def _extract_user_text(parts, user_parts):
-    """从 Orca 发来的 prompt 块里取出用户真正说的话，返回 (用户话, 类型)。
-
-    类型四种：user（正常提问）、sys_only（只有宿主管控文本）、ping（只有一个标点）、
-    onboarding（新建 bot 的首轮设置指令）。只做判断、没有副作用，
-    tests/test_prompt_parse.py 直接测它；遇到新格式时先往那里加一条用例。
-
-    Orca 会在 prompt 前面塞宿主管控前缀：`[Orca: ...]`（first-run 规则、上下文提醒）
-    或 `[Your SOUL.md was updated; ...]`，而**用户这句话常常就拼在前缀后面**。
-    原样发给豆包会答非所问（回「Hi! What should I start on?」）；整条丢掉又会把
-    用户的话一起吞掉。实测过的几种形状（都收录在测试里）：
-      "[Orca: ...] 你是谁？"
-      "[Your SOUL.md was updated; ...] <<<SOUL.md ... >>>\\n[Orca: ...]\\n测试四：你是谁"
-      "[Orca: 规则一路铺到最后一句，没有 ]Explain a feature when it comes up. 你是谁？"
-      "[Orca: ...] ## First run\\n- 规则条目…\\n你是谁？\\nOrca: you were just created. ..."
-    """
-    question = "\n".join(p for p in parts if p).strip()
-    # Orca 每晚的「整理记忆」：整段都是要机器人照着做的指令，后面还带着以前的聊天当资料。
-    # 按下面的规则剥前缀，会只剩资料里的旧话，应用就把它当成又问了一遍（12-07 起每晚如此）。
-    # 这种请求不剥：去掉开头那段「其他聊天一览」，其余原样交给应用。
-    _ti = question.find("Tidy-up: tidy your memory")
-    if _ti >= 0:
-        log("Orca 的整理记忆指令（%d 字）：去掉开头的其他聊天一览，其余原样发出（%d 字）"
-            % (len(question), len(question) - _ti))
-        return question[_ti:].strip(), "tidy"
-    # 多条前缀会串在一起发，循环剥，直到剩下的不再以 [Orca: / [Your SOUL.md 开头。
-    for _ in range(4):
-        if question.startswith("[Your SOUL.md"):
-            _tag = "SOUL 变更提醒"
-        elif question.startswith("[Orca:"):
-            _tag = "宿主管控指令"
-        else:
-            break
-        if _tag == "SOUL 变更提醒" and ">>>" in question:
-            _cut = question.rfind(">>>") + 3          # SOUL 正文以 >>> 收尾
-        elif question.rfind("]") >= 0:
-            _cut = question.rfind("]") + 1            # 指令以 ] 收尾
-        elif "## First run" in question:
-            _cut = 0          # 没有 ] 的首轮规则：不能整条丢掉，交给 _orca_tail 按规则结束句切
-        else:
-            _cut = len(question)
-        if _cut >= len(question):
-            _cut = len(question)
-        _before = question
-        question = question[_cut:].strip()
-        log("剥掉一段 Orca 的%s（%d 字 → 剩 %d 字）" % (_tag, len(_before), len(question)))
-    if not question or _is_onboarding(question):
-        # 分块发的那一半：把「不是 [Orca: 开头」的块捞回来当用户话。
-        _uo = "\n".join(user_parts).strip()
-        if _uo and not _is_onboarding(_uo):
-            log("从独立块取到用户话（%d 字）" % len(_uo))
-            question = _uo
-    if _is_onboarding(question):
-        # 用户的话可能夹在规则正文和结尾那句 Orca 提示之间，先从中间抠出来再判断。
-        _tail = _orca_tail(question)
-        if _tail and not _is_onboarding(_tail):
-            log("从 onboarding 文本里取到用户话（%d 字）" % len(_tail))
-            question = _tail
-    if not question:
-        return "", "sys_only"
-    question = _clean_room_wrap(question)
-    if not question:
-        return "", "sys_only"
-    if _is_ping(question):
-        return question, "ping"
-    if _is_onboarding(question):
-        return question, "onboarding"
-    return question, "user"
-# <<< orca-prompt
 
 
 def _bot_key(sys_prompt: str) -> str:

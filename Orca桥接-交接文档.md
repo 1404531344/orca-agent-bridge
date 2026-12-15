@@ -2618,3 +2618,14 @@ docs\看门狗.md 的「它判什么」和「已知边界」同步更新。
 - 80.35 初版默认最多重试 2 次；主人问「如果它一直在跑长任务呢」——改成默认**不限次数**：`DOUBAO_TIMEOUT_RETRIES` 默认 0（不设上限），只要这一轮没被取消、没拿到答案且没有部分文字，就每 `DOUBAO_TIMEOUT_RETRY_WAIT`（默认 60 秒）用同一会话 `new_task=False` 再问一遍，直到豆包答完或这一轮被取消；首次重试时在对话里提示一次（不再每次刷屏）。设正数仍可限制次数。
 - 每次重试的 dbask 在发送前自己会做忙等（`--busy-wait` 180 秒）：豆包还在忙时它直接返回退出码 3，不会把问题重复塞进对话；等豆包空闲后下一次重试才真正发送并拿回答。
 - 部署：再次 `python tools\deploy_doubao.py` 到三份豆包桥（备份 `.bak-deploy-20261215-091353`）；当时没有在跑的桥进程。新指纹：仓库 `doubao\doubao_acp.py` 3ED5A59301BFA85EC8DDE9080645A027；主豆包 17CB03F120A91AAA948D53B720746FEA；分身2 F18BF159684BF7F6C519125ECBECC401；分身3 1D283C5AB2596725DABE3EB7653C9303。测试 `test_timeout_retry.py`、`test_merge_owner.py` 仍 ALL PASS。
+
+
+## 80.37 优化批次：长任务对齐、安装补对照表、一键测试/CI、仓库卫生（2026-12-15）
+
+- **千问/WorkBuddy 桥长任务行为对齐豆包**：`_wait_idle` 支持 `max_wait <= 0` 不设上限（`QW_BUSY_WAIT`/`WB_BUSY_WAIT` 默认 0，等应用做完或本轮被取消）；`_ask_once` 里正文变化或界面计时器在走时 `deadline = time.time() + ASK_TIMEOUT` 续期，长任务不再被 1 小时总超时或 600 秒忙等砍掉。
+- **三桥 orca-prompt 公共段重新对齐**：把豆包桥的 sender 相关函数（`SENDER_MAP_FILE`…`_recorded_sender`）移出 `# >>>/# <<< orca-prompt` 标记区；把千问/WorkBuddy 的 `_wait_idle` 也移出标记区并统一注释，恢复 `tests\test_prompt_parse.py`「三个桥代码段逐字相同」全过（该测试此前已漂移失败）。
+- **全新安装自动生成 senders.json**：install.ps1 自检里（非 DryRun）跑一次 `orca-env\orca_senders.py`，成功 OK、Orca 没开则警告并提示开后再跑一次。
+- **一键测试 + CI**：新增 `tools\run_tests.py`（18 项离线测试，约 90 秒全过）；新增 `.github/workflows/tests.yml`（windows-latest：requirements → run_tests.py → 全部 .ps1 语法检查 → install.ps1 -DryRun -SkipOrca 冒烟）。
+- **仓库卫生**：`.gitignore` 补 `*.stop`、`*.bak-*`、`bridge_windows/`、`orca-merged-done/`、`sent-by-bot.jsonl` 等运行态；新增 `.gitattributes`（ps1/cmd crlf，其余 lf）；新增 MIT `LICENSE`；`tools/qw*.py` 草稿移到 `D:\Tools\_archive\orca-bridge-scratch-20261215\`。README 12-12 旧段里的 `--now` 说明标注作废。
+- **部署**：`deploy_doubao.py` 更新三份豆包桥（备份 `.bak-deploy-20261215-*`）；`qw_acp.py` / `wb_acp.py` 复制到 `D:\Tools\qw-office` / `D:\Tools\wb-agent`（备份 `.bak-1215-opt`）。当时没有在跑的桥进程。
+- **指纹**：仓库/部署一致 —— 豆包桥（含部署差异，仓库）10AEDAF611E047B8DC09E8A3D752A6A5；千问 F2A671D1BCDBDF81FAAD3F467CFF4AC4；WorkBuddy 896DE40EB66EB6626388275DFCEC3E46；install.ps1 3F1A3A0CD52FC88477FC3A8515F9821A；run_tests.py EA1E2C2823261D45D844876C1911EFE8。

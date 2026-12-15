@@ -1,0 +1,39 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Offline tests
+        run: python -X utf8 tools/run_tests.py
+      - name: PowerShell syntax check
+        shell: pwsh
+        run: |
+          $bad = 0
+          Get-ChildItem -Recurse -File -Include *.ps1 | ForEach-Object {
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errs) | Out-Null
+            if ($errs -and $errs.Count -gt 0) {
+              Write-Host "PARSE FAIL: $($_.FullName)"
+              $errs | ForEach-Object { Write-Host "  $_" }
+              $bad++
+            }
+          }
+          if ($bad -gt 0) { exit 1 }
+          Write-Host "PowerShell syntax OK"
+      - name: install.ps1 dry run
+        shell: pwsh
+        run: |
+          $tmp = Join-Path $env:TEMP ("orca-install-smoke-" + [guid]::NewGuid().ToString("N"))
+          ./install.ps1 -DryRun -SkipOrca -DeployRoot $tmp
+          if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
