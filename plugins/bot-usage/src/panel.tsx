@@ -277,11 +277,11 @@ function BotCard({ b, snap }: { b: BotUsageItem; snap: UsageSnapshot }) {
   const latest = b.turns[0]
   const desc = [b.agent, b.model, speedText(b.speed)].filter((x) => x && x !== '—').join(' · ')
   return (
-    <Card>
-      <Stack gap="xs">
-        {isDeepSeekBot(b) && snap.barSrc ? (
-          <Row gap="sm" align="center" width="100%" wrap={false}>
-            <Box width="54%">
+    <Stack gap="xs">
+      {isDeepSeekBot(b) && snap.barSrc ? (
+        <Box paddingX="md">
+          <Row gap="xs" align="center" width="100%" wrap={false}>
+            <Box width="50%">
               <Stack gap="none">
                 <Row gap="none" align="center" wrap={false} width="100%">
                   <Box width={(Math.round(snap.barPct) + '%') as any} height={12} shrink={false} />
@@ -298,7 +298,11 @@ function BotCard({ b, snap }: { b: BotUsageItem; snap: UsageSnapshot }) {
               </Row>
             </Box>
           </Row>
-        ) : null}
+        </Box>
+      ) : null}
+      <Card>
+      <Stack gap="xs">
+
         <Row justify="between" align="center">
           <Text weight="semibold">{b.name}</Text>
           <BalanceText snap={snap} b={b} />
@@ -324,7 +328,8 @@ function BotCard({ b, snap }: { b: BotUsageItem; snap: UsageSnapshot }) {
         {b.note ? <Text size="xs" muted>{b.note}</Text> : null}
         <BotTurns b={b} snap={snap} />
       </Stack>
-    </Card>
+      </Card>
+    </Stack>
   )
 }
 
