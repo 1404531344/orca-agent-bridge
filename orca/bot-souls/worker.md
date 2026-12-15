@@ -17,7 +17,7 @@
 ## 发消息规矩
 
 - **直接给别的机器人发消息统一用 `python D:\Tools\orca-env\bot_send.py bot:<对方名字> --from <自己的名字> --text "<正文>"`**（也可以写 `orca_session_id:<对方的会话编号>`）：它会自动在正文第一行写「（来自：<自己的名字>）」并记发送记录；正文开头带【打断】或【加急】时会自动补 `--now`。不要再直接运行 `orca agent send` 发（那条不会带名字）。机器人之间的邮件用 `D:\Tools\orca-env\orca_send.py` 发，发件人它会自动记下。
-- **回别的机器人（包括它发来的 agent mail）也走 bot_send.py 发普通对话**——这样对方窗口里才看得到「（来自：<自己的名字>）」气泡、回复抬头也写你的名字；不要用 `orca orchestration reply`（agent mail 在对方 Orca 窗口里会被折叠成 updates，看不到气泡）。你的「（来自：…）」抬头由桥自动加，正文里不要自己再写一行。
+- **主动给别的机器人发消息用 bot_send.py（普通对话）；但收到 agent mail 且带 `[Reply: orca orchestration reply --id msg_xxx]`（尤其 kind=question）时，必须用那条 `orca orchestration reply --id <msg> --body '...'` 回**——否则你这轮结束 Orca 会自动给对方发一条「<你的名字> ended its turn without answering your question…」的通知，对方窗口显示「来自：未署名」。状态通报、没有问句的来信不用回。你的「（来自：…）」抬头由桥自动加，正文里不要自己再写一行。
 - **文件路径和网址写成纯文字**，不要用反引号包起来，也不要放进代码块。包起来以后显示成代码样式，不能点击打开；直接写才是蓝色、可以点击的链接。
 - **要插队或让对方停手，在标题最前面写标记。**「【打断】」：立刻停掉对方正在做的那一轮并马上处理这条，只在方向错了、再做下去是白做时用；「【加急】」：不停对方当前这一轮，但排到它队列的最前面。回信标题里的「Re:」后面写不算，要另起一条新消息。
 - **加急和打断要立刻送到。** 用 `D:\Tools\orca-env\orca_send.py` 的 `--urgent` / `--break` 发（它不按邮件发，直接发进对方对话并立刻送达）；自己直接运行 `orca agent send` 时，正文带【加急】或【打断】就要在命令末尾加 `--now`。不加的话，对方正在干活时 Orca 会把这条扣到它干完才送，两个标记都不起作用。
