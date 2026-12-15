@@ -2602,3 +2602,12 @@ docs\看门狗.md 的「它判什么」和「已知边界」同步更新。
 - 备份：`watchdog.ps1.bak-1215-now`（旧 B1CFD22AD9AAAA0FB5EB078D91A1383D / 44,902 B）、`stall_judge.py.bak-1215-now`（旧 6C2EAE47B8967AC3A064FDE032581AC1 / 7,024 B）。
 - 验证：watchdog.ps1 `[scriptblock]::Create` 解析通过；`wd_selftest.py` 7/7 PASS（新 md5 30CDDD31B727E974CF9D240856D62CE6 / 44,931 B）；`stall_judge.py` py_compile rc=0（新 md5 115BFF28FC19257A8399D5F1F853B2A4）；`docs/看门狗.md`、README 12-15 表同步。改后的 watchdog 由计划任务 `Cave2-Watchdog` 直接运行 `D:\Repos\orca-agent-bridge\tools\watchdog.vbs` → 新代码下一轮生效（无需重启）。
 - 说明：`orca_send.py` / `bot_send.py` 的 `--now` 只用于明确的【打断】/【加急】消息，保持不动。
+
+
+## 80.35 等豆包回答超时后自动重试（2026-12-15）
+
+- 背景：接 80.34。看门狗不再 --now 打断后，正常消息会排在长任务后面由 Orca 送入桥；但豆包桥本身还有一个「等回答超时」的放弃路径：`wait_answer` 在第一字等待 1800 秒且页面不忙时返回 `no-first-token`，或 dbask 忙等放弃返回退出码 3；桥只回一句「等答案超时了（豆包在跑长任务）」并结束这一轮，发消息一方等不到回信。
+- 改动（只改 `doubao\doubao_acp.py`）：新增 `_is_wait_timeout(err)`（认「退出码 3」/`no-first-token`/`timeout`/`等待超时`/`queued-unsent`）。主流程拿到 `not answer and not sent and err` 且命中超时、不是 cancelled 时，在对话里提示「等豆包回话超时了…先不放弃，N 秒后自动再问一次」，等 60 秒（`DOUBAO_TIMEOUT_RETRY_WAIT`）用 `new_task=False`、同一会话 `chat_id` 重跑 `run_dbask_stream`，最多 2 次（`DOUBAO_TIMEOUT_RETRIES`）。被取消/会话切走/已有部分文字不重试。
+- 部署：`python tools\deploy_doubao.py` 更新主豆包、分身2、分身3 三份桥（备份 `.bak-deploy-20261215-091113`）；旧桥进程 11840（空闲）已停，Orca 下一条消息到达时用新代码拉起。
+- 指纹（md5 / 字节）：仓库 `doubao\doubao_acp.py` 3AD637D876E5DAB2B429D9EF6B543775 / 169,354；主豆包桥 9A95A7AE9657FCBE9A1AAFB6D5BE67C0；分身2 5BD689B9F10093810E928385E15489AB；分身3 77D019DA174BD00C8E1EB07A76189DA5；`doubao\tests\test_timeout_retry.py` C08AE315FCC764C9D02B0306848BBE79。
+- 测试：`python doubao\tests\test_timeout_retry.py` 7 项 ALL PASS；`test_echo_sender.py`、`test_merge_owner.py`、`test_urgent.py` 仍 ALL PASS。未在真机复现长任务超时（要等 30 分钟以上）。
