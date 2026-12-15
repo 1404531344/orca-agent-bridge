@@ -1305,6 +1305,27 @@ def _label_sender(question):
     return m.group(1).strip() if m else ""
 
 
+def _merged_sender_name(text):
+    """并进这一轮的排队消息没记过发件人：从原文里认名字，别让折叠块写成「未署名」。
+    邮件看头部会话编号（走对照表）；直接发的看首行「（来自：某某）」；都没有再按主人/机器人规则认。"""
+    t = text or ""
+    try:
+        names = _load_sender_map()
+        if "──── From:" in t:
+            n = _mail_sender(t, names)
+            if n:
+                return n
+        n = _label_sender(t)
+        if n:
+            return n
+        n = _sender_name(t, names)
+        if n:
+            return n
+    except Exception:
+        pass
+    return ""
+
+
 def _recorded_sender(raw):
     """发消息的工具留的记录里有没有这一句（半小时内、发给本会话的）。纯函数，有测试覆盖。"""
     try:
@@ -2815,7 +2836,8 @@ class AcpServer:
                 if n and n not in from_:
                     from_.append(n)
                 if _i:
-                    _merged_named.append((n, merged[_i - 1][1]))
+                    _nm = n or _merged_sender_name(merged[_i - 1][1])
+                    _merged_named.append((_nm, merged[_i - 1][1]))
             sess["_from_names"] = list(from_)      # 这一轮是哪些机器人发来的（内容审核拦截时要通知它们）
             if from_:
                 self.send_chunk(sid, _incoming_line(from_[0], q) + "\n")
