@@ -171,6 +171,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 | Orca 插件「Bot 用量」 | 新增右侧栏用量面板：每个机器人卡片显示实时 tok/s、今日/累计 tokens 与 ¥ 估算费用、剩余账号余额、最近一轮与「全部轮次明细」表格（时间 · 耗时 · tokens · 费用，可筛选滚动）；源码在 `plugins/bot-usage/`（Orca 插件，开发加载：`orca plugin dev load plugins/bot-usage --approve <指纹>`）。另显示**缓存命中率**：今日 / 累计 / 最近一轮都带「命中 xx.x%」= 缓存读 token ÷ 全部输入 token（未命中输入 + 缓存读 + 缓存写），没有输入数据的桌面应用显示 `—`；自测截图用 `orca plugin shot` |
 | 新建/改名机器人后名字显示成「机器人 编号前 8 位」 | `senders.json` 只在手动跑 `orca_senders.py` 或部署时生成，在 Orca 里新建、删除、改名机器人后桥查不到新会话编号，只能显示「机器人 编号前8位」，要人工重跑脚本 → `tools/orca_senders.py` 新增 `refresh()`：向 Orca 的 `agent list` 现要一份最新「会话编号→名字」表，合并写回对照文件（名字最新优先，Orca 没开/列不到就不动文件）；三座桥的 `_mail_sender()` 在编号查不到时自动调它再查一次（同进程 30 秒内只试一次，失败不影响显示）。新建/改名后再也不用手动重跑。自测：`python tools\test_sender_qw_wb.py` |
 | 没有桥的机器人回复没有抬头 | 豆包/千问/WorkBuddy 的回答由桥自动加「（来自：…）」第一行，没有桥的机器人（如 DeepSeek Harness）Orca 直接贴原文、不加抬头 → 约定这类机器人自己写：回主人第一行写「（来自：你）」，回别的机器人写「（来自：对方名｜说：对方开头）」，回信写「（来自：对方名｜回信 #单号「标题」｜说：…）」；不要用 NO_REPLY 沉默，否则界面显示成「没有需要汇报的内容」 |
+| CI 一直红（每次推送都发 GitHub 失败邮件） | `.github/workflows/tests.yml` 的 `offline` 作业在全新机器上跑 `tools/run_tests.py`，第 18 项 `qwen-not-started`（`qwenwork/test_not_started.py`）默认加载 `D:\Tools\qw-office\qw_acp.py`，CI 机器没有这个文件，报 `FileNotFoundError`，所以 12-15 推出的 13 次 run 全失败（17 PASS / 1 FAIL）；本机因为装了部署目录所以看不出 → 改成默认加载仓库自己的 `qwenwork/qw_acp.py`（相对 `__file__`），本机与 CI 都测同一份源码；顺带把运行 `qw_acp.py` 时会写出来的 `qwenwork/orca_handle.json` 从仓库删掉并加进 `.gitignore`。验证：run 49525144045 全绿（offline 测试 + PowerShell 语法检查 + install.ps1 干跑三步都 success）|
 </details>
 
 
