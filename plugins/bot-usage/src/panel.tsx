@@ -72,6 +72,140 @@ function turnDur(t: TurnUsageItem): string {
   return Math.floor(s / 60) + 'm' + (s % 60) + 's'
 }
 
+type Schedule = {
+  peak: boolean
+  label: string
+  nextLabel: string
+  remain: string
+  range: string
+  nextTime: string
+}
+
+function padTime(mins: number): string {
+  const m = ((mins % 1440) + 1440) % 1440
+  return pad2(Math.floor(m / 60)) + ':' + pad2(m % 60)
+}
+
+function fmtRemain(ms: number): string {
+  const totalMin = Math.max(1, Math.ceil(ms / 60000))
+  if (totalMin < 60) return totalMin + ' 分钟'
+  const h = Math.floor(totalMin / 60)
+  const m = totalMin % 60
+  if (h < 24) return h + ' 小时' + (m ? ' ' + m + ' 分钟' : '')
+  const d = Math.floor(h / 24)
+  const hh = h % 24
+  return d + ' 天' + (hh ? ' ' + hh + ' 小时' : '')
+}
+
+/** DeepSeek 官方峰谷时段：工作日 09:00–12:00、14:00–18:00 高峰，其余空闲（半价）。 */
+function scheduleAt(now: number): Schedule {
+  const d = new Date(now)
+  const day = d.getDay()
+  const weekday = day >= 1 && day <= 5
+  const mins = d.getHours() * 60 + d.getMinutes() + d.getSeconds() / 60
+  const at = (dayOffset: number, m: number): number => {
+    const x = new Date(now)
+    x.setHours(0, 0, 0, 0)
+    x.setDate(x.getDate() + dayOffset)
+    x.setMinutes(m)
+    return x.getTime()
+  }
+  let peak = false
+  let startM = 0
+  let endM = 0
+  let nextM = 0
+  let range = ''
+  let nextTime = ''
+  if (weekday && mins >= 540 && mins < 720) {
+    peak = true
+    startM = 540
+    endM = 720
+    range = '09:00–12:00'
+    nextTime = '12:00'
+  } else if (weekday && mins >= 840 && mins < 1080) {
+    peak = true
+    startM = 840
+    endM = 1080
+    range = '14:00–18:00'
+    nextTime = '18:00'
+  } else if (weekday && mins < 540) {
+    startM = 1080
+    endM = 540
+    range = '18:00–09:00'
+    nextTime = '09:00'
+  } else if (weekday && mins >= 720 && mins < 840) {
+    startM = 720
+    endM = 840
+    range = '12:00–14:00'
+    nextTime = '14:00'
+  } else if (weekday) {
+    startM = 1080
+    endM = 540
+    range = '18:00–09:00'
+    nextTime = day === 5 ? '周一 09:00' : '09:00'
+  } else {
+    startM = 0
+    endM = 540
+    range = '周末全天'
+    nextTime = '周一 09:00'
+  }
+  let nextAt: number
+  if (peak) {
+    nextAt = at(0, endM)
+  } else if (weekday && mins < 540) {
+    nextAt = at(0, 540)
+  } else if (weekday && mins >= 720 && mins < 840) {
+    nextAt = at(0, 840)
+  } else if (weekday && mins >= 1080) {
+    nextAt = at(day === 5 ? 3 : 1, 540)
+  } else {
+    // 周末：到下周一 09:00
+    const daysToMon = day === 6 ? 2 : 1
+    nextAt = at(daysToMon, 540)
+  }
+  void startM
+  void nextM
+  return {
+    peak,
+    label: peak ? '高峰' : '平价',
+    nextLabel: peak ? '平价' : '高峰',
+    remain: fmtRemain(Math.max(0, nextAt - now)),
+    range,
+    nextTime
+  }
+}
+
+function PriceBar({ now }: { now: number }) {
+  const s = scheduleAt(now)
+  const segs: { n: number; peak: boolean }[] = [
+    { n: 5, peak: false },
+    { n: 2, peak: true },
+    { n: 1, peak: false },
+    { n: 2, peak: true },
+    { n: 3, peak: false }
+  ]
+  return (
+    <Stack gap="xs">
+      <Text size="sm" weight="medium" tone={s.peak ? 'warning' : 'accent'}>
+        {s.label} · {s.remain}后进入{s.nextLabel}
+      </Text>
+      <Row gap="none" align="center">
+        {segs.map((g, i) => (
+          <Text key={i} size="sm" tone={g.peak ? 'warning' : 'accent'}>
+            {'█'.repeat(g.n)}
+          </Text>
+        ))}
+      </Row>
+      <Text size="xs" muted>
+        当前 {s.range} → 下一段 {s.nextTime} {s.nextLabel}
+      </Text>
+      <Text size="xs" muted>
+        高峰 工作日 09:00–12:00、14:00–18:00（橙）；其余平价（蓝）
+      </Text>
+    </Stack>
+  )
+}
+
 function toneOf(state: string): 'accent' | 'success' | 'neutral' | 'warning' {
   if (state === 'working') return 'accent'
   if (state === 'done') return 'success'
@@ -185,8 +319,11 @@ export default function Panel() {
     <Stack gap="sm">
       <Row justify="between" align="center">
         <Heading level={3}>Bot 用量</Heading>
-        <Badge tone={snap.peak ? 'warning' : 'success'}>{snap.peak ? '高峰' : '空闲'}</Badge>
+        <Text size="xs" muted>北京时间 {pad2(new Date(snap.at).getHours())}:{pad2(new Date(snap.at).getMinutes())}</Text>
       </Row>
+      <Card>
+        <PriceBar now={snap.at} />
+      </Card>
       {err ? <Text size="xs" tone="danger">{err}</Text> : null}
       <Stack gap="sm">
         {snap.bots.map((b) => (
