@@ -274,7 +274,7 @@ $layout = @(
     # 机器人之间发消息的工具（加急、打断靠它立刻送达）和「会话编号 → 机器人名字」对照表脚本
     @{ src = 'tools\orca_send.py';        dst = 'orca-env\orca_send.py' }
     @{ src = 'tools\orca_senders.py';     dst = 'orca-env\orca_senders.py' }
-  @{ src = 'tools\bot_send.py';         dst = 'orca-env\bot_send.py' }
+    @{ src = 'tools\bot_send.py';        dst = 'orca-env\bot_send.py' }
     # 给新建的机器人补人设的计划任务（OrcaBotPersona）用的脚本
     @{ src = 'tools\ensure_persona.py';    dst = 'tools\ensure_persona.py' }
 @{ src = 'tools\queue_dispatch.py';    dst = 'tools\queue_dispatch.py' }
@@ -560,6 +560,13 @@ if (-not $DryRun) {
             if ($rc -eq 0) { Ok "发消息工具可用（$sendPy）" } else { Bad "发消息工具启动失败: $($all | Select-Object -Last 1)" }
         } else {
             Bad "缺少发消息工具：$sendPy（重跑安装即可补上）"
+        }
+        $botSendPy = Join-Path $DeployRoot 'orca-env\bot_send.py'
+        if (Test-Path -LiteralPath $botSendPy) {
+            $all = @(& $Python $botSendPy --help 2>&1); $rc = $LASTEXITCODE
+            if ($rc -eq 0) { Ok "机器人互发署名入口可用（$botSendPy）" } else { Bad "机器人互发署名入口启动失败: $($all | Select-Object -Last 1)" }
+        } else {
+            Bad "缺少机器人互发署名入口：$botSendPy（重跑安装即可补上）"
         }
     }
 }
