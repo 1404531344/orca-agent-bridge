@@ -2582,3 +2582,14 @@ docs\看门狗.md 的「它判什么」和「已知边界」同步更新。
 - 还剩一处没处理：选单右边「推理强度」仍显示「No effort levels」，这是没选具体模型时的显示，没有改。
 - 部署：五份桥都是新版（15:54）；千问桥、WorkBuddy 桥覆盖前核对过是 80.31 那一版，备份后缀 `.bak-deploy-20261214-155445`。当时在跑的两个旧代码桥没有停：23960（主豆包，空闲）和 3876（分身2，15:32 那一轮看门狗消息发进豆包后一直 0 字，到 15:40 还在等），它们下一次启动才是新代码。探测新建 bot 的清单不受影响，因为 Orca 每次都另起新进程。
 - 指纹（md5 / 行数 / 字节）：仓库 `doubao\\doubao_acp.py` 和已安装的主豆包桥 7BD412274238B73B643D993D8015D1AA / 3436 / 167418；分身2 桥 6BE38FFA982E5BA3D518F4939AD9A5A7 / 3436 / 167447；分身3 桥 9EF0024974C038330492FCA08A3D61A5 / 3436 / 167447；`qwenwork\\qw_acp.py`（仓库和已安装相同）A02215A5CAFCA135FDB40BE66C6D3BA3 / 2860 / 140923；`workbuddy\\wb_acp.py`（仓库和已安装相同）A7F1E7FC1F3A225FEFCF4876DF44F9DA / 2869 / 133766；`doubao\\tests\\test_session_delete.py` B051331AE78B6A472182B1417A5F7947 / 61 / 2638。
+
+
+## 80.33 机器人互发消息显示真名：统一走 bot_send.py（2026-12-15）
+
+- 现象：豆包直发给豆包test 的消息，回答头显示「（来自：机器人｜说：…）」，不是「来自：豆包」。根因：Orca 1.4.302 的 `orca agent send` 只传正文，Orca 记录（agent-session-domain.db 的 journal_items）只标「主人窗口打字 typedBy: host」与否，不存发件人；operation 的 callerKey 是常量 hash。收消息桥只能靠三条线索认人：①正文第一行「（来自：某）」②`sent-by-bot.jsonl`（只有 orca_send.py / queue_dispatch 会记）③发件方回答里贴出的工具回执（`_echo_sender`，12-14 18:10 未提交改动、18:14 已部署；发件方只回「已发」就查不到）。
+- 改动：新增统一发送入口 `tools\bot_send.py`（部署在 `D:\Tools\orca-env\bot_send.py`，md5 `41944AD3B6DAD5D2F86915EC97CE8873` / 8,937 B）：`python D:\Tools\orca-env\bot_send.py bot:<对方名字> --from <自己名字> --text "<正文>" [--now]`。自动认自己名字（--from 优先 / ORCA_AGENT_SESSION_ID 查 senders.json / 当前目录 bot.json），正文第一行没有「（来自：名）」就自动补（【打断】/【加急】开头时排在标记后面），调 `orca_senders.note_sent` 记一笔，调 `orca.exe agent send` 发送，正文带标记时自动补 `--now`。`--dry` 只打印不发。
+- 调用方约定：6 个在用的 bot SOUL.md（豆包 bot-46 / 豆包分身 bot-45 / 豆包test test / 豆包分身2 2-9 / 千问 bot-44 / workBuddy workbuddy-11）的「直接发进对方对话的消息」一节改成统一用 bot_send.py；仓库 `orca\bot-souls\worker.md`、`supervisor.md` 同步。改前备份 `SOUL.md.bak-1215-sender`。
+- `_echo_sender` 保留作兜底（已部署在三份豆包桥与千问、WorkBuddy 桥；改动在仓库未提交）。
+- 测试：`python tools\test_bot_send.py` 14 项 ALL PASS（md5 `6251B50CD53FE11C596867F10BD95D4B` / 4,203 B）；`test_echo_sender.py`、`test_typed_by_host.py`、`test_merge_owner.py`（三个桥）、`doubao\tests\test_urgent.py` ALL PASS。
+- 指纹：`tool\bot_send.py` 41944AD3B6DAD5D2F86915EC97CE8873 / 8,937 B / 229 行；`tools\test_bot_send.py` 6251B50CD53FE11C596867F10BD95D4B / 4,203 B / 89 行；SOUL：bot-46 9068F3D301A4E74FBE58521427882407、bot-45 1D9C6574D3F509D7653BA0DF2CF253B7、test 9D0D2AF38F53F333D24B0BC740DAA118、2-9 817258A0398C4C8FDF7096D8AD05B8CC、bot-44 5C0BF727A21B00DBD14972FF5A495D83、workbuddy-11 A58C918BE03CBFFF918F4762513346C3；模板 worker.md 1C509892B9F850ABF5F4B9E3DFF3C70F、supervisor.md A7789FE4B505A2A5072420A2C7C5A810。
+- 真机：用 bot_send.py 给豆包test 发一条 `（来自：deepsek4.1）` 测试消息，豆包test 桥日志应出现「发件人查到是「deepsek4.1」」/「这条是机器人「deepsek4.1」」。
