@@ -952,7 +952,7 @@ def quota_blocked(text):          # 超过 80 字一律不算，避免误伤正�
 **第一步（能做）**：Electron 应用可以用独立数据目录再起一个实例：
 
 ```bat
-Doubao.exe --remote-debugging-port=9226 --user-data-dir="C:\Users\fz\AppData\Local\Doubao\User Data 2"
+Doubao.exe --remote-debugging-port=9226 --user-data-dir="<用户目录>\AppData\Local\Doubao\User Data 2"
 ```
 
 9226 返回 `/json/version` 就说明是**真·第二个实例**（用 `/json/list` 对比两边的 target id，没有交集才是两个浏览器）。
@@ -972,7 +972,7 @@ Doubao.exe --remote-debugging-port=9226 --user-data-dir="C:\Users\fz\AppData\Loc
 **还要注意**：`add_agent.py` 需要 `NODE_EXE` 做语法校验，没设会直接停在前置：
 
 ```powershell
-$env:NODE_EXE='C:\Users\fz\.workbuddy\binaries\node\versions\22.23.4-6\node.exe'
+$env:NODE_EXE='<用户目录>\.workbuddy\binaries\node\versions\22.23.4-6\node.exe'
 ```
 
 **代价**：加 agent 会**重启 Orca**，正在跑的那一轮会被切断——加完记得把单子重发一次。

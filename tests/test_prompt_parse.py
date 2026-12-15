@@ -116,7 +116,24 @@ def check_same_code():
         segs.append((f, t[t.index(a):t.index(b)]))
     ok = all(seg == segs[0][1] for _f, seg in segs[1:])
     print("  [%s] %d 个桥的 orca-prompt 代码段逐字相同" % ("ok" if ok else "FAIL", len(segs)))
-    return 0 if ok else 1
+    # 2026-12-15：公共解析已抽到 bridge_common.py；再确认三座桥用的是同一份函数对象
+    imports_ok = True
+    try:
+        import bridge_common as _bc
+        mods = [db] + [m for _n, m in EXTRA]
+        for _m in mods:
+            for _fn in ("_extract_user_text", "_clean_room_wrap", "_orca_tail", "_is_ping", "_is_onboarding"):
+                if getattr(_m, _fn, None) is not getattr(_bc, _fn, None):
+                    imports_ok = False
+                    print("  [FAIL] %s 的 %s 不是 bridge_common 里那份" % (getattr(_m, "__name__", _m), _fn))
+        if len(mods) < 3:
+            imports_ok = False
+            print("  [FAIL] 只加载到 %d 座桥" % len(mods))
+    except Exception as _e:
+        imports_ok = False
+        print("  [FAIL] 没法确认公共模块：%r" % (_e,))
+    print("  [%s] 三座桥共用 bridge_common.py 的同一份解析函数" % ("ok" if imports_ok else "FAIL"))
+    return 0 if (ok and imports_ok) else 1
 
 
 def main():

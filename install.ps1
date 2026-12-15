@@ -221,6 +221,7 @@ Step '部署桥脚本'
 
 $layout = @(
     @{ src = 'doubao\doubao_acp.py';        dst = 'doubao-agent\doubao_acp.py' }
+    @{ src = 'bridge_common.py';            dst = 'doubao-agent\bridge_common.py' }
     @{ src = 'doubao\test_acp.py';          dst = 'doubao-agent\test_acp.py' }
     @{ src = 'doubao\doubao_shim.cs';       dst = 'doubao-agent\doubao_shim.cs' }
     @{ src = 'doubao\dbask.py';             dst = 'db\v2\dbask.py' }
@@ -229,10 +230,12 @@ $layout = @(
     @{ src = 'doubao\setmode.ps1';          dst = 'db\v2\setmode.ps1' }
     @{ src = 'doubao\doubao_icon_datauri.txt'; dst = 'doubao-agent\doubao_icon_datauri.txt' }
     @{ src = 'qwenwork\qw_acp.py';          dst = 'qw-office\qw_acp.py' }
+    @{ src = 'bridge_common.py';            dst = 'qw-office\bridge_common.py' }
     @{ src = 'qwenwork\qwask.py';           dst = 'qw-office\qwask.py' }
     @{ src = 'qwenwork\qwenwork_shim.cs';   dst = 'qw-office\qwenwork_shim.cs' }
     @{ src = 'qwenwork\qwenwork_icon_datauri.txt'; dst = 'qw-office\qwenwork_icon_datauri.txt' }
     @{ src = 'workbuddy\wb_acp.py';         dst = 'wb-agent\wb_acp.py' }
+    @{ src = 'bridge_common.py';            dst = 'wb-agent\bridge_common.py' }
     @{ src = 'workbuddy\wb_shim.cs';        dst = 'wb-agent\wb_shim.cs' }
     @{ src = 'workbuddy\test_wb_acp.py';    dst = 'wb-agent\test_wb_acp.py' }
     @{ src = 'workbuddy\test_wb_local.py';  dst = 'wb-agent\test_wb_local.py' }
