@@ -186,9 +186,14 @@ function PriceBar({ now }: { now: number }) {
   ]
   return (
     <Stack gap="xs">
-      <Text size="sm" weight="medium" tone={s.peak ? 'warning' : 'accent'}>
-        {s.label} · {s.remain}后进入{s.nextLabel}
-      </Text>
+      <Row justify="between" align="center">
+        <Text size="sm" weight="medium" tone={s.peak ? 'warning' : 'accent'}>
+          {s.label} · {s.remain}后进入{s.nextLabel}
+        </Text>
+        <Text size="xs" muted>
+          {s.range} → {s.nextTime}
+        </Text>
+      </Row>
       <Row gap="none" align="center">
         {segs.map((g, i) => (
           <Text key={i} size="sm" tone={g.peak ? 'warning' : 'accent'}>
@@ -196,9 +201,6 @@ function PriceBar({ now }: { now: number }) {
           </Text>
         ))}
       </Row>
-      <Text size="xs" muted>
-        当前 {s.range} → 下一段 {s.nextTime} {s.nextLabel}
-      </Text>
       <Text size="xs" muted>
         高峰 工作日 09:00–12:00、14:00–18:00（橙）；其余平价（蓝）
       </Text>
@@ -281,7 +283,6 @@ function BotCard({ b, snap }: { b: BotUsageItem; snap: UsageSnapshot }) {
           <Badge tone={toneOf(b.state)}>{b.running ? 'working' : b.state}</Badge>
         </Row>
         <Text size="xs" muted>{desc}</Text>
-        {isDeepSeekBot(b) ? <PriceBar now={snap.at} /> : null}
         {b.session.total > 0 || b.today.cost != null ? (
           <KeyValue
             items={[
@@ -322,6 +323,9 @@ export default function Panel() {
         <Heading level={3}>Bot 用量</Heading>
         <Text size="xs" muted>北京时间 {pad2(new Date(snap.at).getHours())}:{pad2(new Date(snap.at).getMinutes())}</Text>
       </Row>
+      <Card>
+        <PriceBar now={snap.at} />
+      </Card>
       {err ? <Text size="xs" tone="danger">{err}</Text> : null}
       <Stack gap="sm">
         {snap.bots.map((b) => (
