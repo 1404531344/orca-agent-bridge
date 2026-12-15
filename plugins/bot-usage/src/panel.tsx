@@ -292,7 +292,7 @@ function BotCard({ b, snap }: { b: BotUsageItem; snap: UsageSnapshot }) {
             </Box>
             <Box grow>
               <Row justify="end">
-                <Text size="sm" weight="semibold" tone={snap.barPeak ? 'warning' : 'accent'}>
+                <Text size="xs" weight="semibold" tone={snap.barPeak ? 'warning' : 'accent'}>
                   {snap.barText}
                 </Text>
               </Row>
