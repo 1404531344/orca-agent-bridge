@@ -166,6 +166,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 
 > 一键自测：`python -X utf8 tools\run_tests.py`（全部离线测试）；GitHub Actions 每次推送自动跑同一份测试 + PowerShell 语法检查（`.github/workflows/tests.yml`）。| 三桥公共解析抽公共模块 | 三座桥各抄一份 Orca 请求解析（曾漂移失败） → 抽到根目录 `bridge_common.py` 并随 install/deploy/clone 一起部署；`test_prompt_parse` 校验三桥用的是同一份函数 |
 | 交接文档拆分 + 脱敏 | 交接文档 305KB 一节到底、混有本机路径 → 根文档只留现状速览/排障与 80.33–80.38，历史流水移到 `docs/history/Orca桥接-交接文档-历史.md`；本机路径/设备号换成占位符 |
+| Orca 插件「Bot 用量」 | 新增右侧栏用量面板：每个机器人卡片显示实时 tok/s、今日/累计 tokens 与 ¥ 估算费用、剩余账号余额、最近一轮与「全部轮次明细」表格（时间 · 耗时 · tokens · 费用，可筛选滚动）；源码在 `plugins/bot-usage/`（Orca 插件，开发加载：`orca plugin dev load plugins/bot-usage --approve <指纹>`） |
 </details>
 
 
