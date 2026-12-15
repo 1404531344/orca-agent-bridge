@@ -3312,16 +3312,21 @@ class AcpServer:
             on_event=on_event, cancel_flag=sess["cancelled"],
             chat_id=pin_chat, win_key=sid)
         # 12-15：等豆包回答超时（常见于豆包还在跑上一个长任务）时不要立刻把这条消息丢掉——
-        # 过一会儿用同一会话再问一遍；长任务结束后这条仍能办完，发消息的一方也能拿到回信。
+        # 过一会儿用同一会话再问一遍；长任务无论跑多久都一直等它答完（默认不设次数上限，
+        # 只在这个会话被取消时停）。要设上限可给 DOUBAO_TIMEOUT_RETRIES > 0。
         _tries = 0
+        _retry_cap = int(os.environ.get("DOUBAO_TIMEOUT_RETRIES", "0") or "0")
+        _retry_notified = False
         while ((not answer or not str(answer).strip()) and (not sent) and err
                and _is_wait_timeout(err) and err != "cancelled"
-               and _tries < int(os.environ.get("DOUBAO_TIMEOUT_RETRIES", "2"))
+               and (_retry_cap <= 0 or _tries < _retry_cap)
                and not sess["cancelled"].is_set()):
             _tries += 1
             _rw = int(os.environ.get("DOUBAO_TIMEOUT_RETRY_WAIT", "60"))
-            log("等待超时（%s），%d 秒后第 %d 次再问一遍（等豆包把上一个任务跑完）" % ((err or "")[:80], _rw, _tries))
-            self.send_chunk(sid, "\n\n（等豆包回话超时了，豆包可能还在跑上一个任务；先不放弃，%d 秒后自动再问一次…）\n" % _rw)
+            log("等待超时（%s），%d 秒后第 %d 次再问一遍（等豆包把上一个任务跑完；不设次数上限）" % ((err or "")[:80], _rw, _tries))
+            if not _retry_notified:
+                _retry_notified = True
+                self.send_chunk(sid, "\n\n（等豆包回话超时了，豆包可能还在跑上一个任务；先不放弃，每隔 %d 秒自动再试，直到它答完或这一轮被取消…）\n" % _rw)
             _t_end = time.time() + _rw
             while time.time() < _t_end and not sess["cancelled"].is_set():
                 time.sleep(0.5)

@@ -2611,3 +2611,10 @@ docs\看门狗.md 的「它判什么」和「已知边界」同步更新。
 - 部署：`python tools\deploy_doubao.py` 更新主豆包、分身2、分身3 三份桥（备份 `.bak-deploy-20261215-091113`）；旧桥进程 11840（空闲）已停，Orca 下一条消息到达时用新代码拉起。
 - 指纹（md5 / 字节）：仓库 `doubao\doubao_acp.py` 3AD637D876E5DAB2B429D9EF6B543775 / 169,354；主豆包桥 9A95A7AE9657FCBE9A1AAFB6D5BE67C0；分身2 5BD689B9F10093810E928385E15489AB；分身3 77D019DA174BD00C8E1EB07A76189DA5；`doubao\tests\test_timeout_retry.py` C08AE315FCC764C9D02B0306848BBE79。
 - 测试：`python doubao\tests\test_timeout_retry.py` 7 项 ALL PASS；`test_echo_sender.py`、`test_merge_owner.py`、`test_urgent.py` 仍 ALL PASS。未在真机复现长任务超时（要等 30 分钟以上）。
+
+
+## 80.36 超时重试改为不设次数上限（2026-12-15，补 80.35）
+
+- 80.35 初版默认最多重试 2 次；主人问「如果它一直在跑长任务呢」——改成默认**不限次数**：`DOUBAO_TIMEOUT_RETRIES` 默认 0（不设上限），只要这一轮没被取消、没拿到答案且没有部分文字，就每 `DOUBAO_TIMEOUT_RETRY_WAIT`（默认 60 秒）用同一会话 `new_task=False` 再问一遍，直到豆包答完或这一轮被取消；首次重试时在对话里提示一次（不再每次刷屏）。设正数仍可限制次数。
+- 每次重试的 dbask 在发送前自己会做忙等（`--busy-wait` 180 秒）：豆包还在忙时它直接返回退出码 3，不会把问题重复塞进对话；等豆包空闲后下一次重试才真正发送并拿回答。
+- 部署：再次 `python tools\deploy_doubao.py` 到三份豆包桥（备份 `.bak-deploy-20261215-091353`）；当时没有在跑的桥进程。新指纹：仓库 `doubao\doubao_acp.py` 3ED5A59301BFA85EC8DDE9080645A027；主豆包 17CB03F120A91AAA948D53B720746FEA；分身2 F18BF159684BF7F6C519125ECBECC401；分身3 1D283C5AB2596725DABE3EB7653C9303。测试 `test_timeout_retry.py`、`test_merge_owner.py` 仍 ALL PASS。
