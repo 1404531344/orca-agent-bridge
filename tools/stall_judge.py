@@ -159,7 +159,7 @@ def notify(sid, text):
     if not (sid and os.path.isfile(orca)):
         return
     try:
-        subprocess.run([orca, "agent", "send", sid, text, "--now"],
+        subprocess.run([orca, "agent", "send", sid, text],
                        capture_output=True, timeout=30,
                          creationflags=NO_WIN, startupinfo=NO_WIN_SI)
     except Exception as e:

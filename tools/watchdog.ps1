@@ -13,7 +13,7 @@
 它做什么
   判定「停摆」= 静默超过阈值，且没有被 -Pause 标记挂起。
   然后按顺序：
-    1) 尝试叫醒：orca agent send <session> "..." --now（不需要身份注入，桥死了也照发）
+    1) 尝试叫醒：orca agent send <session> "..."（不带 --now：正常排队，不打断对方正在跑的长任务；空闲的 bot 也会立刻收到）
     2) 桌面弹窗 + 消息 + 追加到告警文件（不依赖任何聊天通道）
     3) 冷却期内不重复告警（默认 15 分钟）
   默认**不重启应用**（重启千问办公会掐断正在对话的那一轮）。要它自动重启加 -AutoRestart。
@@ -490,7 +490,7 @@ if ($orca) {
             if ($isBrain) { $w = ('看门狗：队列有待领单（#{0}），三支执行 bot 都闲着，但 {1} 分钟没人动。请立刻跑 D:\Tools\orca-env\queue_dispatch.py 派单；派不出去就看 dispatch.log。' -f $nums, [int]$idleMin) }
             else { $w = ('看门狗：你名下的工单 #{0} 还没收工，但你已 {1} 分钟没有动静。还在做就继续做完并落盘；卡住了就投 handoff 说明卡在哪一步。' -f $nums, [int]$idleMin) }
             if ($DryRun) { $perbotLog[-1] += ' DRY'; continue }
-            $r = & $orca agent send $live[0].orcaSessionId $w --now --json 2>&1
+            $r = & $orca agent send $live[0].orcaSessionId $w --json 2>&1
             $ok = ($r | Out-String) -match '"ok"\s*:\s*true'
             L ('  PERBOT ALERT {0} idle {1}min open#{2} -> wake {3} {4}' -f $key, $idleMin, $nums, $live[0].orcaSessionId.Substring(0, 8), $(if ($ok) { 'ok' } else { 'failed' }))
             ('## 单 bot 停警 {0}：{1} 名下 #{2} 未收工，已 {3} 分钟无动静' -f (Get-Date -Format 'yyyy-MM-dd HH:mm'), $key, $nums, $idleMin) | Out-File -LiteralPath $alertPath -Append -Encoding utf8
@@ -541,7 +541,7 @@ if ($orca) {
                 $brain = @($all | Where-Object { $_.title -eq '豆包' -and $_.orcaSessionId -notlike 'bot-group-member-*' } | Sort-Object updatedAt -Descending)
                 if ($brain.Count -gt 0) {
                     $w2 = ('看门狗：队列里有已派单 #{0}，但三支执行 bot 都没在动，dispatch.log 已 {1} 分钟没更新——派单可能没落地。请核对 dispatch.log 和各 bot 回执，必要时用 orca agent send 直派。' -f $dNums, [int]$dAge)
-                    $r2 = & $orca agent send $brain[0].orcaSessionId $w2 --now --json 2>&1
+                    $r2 = & $orca agent send $brain[0].orcaSessionId $w2 --json 2>&1
                     $ok2 = ($r2 | Out-String) -match '"ok"\s*:\s*true'
                     L ('  DISPATCH ALERT 已派#{0} 无人动 log{1}m -> wake {2} {3}' -f $dNums, $dAge, $brain[0].orcaSessionId.Substring(0, 8), $(if ($ok2) { 'ok' } else { 'failed' }))
                     $pb[$key2] = (Get-Date).ToString('s')
@@ -561,7 +561,7 @@ if ($orca) {
                 if ($pdMark) { $perbotLog += ('直呼#{0}@{1}=不叫(本bot自身BLOCKED标记: {2})' -f $pd.num, $pd.title, $pdMark); continue }
                 if ($DryRun) { $perbotLog += ('直呼#{0}@{1}=DRY' -f $pd.num, $pd.title); continue }
                 $w3 = ('看门狗：队列把你标为已派（#{0}），但 dispatch.log 已 {1} 分钟没更新、执行位也没有新产出（最近产出 {2} 分钟前）——这条派单可能没落到你这边。收到就按单开工；若你压根没收到这条单，回一条给大脑说明。' -f $pd.num, [int]$dAge, [int]$prodAge)
-                $r3 = & $orca agent send $pd.sid $w3 --now --json 2>&1
+                $r3 = & $orca agent send $pd.sid $w3 --json 2>&1
                 $ok3 = ($r3 | Out-String) -match '"ok"\s*:\s*true'
                 L ('  DIRECT ALERT #{0} owner={1} log{2}m -> wake {3} {4}' -f $pd.num, $pd.title, $dAge, $pd.sid.Substring(0, 8), $(if ($ok3) { 'ok' } else { 'failed' }))
                 if ($ok3) { $pb[$pd.key] = (Get-Date).ToString('s'); $pbSave = $true }
@@ -651,7 +651,7 @@ if ($orca) {
         if ($isBrain -and -not $queueHasTodo) { L ('  skip 大脑 ' + $sid.Substring(0, 8) + '：队列无待领，不叫'); continue }
         $msg = $wakeText
         if ($isBrain) { $msg = ('看门狗：队列有待领单，但项目 {0} 分钟没有新落盘（最后 {1:HH:mm}）。请立刻跑 D:\Tools\orca-env\queue_dispatch.py 派单；派不出去就看 dispatch.log。' -f [int]$silent, $last) }
-        $r = & $orca agent send $sid $msg --now --json 2>&1
+        $r = & $orca agent send $sid $msg --json 2>&1
         $ok = ($r | Out-String) -match '"ok"\s*:\s*true'
         L ('  wake {0} -> {1}' -f $sid.Substring(0, 8), $(if ($ok) { 'ok' } else { 'failed: ' + (($r | Out-String).Trim() -replace "`r?`n", ' ').Substring(0, [Math]::Min(90, (($r | Out-String).Trim()).Length)) }))
     }

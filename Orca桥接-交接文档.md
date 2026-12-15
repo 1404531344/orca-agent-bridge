@@ -2593,3 +2593,12 @@ docs\看门狗.md 的「它判什么」和「已知边界」同步更新。
 - 测试：`python tools\test_bot_send.py` 14 项 ALL PASS（md5 `6251B50CD53FE11C596867F10BD95D4B` / 4,203 B）；`test_echo_sender.py`、`test_typed_by_host.py`、`test_merge_owner.py`（三个桥）、`doubao\tests\test_urgent.py` ALL PASS。
 - 指纹：`tool\bot_send.py` 41944AD3B6DAD5D2F86915EC97CE8873 / 8,937 B / 229 行；`tools\test_bot_send.py` 6251B50CD53FE11C596867F10BD95D4B / 4,203 B / 89 行；SOUL：bot-46 9068F3D301A4E74FBE58521427882407、bot-45 1D9C6574D3F509D7653BA0DF2CF253B7、test 9D0D2AF38F53F333D24B0BC740DAA118、2-9 817258A0398C4C8FDF7096D8AD05B8CC、bot-44 5C0BF727A21B00DBD14972FF5A495D83、workbuddy-11 A58C918BE03CBFFF918F4762513346C3；模板 worker.md 1C509892B9F850ABF5F4B9E3DFF3C70F、supervisor.md A7789FE4B505A2A5072420A2C7C5A810。
 - 真机：用 bot_send.py 给豆包test 发一条 `（来自：deepsek4.1）` 测试消息，豆包test 桥日志应出现「发件人查到是「deepsek4.1」」/「这条是机器人「deepsek4.1」」。
+
+
+## 80.34 看门狗叫醒不再打断长任务（2026-12-15）
+
+- 现象：机器人（如豆包分身 #334 重装）在跑长任务时，看门狗每 20 分钟发一次提醒，消息带 `--now`；Orca 收到 `--now` 会先给该会话发 `session/cancel` 打断当前轮，再送新消息（bridge.log 12-14 17:22:08、17:42:09 两次 cancel + 「已按要求停止」，当时那一轮已跑 1200+ 秒）。停掉的那一轮后，新消息进入豆包窗口时旧任务可能还没停（17:42:09 日志「页面上没有停止控件，按停改为放弃」），新消息排在后面等，最后 1800 秒超时，回答只有「等答案超时了（豆包在跑长任务）」，发消息的一方也就等不到回信。
+- 改动：`tools\watchdog.ps1` 4 处 `orca agent send ... --now` 去掉 `--now`（每 bot 提醒、派单闭环叫大脑、直呼执行位、总览叫醒），头部说明同步；`tools\stall_judge.py`（和 `D:\Tools\orca-env\stall_judge.py`）notify 去掉 `--now`。改后走正常排队：空闲的 bot 照样立刻收到；正在跑长任务的等它这一轮结束后由 Orca 送入桥、照常处理并回信。
+- 备份：`watchdog.ps1.bak-1215-now`（旧 B1CFD22AD9AAAA0FB5EB078D91A1383D / 44,902 B）、`stall_judge.py.bak-1215-now`（旧 6C2EAE47B8967AC3A064FDE032581AC1 / 7,024 B）。
+- 验证：watchdog.ps1 `[scriptblock]::Create` 解析通过；`wd_selftest.py` 7/7 PASS（新 md5 30CDDD31B727E974CF9D240856D62CE6 / 44,931 B）；`stall_judge.py` py_compile rc=0（新 md5 115BFF28FC19257A8399D5F1F853B2A4）；`docs/看门狗.md`、README 12-15 表同步。改后的 watchdog 由计划任务 `Cave2-Watchdog` 直接运行 `D:\Repos\orca-agent-bridge\tools\watchdog.vbs` → 新代码下一轮生效（无需重启）。
+- 说明：`orca_send.py` / `bot_send.py` 的 `--now` 只用于明确的【打断】/【加急】消息，保持不动。
