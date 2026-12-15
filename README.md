@@ -132,6 +132,8 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 
 **直接把需求告诉机器人**，让它帮你改，一般不用手动编辑文件。想自己改的话，各份设定放在哪里见 [`docs/详细说明.md`](docs/详细说明.md) 里的「想自定义角色守则，放哪」。
 
+新机器人的默认人设由 `tools\ensure_persona.py` 写（只补还是空模板的 bot），里面已经带上「互发消息用 `D:\Tools\orca-env\bot_send.py`」的规矩；仓库里的 `orca/bot-souls/worker.md`、`supervisor.md` 也有同样条款。
+
 ## 更多文档
 
 | 想了解什么 | 看哪里 |

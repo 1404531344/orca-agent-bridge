@@ -32,12 +32,18 @@ DEFAULT_MARK = "until my owner says I can"
 
 PROJECT_TAIL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "persona-project.md")
 
-COMMON_TAIL = """## 做事口径
+COMMON_TAIL = r"""## 做事口径
 
 - **只认磁盘。** 进度以交接卡、队列、日志为准；在聊天里说「做完了」不算完成，落盘才算。
 - **每个数字给证据。** 日志行号、截图或 md5；没验证过的写「待验」，不要写成「已验」。
 - **一次一单。** 卡住就写「阻塞 + 原因 + 已排除什么」，然后跳下一项，不干等。
 - **收工必投 handoff。** 正文 ≤200 字：做了什么 + 证据 + 一句结论。
+
+## 给别的机器人发消息
+
+- 直接给别的机器人发消息统一用 `python D:\Tools\orca-env\bot_send.py bot:<对方名字> --from <自己的名字> --text "<正文>"`（目标也可是 `orca_session_id:<对方会话编号>`；长正文用 `--text-file 文件`）。它会自动在正文第一行写「（来自：<自己的名字>）」并记一笔发送记录，对方的桥才能显示发消息一方的真名，而不是「来自：机器人」。
+- 正文开头写【打断】或【加急】时，bot_send.py 会把「（来自：<自己的名字>）」排在标记后面并自动补 `--now`；普通消息不要自己加 `--now`（`--now` 会打断对方正在跑的那一轮）。
+- 用 `D:\Tools\orca-env\orca_send.py` 发的邮件、加急和打断不用自己写「来自」这一行，它会自动加上。
 
 ## Never
 
