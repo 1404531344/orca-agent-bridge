@@ -780,16 +780,35 @@ SHARED_SENDER_MAP = r"D:\Tools\doubao-agent\senders.json"
 _UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
+def _sender_map_path():
+    """现在实际读的那份对照表：自己目录下有就读自己的，没有就用豆包主桥目录里共用的那份。"""
+    if not os.path.exists(SENDER_MAP_FILE) and os.path.exists(SHARED_SENDER_MAP):
+        return SHARED_SENDER_MAP
+    return SENDER_MAP_FILE
+
+
 def _load_sender_map():
-    path = SENDER_MAP_FILE
-    if not os.path.exists(path) and os.path.exists(SHARED_SENDER_MAP):
-        path = SHARED_SENDER_MAP
+    path = _sender_map_path()
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def _refresh_sender_map(names):
+    """对照表里查不到这个会话编号时，向 Orca 现要一份最新的（同进程 30 秒内只试一次，见 orca_senders.refresh）。
+    拿不到新表就原样返回 names。"""
+    try:
+        p = r"D:\Tools\orca-env"
+        if p not in sys.path:
+            sys.path.insert(0, p)
+        import orca_senders
+        fresh = orca_senders.refresh(names, path=_sender_map_path())
+        return fresh if fresh else names
+    except Exception:
+        return names
 
 
 def _mail_sender(raw, names):
@@ -800,7 +819,13 @@ def _mail_sender(raw, names):
         return ""
     uid = _UUID_RE.search(head)
     if uid:
-        return names.get(uid.group(0).lower()) or ("机器人 " + uid.group(0)[:8])
+        sid = uid.group(0).lower()
+        name = names.get(sid)
+        if not name:
+            # 新建/改名机器人后对照表可能是旧的：当场向 Orca 现要一份（节流，失败不影响显示）
+            names = _refresh_sender_map(names) or {}
+            name = names.get(sid)
+        return name or ("机器人 " + uid.group(0)[:8])
     return re.sub(r"\([^)]*\)", "", head).strip() or ""      # 没有编号：按原来写的名字
 
 

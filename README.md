@@ -168,7 +168,9 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 
 > 一键自测：`python -X utf8 tools\run_tests.py`（全部离线测试）；GitHub Actions 每次推送自动跑同一份测试 + PowerShell 语法检查（`.github/workflows/tests.yml`）。| 三桥公共解析抽公共模块 | 三座桥各抄一份 Orca 请求解析（曾漂移失败） → 抽到根目录 `bridge_common.py` 并随 install/deploy/clone 一起部署；`test_prompt_parse` 校验三桥用的是同一份函数 |
 | 交接文档拆分 + 脱敏 | 交接文档 305KB 一节到底、混有本机路径 → 根文档只留现状速览/排障与 80.33–80.38，历史流水移到 `docs/history/Orca桥接-交接文档-历史.md`；本机路径/设备号换成占位符 |
-| Orca 插件「Bot 用量」 | 新增右侧栏用量面板：每个机器人卡片显示实时 tok/s、今日/累计 tokens 与 ¥ 估算费用、剩余账号余额、最近一轮与「全部轮次明细」表格（时间 · 耗时 · tokens · 费用，可筛选滚动）；源码在 `plugins/bot-usage/`（Orca 插件，开发加载：`orca plugin dev load plugins/bot-usage --approve <指纹>`） |
+| Orca 插件「Bot 用量」 | 新增右侧栏用量面板：每个机器人卡片显示实时 tok/s、今日/累计 tokens 与 ¥ 估算费用、剩余账号余额、最近一轮与「全部轮次明细」表格（时间 · 耗时 · tokens · 费用，可筛选滚动）；源码在 `plugins/bot-usage/`（Orca 插件，开发加载：`orca plugin dev load plugins/bot-usage --approve <指纹>`）。另显示**缓存命中率**：今日 / 累计 / 最近一轮都带「命中 xx.x%」= 缓存读 token ÷ 全部输入 token（未命中输入 + 缓存读 + 缓存写），没有输入数据的桌面应用显示 `—`；自测截图用 `orca plugin shot` |
+| 新建/改名机器人后名字显示成「机器人 编号前 8 位」 | `senders.json` 只在手动跑 `orca_senders.py` 或部署时生成，在 Orca 里新建、删除、改名机器人后桥查不到新会话编号，只能显示「机器人 编号前8位」，要人工重跑脚本 → `tools/orca_senders.py` 新增 `refresh()`：向 Orca 的 `agent list` 现要一份最新「会话编号→名字」表，合并写回对照文件（名字最新优先，Orca 没开/列不到就不动文件）；三座桥的 `_mail_sender()` 在编号查不到时自动调它再查一次（同进程 30 秒内只试一次，失败不影响显示）。新建/改名后再也不用手动重跑。自测：`python tools\test_sender_qw_wb.py` |
+| 没有桥的机器人回复没有抬头 | 豆包/千问/WorkBuddy 的回答由桥自动加「（来自：…）」第一行，没有桥的机器人（如 DeepSeek Harness）Orca 直接贴原文、不加抬头 → 约定这类机器人自己写：回主人第一行写「（来自：你）」，回别的机器人写「（来自：对方名｜说：对方开头）」，回信写「（来自：对方名｜回信 #单号「标题」｜说：…）」；不要用 NO_REPLY 沉默，否则界面显示成「没有需要汇报的内容」 |
 </details>
 
 
@@ -307,7 +309,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 - 清理：`python tools/clean_workspace.py`（加 `--dry-run` 只看不做）。把编队脚本目录里一小时前的临时文件打进 `D:\Tools\_archive\` 的压缩包后删除，各目录的备份每个文件只留最近两份。不动机器人目录。
 - 测试：`doubao/tests/test_urgent.py` 现在把「读模型清单」也换成了假的，不会碰真实的豆包窗口。
 - 这两处的位置（主豆包、分身的目录和端口）写在 `deploy_doubao.py` 开头的 `INSTANCES` 里，新增分身时加一条。
-- 回答上方显示「来自谁」：豆包、千问、WorkBuddy 的桥都会在每条回答最前面写一行。机器人邮件写成「（来自：某某｜回信 #任务号「标题」｜说：开头一句话）」，机器人直接发的消息写成「（来自：某某｜说：开头一句话）」，主人自己打字的写成「（来自：你）」。发件人的名字靠 `python tools/orca_senders.py` 生成的对照表（`D:\Tools\doubao-agent\senders.json`），在 Orca 里新建、删除、改名机器人以后重跑一次。
+- 回答上方显示「来自谁」：豆包、千问、WorkBuddy 的桥都会在每条回答最前面写一行。机器人邮件写成「（来自：某某｜回信 #任务号「标题」｜说：开头一句话）」，机器人直接发的消息写成「（来自：某某｜说：开头一句话）」，主人自己打字的写成「（来自：你）」。发件人的名字靠 `python tools/orca_senders.py` 生成的对照表（`D:\Tools\doubao-agent\senders.json`）。**12-15 起自动**：桥收到查不到的会话编号时会自己调 `orca_senders.refresh()` 向 Orca 现要一份并写回（同进程 30 秒内最多一次），新建、删除、改名机器人后不用再手动重跑；手动跑 `python tools/orca_senders.py` 仍可用。没有桥的机器人（如 DeepSeek Harness）不会自动加抬头，回复时自己第一行写（主人打字的写「（来自：你）」，回别的机器人写「（来自：对方名｜说：…）」）。
 - 机器人直接给别的机器人发消息（`orca agent send`，没有邮件头）时，要在正文第一行写「（来自：自己的名字）」，否则对方只能把它当成主人发来的。`orca_send.py` 的回退直发和 `queue_dispatch.py` 的 chat send 会自动记下发件人，不用手写。
 
 #### 12-12 改看门狗：桥进程 0 个不再整轮跳过
