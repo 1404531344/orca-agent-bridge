@@ -5,7 +5,6 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
-import { execFileSync } from 'node:child_process'
 
 type Usage = {
   input: number
@@ -62,6 +61,9 @@ type Snapshot = {
   totalAllTokens: number
   barSrc: string | null
   barAlt: string
+  barText: string
+  barPeak: boolean
+  barPct: number
 }
 
 type Price = { hit: number; input: number; output: number; currency: string }
@@ -542,121 +544,6 @@ function codexEventsFor(wsPath: string, now: number): { events: NetEvent[]; mode
 
 // ---------------- 主逻辑 ----------------
 
-let pluginDirCache: { dir: string | null } | null = null
-
-function findPluginDir(): string | null {
-  if (pluginDirCache) return pluginDirCache.dir
-  const roots: string[] = []
-  try {
-    const base = process.env.ORCA_USER_DATA_PATH || path.join(os.homedir(), 'AppData', 'Roaming', 'orca')
-    const profDir = path.join(base, 'profiles')
-    for (const name of fs.readdirSync(profDir)) {
-      const db = path.join(profDir, name, 'profile-state.db')
-      if (!fs.existsSync(db)) continue
-      try {
-        const txt = fs.readFileSync(db).toString('utf8')
-        const m = /"devPluginPaths":(\[[^\]]*\])/.exec(txt)
-        if (m) {
-          const arr = JSON.parse(m[1])
-          if (Array.isArray(arr)) for (const x of arr) if (typeof x === 'string') roots.push(x)
-        }
-      } catch {
-        /* ignore */
-      }
-    }
-  } catch {
-    /* ignore */
-  }
-  // 兜底：可能装成普通插件的位置
-  try {
-    const base = process.env.ORCA_USER_DATA_PATH || path.join(os.homedir(), 'AppData', 'Roaming', 'orca')
-    for (const sub of ['plugins', 'plugin-data']) {
-      const d = path.join(base, sub)
-      if (fs.existsSync(d)) roots.push(d)
-    }
-  } catch {
-    /* ignore */
-  }
-  const walk = (d: string, depth: number): string | null => {
-    if (depth > 4) return null
-    try {
-      if (fs.existsSync(path.join(d, 'orca-plugin.json'))) {
-        try {
-          const mj = JSON.parse(fs.readFileSync(path.join(d, 'orca-plugin.json'), 'utf8'))
-          if (mj.id === 'bot-usage') return d
-        } catch {
-          /* ignore */
-        }
-      }
-      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-        if (!e.isDirectory()) continue
-        const r = walk(path.join(d, e.name), depth + 1)
-        if (r) return r
-      }
-    } catch {
-      /* ignore */
-    }
-    return null
-  }
-  for (const r of roots) {
-    const d = walk(r, 0)
-    if (d) {
-      pluginDirCache = { dir: d }
-      return d
-    }
-  }
-  pluginDirCache = { dir: null }
-  return null
-}
-
-const BAR_PS = `param([string]$Out,[string]$TextB64,[int]$Peak,[int]$Minutes)
-Add-Type -AssemblyName System.Drawing
-$ErrorActionPreference='Stop'
-$text=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($TextB64))
-$W=760; $H=64
-$bmp=New-Object System.Drawing.Bitmap $W,$H
-$g=[System.Drawing.Graphics]::FromImage($bmp)
-$g.SmoothingMode=[System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-$g.TextRenderingHint=[System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
-$g.Clear([System.Drawing.Color]::Transparent)
-$gray=New-Object System.Drawing.SolidBrush ([System.Drawing.ColorTranslator]::FromHtml('#9CA3AF'))
-$orange=New-Object System.Drawing.SolidBrush ([System.Drawing.ColorTranslator]::FromHtml('#F97316'))
-$barW=450; $barH=28; $barY=12; $rad=$barH/2
-# 圆角时间条（左端 0 点，右端 24 点）：灰=低谷，橙=高峰
-$g.FillEllipse($gray,0,$barY,$barH,$barH)
-$g.FillRectangle($gray,[int]$rad,$barY,[int](0.375*$barW)-[int]$rad,$barH)
-$g.FillRectangle($orange,[int](0.375*$barW),$barY,[int](0.125*$barW),$barH)
-$g.FillRectangle($gray,[int](0.5*$barW),$barY,[int](0.0834*$barW),$barH)
-$g.FillRectangle($orange,[int](0.5834*$barW),$barY,[int](0.1666*$barW),$barH)
-$g.FillRectangle($gray,[int](0.75*$barW),$barY,[int](0.25*$barW)-[int]$rad,$barH)
-$g.FillEllipse($gray,$barW-$barH,$barY,$barH,$barH)
-# 刻度（每 3 小时）与底部时间数字
-$tickPen=New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(110,255,255,255)),1
-for($i=0;$i -le 8;$i++){ $x=[int]($i*$barW/8); $g.DrawLine($tickPen,$x,$barY,$x,$barY+$barH) }
-$labelFont=New-Object System.Drawing.Font('Microsoft YaHei UI',10,[System.Drawing.FontStyle]::Regular,[System.Drawing.GraphicsUnit]::Pixel)
-$labelBrush=New-Object System.Drawing.SolidBrush ([System.Drawing.ColorTranslator]::FromHtml('#6B7280'))
-$sf=New-Object System.Drawing.StringFormat
-$sf.Alignment=[System.Drawing.StringAlignment]::Center
-$sf.LineAlignment=[System.Drawing.StringAlignment]::Center
-$labs=@('00','06','12','18','24'); $lpos=@(0.0,0.25,0.5,0.75,1.0); for($i=0;$i -lt 5;$i++){ $lx=[double]$lpos[$i]*$barW; $ly=$barY+$barH+2; $g.DrawString($labs[$i],$labelFont,$labelBrush,(New-Object System.Drawing.RectangleF(($lx-16),$ly,32,16)),$sf) }
-# 当前时间指针（像时钟的指针/游标）
-$mx=[int]$Minutes
-if($mx -lt 2){$mx=2}; if($mx -gt $barW-2){$mx=$barW-2}
-$needlePen=New-Object System.Drawing.Pen ([System.Drawing.ColorTranslator]::FromHtml('#111827')),2
-$g.DrawLine($needlePen,$mx,$barY-5,$mx,$barY+$barH+3)
-$g.FillEllipse((New-Object System.Drawing.SolidBrush ([System.Drawing.ColorTranslator]::FromHtml('#111827'))),$mx-4,$barY-9,8,8)
-# 右侧文字
-$font=New-Object System.Drawing.Font('Microsoft YaHei UI',20,[System.Drawing.FontStyle]::Bold,[System.Drawing.GraphicsUnit]::Pixel)
-$sfR=New-Object System.Drawing.StringFormat
-$sfR.Alignment=[System.Drawing.StringAlignment]::Far
-$sfR.LineAlignment=[System.Drawing.StringAlignment]::Center
-$color= if($Peak -eq 1){'#EA580C'} else {'#2563EB'}
-$brush=New-Object System.Drawing.SolidBrush ([System.Drawing.ColorTranslator]::FromHtml($color))
-$g.DrawString($text,$font,$brush,(New-Object System.Drawing.RectangleF(468,0,282,$H)),$sfR)
-$bmp.Save($Out,[System.Drawing.Imaging.ImageFormat]::Png)
-$g.Dispose(); $bmp.Dispose()
-`
-
 function scheduleInfo(now: number): { peak: boolean; label: string; nextLabel: string; remain: string; range: string; nextTime: string; text: string } {
   const d = new Date(now)
   const day = d.getDay()
@@ -704,38 +591,20 @@ function scheduleInfo(now: number): { peak: boolean; label: string; nextLabel: s
   return { peak, label, nextLabel, remain, range, nextTime, text: label + ' · ' + remain + '后进入' + nextLabel }
 }
 
-function barImage(now: number, s: ReturnType<typeof scheduleInfo>): { src: string; alt: string } | null {
-  const dir = findPluginDir()
-  if (!dir) return null
-  const nowDate = new Date(now)
-  const mins = nowDate.getHours() * 60 + nowDate.getMinutes()
-  const hash = (() => {
-    let h = 5381
-    const key = 'v7|' + s.text + (s.peak ? '|P' : '|O') + '|' + mins
-    for (let i = 0; i < key.length; i++) h = ((h * 33) ^ key.charCodeAt(i)) >>> 0
-    return h.toString(36)
-  })()
-  const rel = 'assets/pricebar-' + hash + '.png'
-  const out = path.join(dir, rel)
-  try {
-    if (!fs.existsSync(out)) {
-      const assets = path.join(dir, 'assets')
-      fs.mkdirSync(assets, { recursive: true })
-      const psFile = path.join(os.tmpdir(), 'orca-bot-usage-pricebar.ps1')
-      fs.writeFileSync(psFile, '\uFEFF' + BAR_PS.replace(/\r?\n/g, '\r\n'), 'utf8')
-      const b64 = Buffer.from(s.text, 'utf8').toString('base64')
-      execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', psFile, '-Out', out, '-TextB64', b64, '-Peak', s.peak ? '1' : '0', '-Minutes', String(Math.max(2, Math.min(448, Math.round((mins / 1440) * 450))))], { timeout: 20000, windowsHide: true })
-      try {
-        for (const f of fs.readdirSync(assets)) {
-          if (/^pricebar-.*\.png$/.test(f) && f !== path.basename(out)) fs.unlinkSync(path.join(assets, f))
-        }
-      } catch {
-        /* ignore */
-      }
-    }
-    return { src: rel, alt: s.text }
-  } catch {
-    return null
+let lastBarKey = ''
+
+function barInfo(now: number, s: ReturnType<typeof scheduleInfo>): { src: string; alt: string; text: string; peak: boolean; pct: number } {
+  const d = new Date(now)
+  const mins = d.getHours() * 60 + d.getMinutes()
+  const frac = mins / 1440
+  // 基础条图片 840x132，条区域 x=20..820；下方指针行是整宽的百分比
+  const pct = ((20 + frac * 800) / 840) * 100
+  return {
+    src: 'assets/bar.png',
+    alt: s.text,
+    text: s.text,
+    peak: s.peak,
+    pct: Math.max(2, Math.min(96, pct))
   }
 }
 
@@ -928,8 +797,8 @@ async function collect(orca: OrcaWorkerApi): Promise<Snapshot> {
   }
   const balance = await fetchBalance(now)
   const sch = scheduleInfo(now)
-  const bar = barImage(now, sch)
-  return { at: now, peak: isPeak(now), currency: '¥', bots, balance, totalTodayCost, totalTodayTokens, totalAllCost, totalAllTokens, barSrc: bar ? bar.src : null, barAlt: bar ? bar.alt : sch.text }
+  const bar = barInfo(now, sch)
+  return { at: now, peak: isPeak(now), currency: '¥', bots, balance, totalTodayCost, totalTodayTokens, totalAllCost, totalAllTokens, barSrc: bar.src, barAlt: bar.alt, barText: bar.text, barPeak: bar.peak, barPct: bar.pct }
 }
 
 export default function activate(orca: OrcaWorkerApi): void {

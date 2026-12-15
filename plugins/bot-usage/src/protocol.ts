@@ -56,6 +56,9 @@ export type UsageSnapshot = {
   totalAllTokens: number
   barSrc: string | null
   barAlt: string
+  barText: string
+  barPeak: boolean
+  barPct: number
 }
 
 declare module 'orca' {
