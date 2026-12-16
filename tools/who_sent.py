@@ -236,7 +236,7 @@ def self_paused(session_id):
     规则与 agent_state.py 一致：会话标题等于某个已暂停机器人的名字，或它那个 agent 的机器人全都暂停了。
     返回 True / False；Orca 没开或查不到返回 None。"""
     sid = (session_id or "").replace("orca_session_id:", "").strip().lower()
-    if not sid:
+    if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", sid):
         return None
     bots = (_orca_json(["bot", "list", "--json"]).get("result") or {}).get("bots") or []
     agents = (_orca_json(["agent", "list", "--json"]).get("result") or {}).get("agents") or []
