@@ -487,3 +487,12 @@ python D:\Tools\orca\restore_doubao.py
 - **测试**：新增 `doubao/tests/test_ask_tail.py`（10 项，用 12-15 那句做回归样例）；`doubao/tests/test_merge_details.py` 加 `_merged_sender_name` 3 项；`tools/run_tests.py` 现在 19 项。
 - **部署**：`python tools\deploy_doubao.py`（主豆包+分身2/3 的 `doubao_acp.py`/`dbask.py`；`--check` 一致）；`qw_acp.py` / `wb_acp.py` 复制到 `D:\Tools\qw-office` / `D:\Tools\wb-agent`（备份 `.bak-before-mergedname-20261215`）。仍在跑的旧桥进程（如 21552）重启/下条消息拉起后才生效。
 - **指纹**：仓库 `doubao/doubao_acp.py` AAE5454D424FB57CE8FF6CDC85D85374（部署后主豆包 F0F75E42A5962B4C73FE5ECFDE3140BE、分身2 4B4E49C14CC563C18B6F664C3B0DB01C、分身3 8166CF05C2C0D6FC4DC4281327119968）；仓库 `doubao/dbask.py` AB2FE2BF20219F611AB9779A91EE5800（主豆包同；分身2 DC2DDEE04B03A8A0511EC347F69C5732、分身3 126DDBAC008C44AB97D9C24E989979A5）；仓库/部署 `qwenwork/qw_acp.py` B55AB28C976D9F9C22D6E04A3D24D166；`workbuddy/wb_acp.py` 55918DD64C17A379FB26B6423B1E6951；`doubao/tests/test_ask_tail.py` DD6D347697DDC450E18856950DBFB8A2；`test_merge_details.py` A297308B232A8B0A45AA58613CC9B988；`tools/run_tests.py` 946914A6C712524EFC8D0B4FCD1A3158。
+
+
+## 80.41 全队暂停时看门狗仍每小时弹「项目停摆告警」（2026-12-16）
+
+- **现象**：主人报「Orca 都没打开，Windows PowerShell 弹窗『项目停摆告警：458.3 分钟无落盘：应用都在，但没有任何落盘』一直弹」。查 `reports\.watchdog\watchdog.log`：设备离线 + 队列无待领时 12-13 的降噪只放行静默 < 60 分钟（`offlineIdle` 满 60 分钟仍落到 ALERT）；而队列里 #325/#326/#329「暂停」、#327「部分完成」都不在 `watchdog.ps1` 的终态正则里 → `$openRows.Count>0` → 躲过 `QUIET` 分支 → 每小时 ALERT + NotifyIcon 气泡弹窗 + 叫醒 bot。
+- **修法**：`tools/watchdog.ps1` 的 `$openRows` 终态正则加入 `部分完成`、`暂停`（改成 `^(完成|部分完成|留档|关闭|跳过|作废|已派|撤单|不做了|结案|挂起|暂停)`）——暂停/部分完成的单不再算未完成工单，队列只剩这些单时走 `QUIET` 退出（不告警、不弹窗、不叫醒）。
+- **验证**：临时根（队列只有 暂停/部分完成/完成 行 + 90 分钟前旧产出 + `-AdbDevicesOverride` 离线）`-DryRun` 输出 `QUIET 队列里没有未完成的工单，静默 90 分钟是正常的，本轮不告警`，exit 0；`python D:\Tools\orca-env\wd_selftest.py` 7/7 PASS。
+- **注意**：`watchdog.ps1` 实测用 `powershell.exe`（5.1）跑，文件必须保留 UTF-8 BOM（改完忘加 BOM 会因 GBK 解析报 `Missing closing '}'`）——本次改完已补回 BOM。
+- **指纹**：`tools/watchdog.ps1` 3D50B78A09FB3F007358FC1866D69BE9 / 45,199 B（与 `wd_selftest.py` 打印的一致）。
