@@ -509,3 +509,12 @@ python D:\Tools\orca\restore_doubao.py
 - **规矩**：`tools/ensure_persona.py` 的 `NO_BRIDGE_TAIL` 加一条——没有桥的 agent 回复前先跑 `who_sent.py --json`，`by=owner` 才写「（来自：你）」，`by=bot` 用查到的名字/header。有桥的机器人（豆包/千问/WorkBuddy）桥会自己判，不用跑。
 - **验证**：真库实测——最新主人消息 `by=owner`；豆包发的「你好」`by=bot, name=豆包, basis=echo, header=（来自：豆包｜说：你好）`。新增 `tools/test_who_sent.py`（临时 sqlite + 发送记录 + 对照表，7 项 ALL PASS），`tools/run_tests.py` 现 20 项。
 - **指纹**：`tools/who_sent.py` D2E69E6C2BEDBB33F359903B82AC54D2（部署同）；`tools/test_who_sent.py` C4BCF1D09736FA0D9240AD04610E9774；`tools/run_tests.py` 00E827835244CB223FCCF5DF7A909A19；`tools/ensure_persona.py` EE2E23EAC5F712030330B1AEC6C49FB2；`install.ps1` 50E525E03D4B2F1A0FA2B5217A8E3DA0。
+
+
+## 80.43 暂停的机器人不该收到消息（2026-12-16）
+
+- **现象**：主人把 deepseek4.1 暂停后，豆包发来的「你好」照样把我叫醒、我还回了话。原因：Orca 的「暂停」是机器人级 `paused` 标记（`orca bot list`），只有看门狗/`agent_state.py`/`queue_dispatch` 拿它跳过叫醒和派单；`orca agent send` / `bot_send.py` / `orca_send.py` 不认它，消息照样送达并唤醒。而且当时 `agent_state.json` 里 deepseek4.1 确实 `paused=true`。
+- **发送侧**：`tools/who_sent.py` 新增 `self_paused(session_id)`（现查 `orca bot list --json` + `orca agent list --json`，规则与 `agent_state.py` 一致：会话标题等于已暂停机器人名，或它的 agent 全部暂停）。`tools/bot_send.py` 与 `tools/orca_send.py` 发送前查目标是否 paused：暂停中直接不发送，退出码 3，stderr 写「目标机器人已暂停（orca bot list paused），不发送」；`bot_send.py` 加 `--force` 可强制。
+- **接收侧**：`who_sent.py --json` 输出多一个 `self_paused` 字段（True/False/None）；`ensure_persona.py` 的 `NO_BRIDGE_TAIL` 规定：没有桥的机器人收到消息先看 `who_sent.py --json`——`self_paused=true` 且 `by=bot`（别的机器人 / 看门狗普通对话发来的）时一律不办不回（NO_REPLY）；主人打字的照常回。
+- **验证**：`who_sent.self_paused('48173833…')`（千问，paused）→ True、`b4ca0d0c…`（deepseek4.1）→ False；`bot_send.py orca_session_id:<千问> --dry` 被挡（exit 3），发豆包分身照常；`test_bot_send.py`、`test_who_sent.py` 全 PASS；三文件 py_compile OK。真机未复测「暂停中收到消息忽略」——暂停状态需主人在 Orca 里点暂停才能验。
+- **指纹**：`tools/bot_send.py` 47B591513DB93A317EB804FBEF0F72EF（部署同）；`tools/orca_send.py` 92738CA16733252AF4A6D718ADA042A3（部署同）；`tools/who_sent.py` 7A2A574573EB18C7AF71924CA5BC36C2（部署同）；`tools/ensure_persona.py` 5A626639CEFA7AAB3051A1540F7C50F0。

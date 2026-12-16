@@ -162,6 +162,7 @@ def main(argv=None):
     ap.add_argument("--now", action="store_true", help="立刻送进对方正在跑的一轮")
     ap.add_argument("--json", action="store_true", help="orca 命令输出 JSON")
     ap.add_argument("--dry", action="store_true", help="只打印将要发送的内容，不发送")
+    ap.add_argument("--force", action="store_true", help="对方机器人处于暂停状态也照发")
     a = ap.parse_args(argv)
 
     body = a.text or ""
@@ -177,6 +178,20 @@ def main(argv=None):
         return 2
 
     target = resolve_target(a.target)
+    # 12-16：目标机器人处于「暂停」（orca bot list 的 paused）时不发送——暂停了就不该打扰它/叫醒它
+    if not a.force:
+        try:
+            import re as _re
+            _m = _re.match(r"^(?:orca_session_id:)?([0-9a-fA-F-]{36})$", (target or "").strip())
+            if _m and HERE not in sys.path:
+                sys.path.insert(0, HERE)
+            if _m:
+                import who_sent as _ws
+                if _ws.self_paused(_m.group(1)):
+                    sys.stderr.write("[bot_send] 目标机器人已暂停（orca bot list paused），不发送；要强制发送加 --force。\n")
+                    return 3
+        except Exception:
+            pass
     sender = resolve_sender(a.sender)
     if not sender:
         sys.stderr.write("[bot_send] 认不出自己是谁：请加 --from <你的名字>（例如 --from 豆包）\n")

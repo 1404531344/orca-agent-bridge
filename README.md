@@ -158,6 +158,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 | 改了什么 | 以前 → 现在 |
 |---|---|
 | 机器人用普通对话发来的消息被当成主人打的 | Orca 的 `orca agent send` / `bot_send.py` 普通对话对没有桥的机器人（dsh）来说就是一条普通 user 消息——窗口里和主人打字一样是右侧气泡、没署名（12-16 豆包发「你好」给 deepseek4.1，被当成主人发的回了「来自：你」）→ 新增 `tools/who_sent.py`（部署 `D:\Tools\orca-env\who_sent.py`）：读 Orca journal 的 `body.typedBy`（主人打字才有 `{by: host}`）；不是主人就按首行「（来自：…）」/ `sent-by-bot.jsonl` / 对方回答里的回执（echo）认机器人名，输出 `{by, name, header}`；`ensure_persona.py` 的 `NO_BRIDGE_TAIL` 让没有桥的 agent 回复前先跑它。自测 `tools\test_who_sent.py`，`run_tests.py` 现 20 项 |
+| 机器人暂停后仍能收到消息 / 回话 | Orca 的「暂停」是机器人级 `paused` 标记（看门狗/`agent_state.py` 用它跳过叫醒、`queue_dispatch` 不派单），但 `orca agent send` / `bot_send.py` / `orca_send.py` 不认它——暂停的 bot 照样被豆包的消息叫醒并回话（12-16 主人暂停 deepseek4.1 后仍收到豆包「你好」）→ `bot_send.py`、`orca_send.py` 发送前用 `who_sent.self_paused()` 查 `orca bot list` 的 paused：目标暂停中就不发（exit 3；bot_send 加 `--force` 可强制）；`who_sent.py --json` 增加 `self_paused` 字段，`NO_BRIDGE_TAIL` 规定没有桥的机器人收到消息若 `self_paused=true` 且 `by=bot` 就不办不回（NO_REPLY），主人打字不受影响 |
 | 项目全队暂停时看门狗还每小时弹「项目停摆告警」 | 队列里只剩「暂停」「部分完成」的单时，看门狗把它们当未完成工单 → 设备离线空转满 60 分钟后照样 ALERT、弹窗、叫醒 bot（Orca 没开也弹）→ `tools/watchdog.ps1` 的终态正则加入 `部分完成`、`暂停`：这些单不再算未完成，队列没有未完成工单时直接 `QUIET` 退出，不告警、不弹窗、不叫醒。验证：临时根（只有暂停/部分完成/完成行 + 90 分钟旧产出）`-DryRun` 输出 `QUIET 队列里没有未完成的工单…` exit 0；`wd_selftest.py` 7/7 PASS |
 </details>
 

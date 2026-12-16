@@ -21,6 +21,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 
@@ -209,6 +210,53 @@ def classify(session_id, want_text=None):
     return {"by": "bot", "name": name, "text": text, "observed_at": observed_at, "basis": basis}
 
 
+def _orca_exe():
+    c = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "orca", "resources", "bin", "orca.exe")
+    return c if os.path.isfile(c) else "orca"
+
+
+def _orca_json(args, timeout=25):
+    """调 orca 命令行并解析 JSON（剥掉前面偶发的 crashpad 噪声行）。失败返回 {}。"""
+    try:
+        p = subprocess.run([_orca_exe()] + args, capture_output=True, timeout=timeout)
+        raw = (p.stdout or b"").decode("utf-8", "replace")
+    except Exception:
+        return {}
+    i, j = raw.find("{"), raw.rfind("}")
+    if i < 0 or j <= i:
+        return {}
+    try:
+        return json.loads(raw[i:j + 1])
+    except Exception:
+        return {}
+
+
+def self_paused(session_id):
+    """这个会话对应的机器人现在是不是「暂停」状态（orca bot list 的 paused）。
+    规则与 agent_state.py 一致：会话标题等于某个已暂停机器人的名字，或它那个 agent 的机器人全都暂停了。
+    返回 True / False；Orca 没开或查不到返回 None。"""
+    sid = (session_id or "").replace("orca_session_id:", "").strip().lower()
+    if not sid:
+        return None
+    bots = (_orca_json(["bot", "list", "--json"]).get("result") or {}).get("bots") or []
+    agents = (_orca_json(["agent", "list", "--json"]).get("result") or {}).get("agents") or []
+    if not bots and not agents:
+        return None
+    paused_names = set(str(b.get("name") or "") for b in bots if isinstance(b, dict) and b.get("paused"))
+    by_agent = {}
+    for b in bots:
+        if not isinstance(b, dict):
+            continue
+        a = str(b.get("agent") or "")
+        by_agent.setdefault(a, [0, 0])
+        by_agent[a][0 if b.get("paused") else 1] += 1
+    agent_paused = set(a for a, (p, n) in by_agent.items() if p > 0 and n == 0)
+    for a in agents:
+        if str(a.get("orcaSessionId") or "").strip().lower() == sid:
+            return bool(str(a.get("title") or "") in paused_names or str(a.get("agent") or "") in agent_paused)
+    return None
+
+
 def suggest_header(info):
     text = (info.get("text") or "").strip()
     if info.get("by") == "owner":
@@ -240,6 +288,7 @@ def main(argv=None):
         return 1
     info["session"] = sid
     info["header"] = suggest_header(info)
+    info["self_paused"] = self_paused(sid)
     if a.json:
         print(json.dumps(info, ensure_ascii=False))
     else:
