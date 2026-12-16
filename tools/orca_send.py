@@ -189,13 +189,15 @@ def main() -> int:
     # 12-16：目标机器人处于「暂停」（orca bot list 的 paused）时不发送——暂停了就不该打扰它/叫醒它
     if not a.probe and not a.reply_id:
         try:
+            import re as _re
             _tgt = _direct_target(a)
-            if _tgt:
+            _tm = _re.match(r"^(?:orca_session_id:)?([0-9a-fA-F]{8}-[0-9a-fA-F-]{27,})$", (_tgt or "").strip())
+            if _tm:
                 _here = os.path.dirname(os.path.abspath(__file__))
                 if _here not in sys.path:
                     sys.path.insert(0, _here)
                 from who_sent import self_paused as _self_paused
-                if _self_paused(_tgt):
+                if _self_paused(_tm.group(1)):
                     sys.stderr.write("[orca_send] 目标机器人已暂停（orca bot list paused），不发送。\n")
                     print("[orca_send] 未发送：对方已暂停。")
                     return 3
