@@ -277,6 +277,7 @@ $layout = @(
     # 机器人之间发消息的工具（加急、打断靠它立刻送达）和「会话编号 → 机器人名字」对照表脚本
     @{ src = 'tools\orca_send.py';        dst = 'orca-env\orca_send.py' }
     @{ src = 'tools\orca_senders.py';     dst = 'orca-env\orca_senders.py' }
+    @{ src = 'tools\who_sent.py';       dst = 'orca-env\who_sent.py' }
     @{ src = 'tools\bot_send.py';        dst = 'orca-env\bot_send.py' }
     # 给新建的机器人补人设的计划任务（OrcaBotPersona）用的脚本
     @{ src = 'tools\ensure_persona.py';    dst = 'tools\ensure_persona.py' }

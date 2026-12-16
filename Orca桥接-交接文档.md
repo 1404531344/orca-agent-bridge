@@ -496,3 +496,16 @@ python D:\Tools\orca\restore_doubao.py
 - **验证**：临时根（队列只有 暂停/部分完成/完成 行 + 90 分钟前旧产出 + `-AdbDevicesOverride` 离线）`-DryRun` 输出 `QUIET 队列里没有未完成的工单，静默 90 分钟是正常的，本轮不告警`，exit 0；`python D:\Tools\orca-env\wd_selftest.py` 7/7 PASS。
 - **注意**：`watchdog.ps1` 实测用 `powershell.exe`（5.1）跑，文件必须保留 UTF-8 BOM（改完忘加 BOM 会因 GBK 解析报 `Missing closing '}'`）——本次改完已补回 BOM。
 - **指纹**：`tools/watchdog.ps1` 3D50B78A09FB3F007358FC1866D69BE9 / 45,199 B（与 `wd_selftest.py` 打印的一致）。
+
+
+## 80.42 机器人普通对话发来的消息被当成主人打的（2026-12-16）
+
+- **现象**：豆包给 deepseek4.1 发「你好」（`orca agent send` 普通对话，且没写首行署名），在 deepseek4.1 的 Orca 窗口里显示成右侧「user」气泡、没有任何发件人标记，被当成主人打的，回了「（来自：你）」。原因：`orca agent send` 以主人身份落进对方会话；没有桥的 dsh 机器人拿不到发件人，`journal_items` 里只有「user 文本」。
+- **区分依据**：Orca 的 `journal_items.payload_json` 里 `body.typedBy` 有值（`{by: host}`）＝主人在窗口里打字；`orca agent send` / `bot_send.py` 发来的没有这个标记（豆包桥的 `_typed_by_host` 用的就是它）。
+- **新增 `tools/who_sent.py`**（部署 `D:\Tools\orca-env\who_sent.py`，`install.ps1` 的 `$layout` 已加）：用法 `python D:\Tools\orca-env\who_sent.py [--text "…"] [--json]`，默认读 `ORCA_AGENT_SESSION_ID` 对应会话的最新一条 user 消息：
+  - `body.typedBy` 有值 → `{by:"owner", name:"你", header:"（来自：你）"}`；
+  - 否则是机器人：先看首行「（来自：XXX）」（`label`），再查 `sent-by-bot.jsonl`（`sent-log`），再到别的会话的 assistant 记录里找我方会话编号 + 正文的回执（`echo`，含 30 分钟窗口内的宽松回退）；都认不出 → `未署名机器人`；`header` 字段直接给出「（来自：名字｜说：开头一句）」。
+  - 环境变量 `ORCA_DB_FILE` / `ORCA_SENT_LOG` / `DOUBAO_SENDER_MAP` 可覆盖，测试用。
+- **规矩**：`tools/ensure_persona.py` 的 `NO_BRIDGE_TAIL` 加一条——没有桥的 agent 回复前先跑 `who_sent.py --json`，`by=owner` 才写「（来自：你）」，`by=bot` 用查到的名字/header。有桥的机器人（豆包/千问/WorkBuddy）桥会自己判，不用跑。
+- **验证**：真库实测——最新主人消息 `by=owner`；豆包发的「你好」`by=bot, name=豆包, basis=echo, header=（来自：豆包｜说：你好）`。新增 `tools/test_who_sent.py`（临时 sqlite + 发送记录 + 对照表，7 项 ALL PASS），`tools/run_tests.py` 现 20 项。
+- **指纹**：`tools/who_sent.py` D2E69E6C2BEDBB33F359903B82AC54D2（部署同）；`tools/test_who_sent.py` C4BCF1D09736FA0D9240AD04610E9774；`tools/run_tests.py` 00E827835244CB223FCCF5DF7A909A19；`tools/ensure_persona.py` EE2E23EAC5F712030330B1AEC6C49FB2；`install.ps1` 50E525E03D4B2F1A0FA2B5217A8E3DA0。
