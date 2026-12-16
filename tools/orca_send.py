@@ -186,6 +186,22 @@ def main() -> int:
                     help="标题行加【打断】：立刻停掉对方当前轮并马上处理")
     a = ap.parse_args()
 
+    # 12-16：目标机器人处于「暂停」（orca bot list 的 paused）时不发送——暂停了就不该打扰它/叫醒它
+    if not a.probe and not a.reply_id:
+        try:
+            _tgt = _direct_target(a)
+            if _tgt:
+                _here = os.path.dirname(os.path.abspath(__file__))
+                if _here not in sys.path:
+                    sys.path.insert(0, _here)
+                from who_sent import self_paused as _self_paused
+                if _self_paused(_tgt):
+                    sys.stderr.write("[orca_send] 目标机器人已暂停（orca bot list paused），不发送。\n")
+                    print("[orca_send] 未发送：对方已暂停。")
+                    return 3
+        except Exception:
+            pass
+
     # 防呆（2026-12-07 20:1x 实测踩过）：正文里混入 NUL(\x00) 会让下游桥
     # （dbask 等）在 subprocess 参数处抛 ValueError('embedded null character')，
     # 整轮直接失败且不会自动重试。构造正文时 PowerShell 双引号里的 `0 就是 NUL，
