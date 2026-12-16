@@ -415,8 +415,10 @@ if (Test-Path -LiteralPath $queueFile) {
     }
     # 终态集合 12-12 扩到 关闭/跳过/作废/已派/撤单/结案/挂起：旧代码只认 完成|留档，
     # 于是关掉的单还挂着 owner 被反复叫（#91/#94/#96 被点过名）。
+    # 12-16 再加 部分完成 / 暂停：主人让全队暂停期间队列里只剩「暂停」「部分完成」的单，
+    # 旧集合把它们当未完成 → 静默满 60 分钟就 ALERT、弹窗、叫醒 bot（Orca 没开也照弹）。
     $openRows = @($rowsAcc | Where-Object {
-        $_.status -notmatch '^(完成|留档|关闭|跳过|作废|已派|撤单|不做了|结案|挂起)' -and $_.status -notmatch '作废'
+        $_.status -notmatch '^(完成|部分完成|留档|关闭|跳过|作废|已派|撤单|不做了|结案|挂起|暂停)' -and $_.status -notmatch '作废'
     })
 }
 $orca = Join-Path $env:LOCALAPPDATA 'Programs\orca\resources\bin\orca.exe'
