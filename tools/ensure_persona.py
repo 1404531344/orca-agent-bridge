@@ -57,6 +57,7 @@ COMMON_TAIL = r"""## 做事口径
 NO_BRIDGE_TAIL = r"""## 回复格式（没有桥的机器人自己写）
 
 - 豆包/千问/WorkBuddy 的回答由桥自动加「（来自：…）」第一行；你这个 agent 没有桥，Orca 直接把回复原文贴出去，要自己在回复第一行写抬头。**抬头写的是「你正在回的那条消息是谁发来的」**：主人打字的写「（来自：你）」；别的机器人来的（哪怕窗口里摆在你回复上面的是它的 agent mail）写「（来自：对方名｜说：对方原话开头）」；回信写「（来自：对方名｜回信 #单号「标题」｜说：…）」。
+- 但 Orca 窗口里右侧的「user 气泡」不一定是主人打的：别的机器人用普通对话（`orca agent send` / `bot_send.py`）发来的消息也显示成右侧气泡、没有署名。回复前先跑 `python D:\Tools\orca-env\who_sent.py --json`（默认读当前会话最新一条 user 消息，会话 id 取环境变量 `ORCA_AGENT_SESSION_ID`）：`by=owner` 才是主人打字（写「（来自：你）」）；`by=bot` 就用它给出的 `name` / `header`（「（来自：<机器人名>｜说：…）」），别写成「（来自：你）」。
 - 回别的机器人要先看它怎么来的：如果它发来的是 agent mail（正文带 `[Reply: orca orchestration reply --id msg_xxx ...]`，尤其是 kind=question），必须用 `orca orchestration reply --id <那个 msg> --body '（来自：<自己的名字>）\n…'` 回那条 id——否则你这一轮结束时 Orca 会自动给对方发一条「<你的名字> ended its turn without answering your question…」的通知，对方窗口里显示成「来自：未署名」。只是状态通报、没有问句的来信不用回。
 - 主动给别的机器人发消息、或要让对方窗口里有一条带「（来自：<自己的名字>）」的普通对话气泡，用 `python D:\Tools\orca-env\bot_send.py orca_session_id:<对方会话编号> --from <自己的名字> --text "<正文>"`；不要拿它顶替对 question 类 agent mail 的 orchestration reply。
 - 主人发来消息（哪怕是「收到」这类确认）别用 NO_REPLY 沉默——界面会显示成「没有需要汇报的内容」；按上面的抬头格式回一句。

@@ -157,6 +157,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 
 | 改了什么 | 以前 → 现在 |
 |---|---|
+| 机器人用普通对话发来的消息被当成主人打的 | Orca 的 `orca agent send` / `bot_send.py` 普通对话对没有桥的机器人（dsh）来说就是一条普通 user 消息——窗口里和主人打字一样是右侧气泡、没署名（12-16 豆包发「你好」给 deepseek4.1，被当成主人发的回了「来自：你」）→ 新增 `tools/who_sent.py`（部署 `D:\Tools\orca-env\who_sent.py`）：读 Orca journal 的 `body.typedBy`（主人打字才有 `{by: host}`）；不是主人就按首行「（来自：…）」/ `sent-by-bot.jsonl` / 对方回答里的回执（echo）认机器人名，输出 `{by, name, header}`；`ensure_persona.py` 的 `NO_BRIDGE_TAIL` 让没有桥的 agent 回复前先跑它。自测 `tools\test_who_sent.py`，`run_tests.py` 现 20 项 |
 | 项目全队暂停时看门狗还每小时弹「项目停摆告警」 | 队列里只剩「暂停」「部分完成」的单时，看门狗把它们当未完成工单 → 设备离线空转满 60 分钟后照样 ALERT、弹窗、叫醒 bot（Orca 没开也弹）→ `tools/watchdog.ps1` 的终态正则加入 `部分完成`、`暂停`：这些单不再算未完成，队列没有未完成工单时直接 `QUIET` 退出，不告警、不弹窗、不叫醒。验证：临时根（只有暂停/部分完成/完成行 + 90 分钟旧产出）`-DryRun` 输出 `QUIET 队列里没有未完成的工单…` exit 0；`wd_selftest.py` 7/7 PASS |
 </details>
 
@@ -172,7 +173,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 | 等豆包回答超时会丢消息 | 豆包还在跑上一个任务时，这一轮新消息等满 1800 秒按无响应结束，只回一句「等答案超时了（豆包在跑长任务）」，发消息的一方等不到回信 → 豆包桥遇到超时不再立刻放弃：隔 60 秒用同一会话自动再问一遍，**默认不限次数一直重试，直到豆包答完或这一轮被取消**（`DOUBAO_TIMEOUT_RETRIES` 设正数可限次数，间隔 `DOUBAO_TIMEOUT_RETRY_WAIT` 默认 60 秒），首次重试时在对话里提示一次；被取消或会话切走不重试。自测 `python doubao\tests\test_timeout_retry.py` |
 | 千问/WorkBuddy 长任务行为对齐 | 两桥等回答有 1 小时总超时、等应用空闲最多 600 秒就放弃；长任务跑久了同样会丢消息 → 改成有产出/界面计时器在走就续期，`QW_BUSY_WAIT`/`WB_BUSY_WAIT` 默认 0（等它做完或取消为止）；三桥的 orca-prompt 公共段重新对齐（`tests/test_prompt_parse.py` 恢复全过） |
 | 全新安装自动生成发件人对照表 | install.ps1 只装了 `orca_senders.py` 没执行，新机器名字会显示成「机器人 编号前8位」 → 安装自检里顺手跑一次（Orca 没开则只警告，开后再跑即可） |
-| 一键自测与 CI / 仓库卫生 | 测试散在各处、无 CI；仓库里残留 .stop/.bak 草稿 → `tools/run_tests.py` 一键跑 19 项离线测试（12-15 晚新增 ask-tail）；`.github/workflows/tests.yml` 每次推送跑测试 + PowerShell 语法检查；补 `.gitattributes`、`.gitignore` 运行态、MIT `LICENSE` |
+| 一键自测与 CI / 仓库卫生 | 测试散在各处、无 CI；仓库里残留 .stop/.bak 草稿 → `tools/run_tests.py` 一键跑 20 项离线测试（12-15 晚新增 ask-tail、12-16 新增 who-sent）；`.github/workflows/tests.yml` 每次推送跑测试 + PowerShell 语法检查；补 `.gitattributes`、`.gitignore` 运行态、MIT `LICENSE` |
 
 
 
