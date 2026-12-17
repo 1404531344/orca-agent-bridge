@@ -489,7 +489,7 @@ if ($orca) {
             if ($la -and ((Get-Date) - $la).TotalMinutes -lt $CooldownMinutes) { $perbotLog[-1] += ' cooldown'; continue }
             $live = @($grp.Group | Where-Object { $_.orcaSessionId -notlike 'bot-group-member-*' -and $_.title -ne 'Home' } | Sort-Object updatedAt -Descending)
             if ($live.Count -eq 0) { $perbotLog[-1] += ' no-session'; continue }
-            if ($isBrain) { $w = ('看门狗：队列有待领单（#{0}），三支执行 bot 都闲着，但 {1} 分钟没人动。请立刻跑 D:\Tools\orca-env\queue_dispatch.py 派单；派不出去就看 dispatch.log。' -f $nums, [int]$idleMin) }
+            if ($isBrain) { $w = ('看门狗：队列有待领单（#{0}），三支执行 bot 都闲着，但 {1} 分钟没人动。请立刻派单（bot_send.py 加 --subject 走邮件，或跑 D:\Tools\orca-env\queue_dispatch.py）；派不出去就看派单记录。' -f $nums, [int]$idleMin) }
             else { $w = ('看门狗：你名下的工单 #{0} 还没收工，但你已 {1} 分钟没有动静。还在做就继续做完并落盘；卡住了就投 handoff 说明卡在哪一步。' -f $nums, [int]$idleMin) }
             if ($DryRun) { $perbotLog[-1] += ' DRY'; continue }
             $r = & $orca agent send $live[0].orcaSessionId $w --json 2>&1
@@ -506,10 +506,40 @@ if ($orca) {
         $dispRows = @()
         if ($lastRows) { $dispRows = @($lastRows | Where-Object { $_ -and $_.status -like '已派*' }) }
         if ($dispRows.Count -gt 0) {
+            # 12-17 #342：12-16 起大脑派单改走 bot_send（邮件/直发），dispatch.log 12-14 起不再写。
+            # 只看 dispatch.log 的 mtime → dAge 恒 4000+ 分钟 → 每 30 分钟误报「派单没落地」（当天 08:52 / 09:52 两次）。
+            # 改成取所有派单通道里最新的一次改动：旧 dispatch.log / 队列文件 / bot_send 的发送记录。
             $dl = if ($DispatchLogOverride) { $DispatchLogOverride } else { 'D:\Tools\orca-env\dispatch.log' }
             $dAge = 999
-            if (Test-Path -LiteralPath $dl) { $dAge = [math]::Round(((Get-Date) - (Get-Item -LiteralPath $dl).LastWriteTime).TotalMinutes, 1) }
+            $dChannels = @($dl)
+            if (-not $DispatchLogOverride) {
+                $dChannels += @((Join-Path $Root 'reports\待派队列.md'), 'D:\Tools\doubao-agent\sent-by-bot.jsonl')
+            }
+            foreach ($dc in $dChannels) {
+                if (Test-Path -LiteralPath $dc) {
+                    $da = [math]::Round(((Get-Date) - (Get-Item -LiteralPath $dc).LastWriteTime).TotalMinutes, 1)
+                    if ($da -lt $dAge) { $dAge = $da }
+                }
+            }
             $dNums = ($dispRows | ForEach-Object { $_.num }) -join ','
+            # 12-17 #342：负责人 15 分钟内在 Orca 有动静（updatedAt）→ 算「已落地」，不再当没落地叫。
+            $ownerPat2 = @{ '豆包test' = '^豆包test$'; '豆包分身2' = '^豆包分身2$'; '豆包分身' = '^豆包分身$'; 'workBuddy' = '监工|workBuddy'; '千问' = '千问' }
+            $landed = @{}
+            foreach ($dr in $dispRows) {
+                $ownTxt = [string]$dr.owner
+                if (-not $ownTxt -and $dr.cells) {
+                    foreach ($cell in $dr.cells) { if ($cell -match '^(豆包分身2|豆包分身|豆包test|千问|workBuddy|监工)$') { $ownTxt = $cell; break } }
+                }
+                if (-not $ownTxt) { continue }
+                foreach ($t in $ownerPat2.Keys) {
+                    if ($ownTxt -notmatch $ownerPat2[$t]) { continue }
+                    $og = @($all | Where-Object { $_.title -eq $t })
+                    if ($og.Count -eq 0) { continue }
+                    $oMax = [int64](($og | Measure-Object updatedAt -Maximum).Maximum)
+                    if ((($nowMs - $oMax) / 60000) -lt 15) { $landed[$dr.num] = $t }
+                }
+            }
+            $dispActive = @($dispRows | Where-Object { -not $landed.ContainsKey($_.num) })
             $busyW = @($all | Where-Object { $_.title -ne '豆包' -and $_.state -eq 'working' }).Count
             # #209：光看 state=working 不够——被消息唤醒进 working 但一分钟真机动作都没有，等于没人动
             # （05:03 分身2 进 working、server.log 恒 04:38:30，05:07 却判「在场1 不叫」）。
@@ -535,14 +565,14 @@ if ($orca) {
             $la2 = $null
             if ($pb[$key2]) { try { $la2 = [datetime]$pb[$key2] } catch { } }
             $cool2 = (-not $la2) -or (((Get-Date) - $la2).TotalMinutes -ge 30)
-            $need2 = ((($busyW -eq 0) -or ($prodAge -gt 15)) -and $dAge -gt 15 -and $cool2)
-            $why2 = if ($busyW -eq 0) { '在场0' } elseif ($prodAge -gt 15) { ('在场{0}但无产出{1}m' -f $busyW, $prodAge) } else { ('在场{0}有产出{1}m' -f $busyW, $prodAge) }
+            $need2 = (($dispActive.Count -gt 0) -and ((($busyW -eq 0) -or ($prodAge -gt 15))) -and $dAge -gt 15 -and $cool2)
+            $why2 = if ($dispActive.Count -eq 0) { '已落地' } elseif ($busyW -eq 0) { '在场0' } elseif ($prodAge -gt 15) { ('在场{0}但无产出{1}m' -f $busyW, $prodAge) } else { ('在场{0}有产出{1}m' -f $busyW, $prodAge) }
             $perbotLog += ('派单闭环 已派#{0} log{1}m {2} -> {3}' -f $dNums, $dAge, $why2, $(if ($need2 -and -not $blockActive) { '叫大脑' } elseif ($need2) { 'BLOCKED 标记在位，不叫' } else { '不叫' }))
             if ($need2 -and $blockActive) { L ('  ' + $blockNote) }
             if ($need2 -and -not $DryRun -and -not $blockActive) {
                 $brain = @($all | Where-Object { $_.title -eq '豆包' -and $_.orcaSessionId -notlike 'bot-group-member-*' } | Sort-Object updatedAt -Descending)
                 if ($brain.Count -gt 0) {
-                    $w2 = ('看门狗：队列里有已派单 #{0}，但三支执行 bot 都没在动，dispatch.log 已 {1} 分钟没更新——派单可能没落地。请核对 dispatch.log 和各 bot 回执，必要时用 orca agent send 直派。' -f $dNums, [int]$dAge)
+                    $w2 = ('看门狗：队列里有已派单 #{0}，但三支执行 bot 都没在动，最近一条派单记录已 {1} 分钟没更新（dispatch.log / 队列 / bot_send 发送记录里最新的那条）——派单可能没落地。请核对派单记录和各 bot 回执，必要时用 orca agent send 直派。' -f $dNums, [int]$dAge)
                     $r2 = & $orca agent send $brain[0].orcaSessionId $w2 --json 2>&1
                     $ok2 = ($r2 | Out-String) -match '"ok"\s*:\s*true'
                     L ('  DISPATCH ALERT 已派#{0} 无人动 log{1}m -> wake {2} {3}' -f $dNums, $dAge, $brain[0].orcaSessionId.Substring(0, 8), $(if ($ok2) { 'ok' } else { 'failed' }))
@@ -553,7 +583,7 @@ if ($orca) {
             # #208：判到「在场 0 且 log 超阈值」时，除叫大脑外，把该单负责人也直接叫醒一次，
             # 免得告警只在大脑那一圈打转、被派的 bot 从没被叫到（05:02 已派#206 无人动就是这形态）。
             # 去重：同一单同一 bot 10 分钟内只叫一次（pb 里键 直呼#<单>@<bot>）；paused 的 bot 永不叫。
-            $dwPlan = @(Get-DirectWakePlan -Rows $dispRows -Agents $all -State $pb -Now (Get-Date) `
+            $dwPlan = @(Get-DirectWakePlan -Rows $dispActive -Agents $all -State $pb -Now (Get-Date) `
                     -PausedTitles @($pausedBots | ForEach-Object { $_.title }))
             foreach ($pd in $dwPlan) {
                 if ($pd.why -ne 'wake') { $perbotLog += ('直呼#{0}@{1}={2}' -f $pd.num, $pd.title, $pd.why); continue }
@@ -562,7 +592,7 @@ if ($orca) {
                 if (-not $need2) { $perbotLog += ('直呼#{0}@{1}=不叫(未达阈值或BLOCKED标记在位)' -f $pd.num, $pd.title); continue }
                 if ($pdMark) { $perbotLog += ('直呼#{0}@{1}=不叫(本bot自身BLOCKED标记: {2})' -f $pd.num, $pd.title, $pdMark); continue }
                 if ($DryRun) { $perbotLog += ('直呼#{0}@{1}=DRY' -f $pd.num, $pd.title); continue }
-                $w3 = ('看门狗：队列把你标为已派（#{0}），但 dispatch.log 已 {1} 分钟没更新、执行位也没有新产出（最近产出 {2} 分钟前）——这条派单可能没落到你这边。收到就按单开工；若你压根没收到这条单，回一条给大脑说明。' -f $pd.num, [int]$dAge, [int]$prodAge)
+                $w3 = ('看门狗：队列把你标为已派（#{0}），但最近一条派单记录已 {1} 分钟没更新、执行位也没有新产出（最近产出 {2} 分钟前）——这条派单可能没落到你这边。收到就按单开工；若你压根没收到这条单，回一条给大脑说明。' -f $pd.num, [int]$dAge, [int]$prodAge)
                 $r3 = & $orca agent send $pd.sid $w3 --json 2>&1
                 $ok3 = ($r3 | Out-String) -match '"ok"\s*:\s*true'
                 L ('  DIRECT ALERT #{0} owner={1} log{2}m -> wake {3} {4}' -f $pd.num, $pd.title, $dAge, $pd.sid.Substring(0, 8), $(if ($ok3) { 'ok' } else { 'failed' }))
@@ -652,7 +682,7 @@ if ($orca) {
         $isBrain = ($t.agent -eq 'doubao')
         if ($isBrain -and -not $queueHasTodo) { L ('  skip 大脑 ' + $sid.Substring(0, 8) + '：队列无待领，不叫'); continue }
         $msg = $wakeText
-        if ($isBrain) { $msg = ('看门狗：队列有待领单，但项目 {0} 分钟没有新落盘（最后 {1:HH:mm}）。请立刻跑 D:\Tools\orca-env\queue_dispatch.py 派单；派不出去就看 dispatch.log。' -f [int]$silent, $last) }
+        if ($isBrain) { $msg = ('看门狗：队列有待领单，但项目 {0} 分钟没有新落盘（最后 {1:HH:mm}）。请立刻派单（bot_send.py 加 --subject 走邮件，或跑 D:\Tools\orca-env\queue_dispatch.py）；派不出去就看派单记录。' -f [int]$silent, $last) }
         $r = & $orca agent send $sid $msg --json 2>&1
         $ok = ($r | Out-String) -match '"ok"\s*:\s*true'
         L ('  wake {0} -> {1}' -f $sid.Substring(0, 8), $(if ($ok) { 'ok' } else { 'failed: ' + (($r | Out-String).Trim() -replace "`r?`n", ' ').Substring(0, [Math]::Min(90, (($r | Out-String).Trim()).Length)) }))

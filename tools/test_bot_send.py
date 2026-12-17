@@ -81,6 +81,26 @@ def main():
         sys.stdout = old_stdout
     out = buf.getvalue()
     ok("--dry 返回 0 且署名正确", rc == 0 and "（来自：千问）\n干活了" in out and "target: orca_session_id:11111111" in out)
+    # 10. 12-17 --subject 邮件模式（离线只测参数解析与归一，不发信）
+    ok("邮件模式：--from 名字 → 发件会话编号", bot_send._sender_session("豆包test") == "11111111-1111-1111-1111-111111111111")
+    ok("邮件模式：认不出的名字返回空", bot_send._sender_session("查无此人") == "")
+
+    class _A:
+        pass
+    a1 = _A(); a1.target = "bot:豆包test"
+    ok("邮件模式：--to bot:<名字> 原样", bot_send._mail_to(a1, "orca_session_id:11111111-1111-1111-1111-111111111111") == "bot:豆包test")
+    a2 = _A(); a2.target = "22222222-2222-2222-2222-222222222222"
+    ok("邮件模式：--to 裸 UUID 查回 bot:<名字>", bot_send._mail_to(a2, "orca_session_id:22222222-2222-2222-2222-222222222222") == "bot:豆包")
+    buf = io.StringIO()
+    sys.stdout = buf
+    try:
+        rc = bot_send.main(["bot:豆包test", "--from", "豆包", "--subject", "【执行】测试", "--text", "x", "--dry"])
+    finally:
+        sys.stdout = old_stdout
+    out = buf.getvalue()
+    ok("--dry 邮件模式打 mode/to/from-session",
+       rc == 0 and "mode: mail / handoff / 【执行】测试" in out and "to: bot:豆包test" in out
+       and "from-session: 22222222-2222-2222-2222-222222222222" in out)
     print("ALL PASS" if not FAILS else "FAILED %d" % len(FAILS))
     return 0 if not FAILS else 1
 
