@@ -24,6 +24,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -152,6 +153,91 @@ def is_urgent(text):
     return bool(_URGENT_RE.match(text or ""))
 
 
+def _senders_map(refresh=False):
+    names = {}
+    if orca_senders:
+        try:
+            if refresh:
+                names = orca_senders.build() or {}
+            else:
+                with open(orca_senders.OUT, encoding="utf-8") as fh:
+                    names = json.load(fh)
+        except Exception:
+            names = {}
+    return names
+
+
+def _sender_session(sender):
+    """名字 → 发件会话编号（senders.json 对照表；重名认不准就返回空）。"""
+    want = (sender or "").strip().lower()
+    if not want:
+        return ""
+    for refresh in (False, True):
+        hit = [s for s, n in _senders_map(refresh).items() if str(n).strip().lower() == want]
+        if len(hit) == 1:
+            return hit[0]
+        if hit:
+            return ""
+    return ""
+
+
+def _mail_to(a, target):
+    """邮件模式的 --to：给了 bot:<名字> 就原样用；给了会话编号就查回名字；纯名字补 bot:。"""
+    t = (a.target or "").strip()
+    if t.lower().startswith("bot:"):
+        return t
+    names = _senders_map()
+    sid = (target or "").replace("orca_session_id:", "").strip().lower()
+    name = str(names.get(sid) or "").strip()
+    if not name and not t.lower().startswith("orca_session_id:") and not re.match(r"^[0-9a-fA-F-]{36}$", t):
+        name = t
+    return ("bot:" + name) if name else target
+
+
+def _send_mail(a, target, final, sender):
+    """12-17：--subject 邮件模式——走 orca_send.py（Orca agent mail = orchestration send）。
+    界面上就能看到「某某 Re: 【执行】…」的接单卡片，跟 12-16 之前 queue_dispatch 派单一个样式。
+    署名、暂停检查、发信记录都照旧（在这之前已经做过了）。"""
+    script = os.path.join(HERE, "orca_send.py")
+    if not os.path.isfile(script):
+        sys.stderr.write("[bot_send] 找不到 orca_send.py（%s），邮件模式发不了\n" % script)
+        return 2
+    sid = _sender_session(sender)
+    if not sid:
+        sys.stderr.write("[bot_send] 邮件模式认不出发件会话：--from 要填 senders.json 里唯一的名字（现在是 %r）\n" % sender)
+        return 2
+    to = _mail_to(a, target)
+    fd, body_path = tempfile.mkstemp(prefix="bot_send_mail_", suffix=".txt")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(final)
+        argv2 = [sys.executable, script, "--bridge", "doubao",
+                 "--from-session", "orca_session_id:" + sid,
+                 "--to", to, "--type", (a.mail_type or "handoff"),
+                 "--subject", a.subject, "--body-file", body_path, "--json"]
+        env = dict(os.environ)
+        env.pop("ELECTRON_RUN_AS_NODE", None)
+        try:
+            r = subprocess.run(argv2, env=env, capture_output=True, timeout=150)
+        except Exception as e:
+            sys.stderr.write("[bot_send] 调 orca_send 失败：%r\n" % (e,))
+            return 1
+        out = (r.stdout or b"").decode("utf-8", "replace")
+        err = (r.stderr or b"").decode("utf-8", "replace")
+        out = "\n".join(l for l in out.splitlines() if "crashpad" not in l).strip()
+        err = "\n".join(l for l in err.splitlines() if "crashpad" not in l).strip()
+        if out:
+            print(out)
+        if err:
+            sys.stderr.write(err + "\n")
+        return r.returncode
+    finally:
+        try:
+            os.remove(body_path)
+        except OSError:
+            pass
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="机器人之间直发消息入口：自动在正文第一行写（来自：自己名字）并记发送记录")
@@ -163,6 +249,10 @@ def main(argv=None):
     ap.add_argument("--json", action="store_true", help="orca 命令输出 JSON")
     ap.add_argument("--dry", action="store_true", help="只打印将要发送的内容，不发送")
     ap.add_argument("--force", action="store_true", help="对方机器人处于暂停状态也照发")
+    ap.add_argument("--subject", default="",
+                    help="邮件模式（12-17 加）：带上标题就走 Orca agent mail（orca_send.py），界面上显示成「某某 Re: 【执行】…」的接单卡片；不填就还是原来的直发消息")
+    ap.add_argument("--type", dest="mail_type", default="handoff",
+                    help="邮件模式的消息类型（--subject 时有效）：handoff 派活（默认）| question | status …")
     a = ap.parse_args(argv)
 
     body = a.text or ""
@@ -203,6 +293,10 @@ def main(argv=None):
         print("sender:", sender or "(未知)")
         print("now:", bool(now))
         print("from-line-ok:", bool(_LABEL_RE.match(final)))
+        if a.subject:
+            print("mode: mail /", (a.mail_type or "handoff"), "/", a.subject)
+            print("to:", _mail_to(a, target))
+            print("from-session:", _sender_session(sender) or "(认不出)")
         print("---- text ----")
         print(final)
         return 0
@@ -216,6 +310,10 @@ def main(argv=None):
             orca_senders.note_sent(target, final, sender or "机器人")
         except Exception:
             pass
+
+    if a.subject:
+        # 12-17：带标题 → Orca agent mail（界面有接单卡片）；不带标题 → 原来的直发消息，一字不改
+        return _send_mail(a, target, final, sender)
 
     argv2 = [ORCA, "agent", "send", target, final]
     if now:

@@ -150,6 +150,17 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 
 ## 更新记录
 
+### 2026-12-17
+
+<details>
+<summary>点开看：这一天一共改了什么</summary>
+
+| 改了什么 | 以前 → 现在 |
+|---|---|
+| 派单界面看不到「谁接了什么单」的卡片 | 12-16 起派单改走 `bot_send.py` 纯文本直发（`orca agent send`，没有标题），Orca 邮件线程的「豆包分身 Re: 【执行】…」接单卡片没了 → `tools/bot_send.py` 加 `--subject "<标题>"`（+`--type`，默认 handoff）邮件模式：带标题就走 Orca agent mail（转 `orca_send.py --from-session orca_session_id:<自己>` → `orca orchestration send --to bot:<对方>`），署名、暂停检查、`note_sent` 照旧；**不填 `--subject` 还是原来的直发，一字不改**。`--from` 要填 `senders.json` 里唯一的名字（邮件模式要拿它查发件会话）；没 psutil 的 python 会报「需要 psutil」，用 `C:\Users\fz\AppData\Local\Programs\Python\Python312\python.exe`。自测 `tools/test_bot_send.py` 加 5 条（邮件模式参数/归一） |
+| 看门狗「已派单没落地」误报（信息滞后） | 派单闭环看护只看 `D:\Tools\orca-env\dispatch.log` 的 mtime；12-16 起派单改走 bot_send、dispatch.log 12-14 起不再写 → `dAge` 恒 4000+ 分钟，每 30 分钟就误报一次「已派单没人动，派单可能没落地」（12-17 08:52 / 09:52 把已经交单的 #336/#340 又当没落地，叫了大脑和分身）。→ `tools/watchdog.ps1`：① `dAge` 改成取所有派单通道里最新的一次改动（旧 dispatch.log / `reports\待派队列.md` / `D:\Tools\doubao-agent\sent-by-bot.jsonl`）；② 已派单的负责人 15 分钟内 Orca 有动静（agent list `updatedAt`）→ 算「已落地」，不再当没落地叫；③ 文案「dispatch.log 已 N 分钟没更新」改成「最近一条派单记录已 N 分钟没更新（dispatch.log / 队列 / bot_send 发送记录里最新的那条）」；④ 待领单催办文案改成「bot_send.py 加 --subject 走邮件，或跑 queue_dispatch.py」。验证：`-DryRun` 打出 `派单闭环 已派#341 log5.1m 已落地 -> 不叫`；`wd_selftest.py` 7/7 PASS；powershell 5.1 同样通过。md5 3D50B78A → E0FD78FE，45,199 B → 47,503 B，备份 `tools/watchdog.ps1.bak-before-h342-20261217` |
+</details>
+
 ### 2026-12-16
 
 <details>
