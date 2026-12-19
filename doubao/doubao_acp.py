@@ -1389,6 +1389,26 @@ def _is_wait_timeout(err: str) -> bool:
     return ("退出码 3" in e) or ("timeout" in low) or ("no-first-token" in low) or ("等待超时" in e) or ("queued-unsent" in e)
 
 
+def _is_unsent_failure(err: str) -> bool:
+    """dbask 的返回像不像「这条消息根本没送进豆包对话」。只有确认没送进去才允许重发原文。"""
+    low = (err or "").lower()
+    return (("queued-unsent" in low) or ("send-failed" in low)
+            or ("send-unconfirmed" in low) or ("new-task-failed" in low))
+
+
+def _is_sent_wait_timeout(err: str) -> bool:
+    """原文已经送进豆包对话、只是在等答案时超时（首字超时/等待超时）—— 12-17。
+
+    这种只能接着等答案，不能重发原文：12-17 16:30 派给豆包分身的 #413 真机回归跑了 80 分钟，
+    期间页面 0 字，dbask 30 分钟首字超时退出后，桥把整条派单原文又点了两遍（17:01、17:32），
+    机器人把同一条派单收了三遍、回了两遍「重复派单，同前」。只有没送进去的才重发。
+    """
+    e = err or ""
+    if _is_unsent_failure(e):
+        return False
+    return ("退出码 3" in e) or ("no-first-token" in e.lower()) or ("等待超时" in e)
+
+
 def _why_no_answer(err: str) -> str:
     """把 dbask 的退出码/内部原因翻成用户在 Orca 里能照着做的一句话。
 
@@ -1999,7 +2019,8 @@ def run_dbask(question: str, new_task: bool, on_chunk=None, cancel_flag=None):
 
 
 def run_dbask_stream(question: str, new_task: bool, want_model=None, want_effort=None,
-                     on_event=None, cancel_flag=None, chat_id=None, win_key=None):
+                     on_event=None, cancel_flag=None, chat_id=None, win_key=None,
+                     attach_only=False):
     """调 dbask --stream：边收事件边回调，返回 (ok, answer, error)。
 
     跟 run_dbask 的区别只有一个但很要命：不再等整段答案生成完才拿到文本，
@@ -2017,6 +2038,8 @@ def run_dbask_stream(question: str, new_task: bool, want_model=None, want_effort
             "--max-continue", str(ASK_MAX_CONTINUE)]
     if new_task:
         args.append("--new")
+    if attach_only:
+        args.append("--attach-only")
     if want_model:
         args += ["--want-model", str(want_model)]
     if want_effort:
@@ -2025,7 +2048,8 @@ def run_dbask_stream(question: str, new_task: bool, want_model=None, want_effort
         args += ["--chat-id", str(chat_id)]
     if win_key:
         args += ["--win-key", _safe_key(win_key)]
-    log("ask(stream): %s%s" % (question[:80], " (new task)" if new_task else ""))
+    log("ask(stream): %s%s%s" % (question[:80], " (new task)" if new_task else "",
+                                 " (attach-only 只等不重发)" if attach_only else ""))
     t0 = time.time()
     try:
         proc = subprocess.Popen(
@@ -2221,6 +2245,10 @@ class AcpServer:
         ok = bool(res and res.get("ok"))
         info = (res or {}).get("info") or ""
         log("apply %s=%r ok=%s info=%s" % (cfg_id, value, ok, info))
+        if not ok:
+            # 12-19：失败时 info 是报错文案（如「浮层里没有…可选：['快速','专家']」），
+            # 以前被当「当前值」写进 models.json → Orca 的模型/推理档位失效。
+            return
         cat = self.get_catalog()
         if info:
             parts = info.split("|")
@@ -2233,8 +2261,6 @@ class AcpServer:
                 # 档位清单是跟着模型走的，换了模型先标成未知，等这轮答完再补读
                 cat["efforts_model"] = None
             persist_current(cat)
-        if not ok:
-            return
         opts = self.config_options(refresh=False)
         for sid in list(self.sessions.keys()):
             try:
@@ -3155,8 +3181,11 @@ class AcpServer:
             on_event=on_event, cancel_flag=sess["cancelled"],
             chat_id=pin_chat, win_key=sid)
         # 12-15：等豆包回答超时（常见于豆包还在跑上一个长任务）时不要立刻把这条消息丢掉——
-        # 过一会儿用同一会话再问一遍；长任务无论跑多久都一直等它答完（默认不设次数上限，
+        # 过一会儿再接着看；长任务无论跑多久都一直等它答完（默认不设次数上限，
         # 只在这个会话被取消时停）。要设上限可给 DOUBAO_TIMEOUT_RETRIES > 0。
+        # 12-17：原文已经送进对话的（首字超时/等待超时）只「接着等答案」，绝不再点一遍发送——
+        # 重发原文会让机器人把同一条派单收好几遍、回好几遍（#413 被点了 3 遍、回 2 遍）；
+        # 只有确认没送进去的（queued-unsent / send-unconfirmed 等）才重发原文。
         _tries = 0
         _retry_cap = int(os.environ.get("DOUBAO_TIMEOUT_RETRIES", "0") or "0")
         _retry_notified = False
@@ -3166,10 +3195,14 @@ class AcpServer:
                and not sess["cancelled"].is_set()):
             _tries += 1
             _rw = int(os.environ.get("DOUBAO_TIMEOUT_RETRY_WAIT", "60"))
-            log("等待超时（%s），%d 秒后第 %d 次再问一遍（等豆包把上一个任务跑完；不设次数上限）" % ((err or "")[:80], _rw, _tries))
+            _attach = _is_sent_wait_timeout(err)
+            if _attach:
+                log("等待超时（%s），%d 秒后第 %d 次只等答案、不重发（原文已发进对话，豆包还在跑）" % ((err or "")[:80], _rw, _tries))
+            else:
+                log("上次没送进去（%s），%d 秒后第 %d 次重发原文" % ((err or "")[:80], _rw, _tries))
             if not _retry_notified:
                 _retry_notified = True
-                self.send_chunk(sid, "\n\n（等豆包回话超时了，豆包可能还在跑上一个任务；先不放弃，每隔 %d 秒自动再试，直到它答完或这一轮被取消…）\n" % _rw)
+                self.send_chunk(sid, "\n\n（等豆包回话超时了，豆包可能还在跑上一个任务；先不放弃，每隔 %d 秒自动再看一次，直到它答完或这一轮被取消…）\n" % _rw)
             _t_end = time.time() + _rw
             while time.time() < _t_end and not sess["cancelled"].is_set():
                 time.sleep(0.5)
@@ -3179,7 +3212,8 @@ class AcpServer:
                 ok, answer, err = run_dbask_stream(
                     question, new_task=False, want_model=want_model, want_effort=want_effort,
                     on_event=on_event, cancel_flag=sess["cancelled"],
-                    chat_id=sess.get("chat_id") or pin_chat, win_key=sid)
+                    chat_id=sess.get("chat_id") or pin_chat, win_key=sid,
+                    attach_only=_attach)
             except Exception as _e:
                 err = repr(_e)
         # 用户在桌面版换过模型（超过 10 秒）→ 不强制切回，改为读真实值回推给 Orca
