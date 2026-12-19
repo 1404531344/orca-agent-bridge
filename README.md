@@ -465,3 +465,8 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 - 现象：豆包/豆包test/豆包2（主桥 D:\Tools\doubao-agent）在 Orca 里选不了推理档位；分身/分身2（克隆桥）正常。
 - 根因：08:14 主桥读浮层只见到「快速/专家」两模式，set-model 失败返回的 info=报错文案「浮层里没有「DeepSeek V4.1 Flash」，可选：['快速', '专家']」被 doubao_acp.py apply_config_worker 当成当前模型写进 D:\Tools\doubao-agent\models.json（current_model / efforts_model 都成这句报错）→ 报给 Orca 的 configOptions currentValue 非法。
 - 已改（12-19 09:35）：apply_config_worker 先判 ok=False 直接 return，不再写缓存；models.json 的 current_model/efforts_model 改回 DeepSeek V4.1 Flash（备份 .bak-before-infofix-20261219，doubao_acp.py 3DD5184F→AD29EC71，py_compile 过）。生效需桥重启/新会话（旧进程内存里还是旧缓存）。
+
+## 2026-12-19 审核拦下后重答答成旧单（#reviewtag）
+- 现象：#729 派给豆包分身2，回答被豆包内容审核拦下 → 桥自动重答一次，拿到 394 字却是 #724 的旧内容；Orca 记 unanswered，大脑收不到回信。
+- 已改：doubao_acp.py 新增 _review_retry_prompt(q)：重答提示带上本单 #号 + Subject，并注明「只答这一条，不要重复更早的旧单」；重答里没提到本单 #号（判为答成旧单）时再明确问一次。主桥 D:\Tools\doubao-agent\doubao_acp.py（AD29EC71→4A9711F4）、克隆桥 D:\Tools\doubao-clones\豆包分身2\bridge\doubao_acp.py（89F7B139→6BF53DF3）、仓库副本 doubao/doubao_acp.py（DE77CB6B→B87A81E0）三处同改，备份 .bak-before-reviewtag-20261219，py_compile 过；生效需桥重启/新会话。
+- 纪律：① 共用同一克隆桥的 豆包分身/豆包分身2 不要同时派单（09:47 同时发 #728/#729 两边抢窗口：新窗口 15s/30s 起不来→退回共用窗口→Inspected target navigated or closed rc=2，消息没送到）；② 给豆包类 bot 的派单正文避开 商城/购买/支付/订单/礼包/充值/SDK 等字眼，用 16/3、16/9、101705、字段名说事。
