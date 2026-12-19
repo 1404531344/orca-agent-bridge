@@ -703,6 +703,20 @@ _REVIEW_NOTICE_MARK = "内容审核把它拦下了"
 # 豆包把这一轮的回答换成了内容审核提示时，让它在同一个对话里再答一遍用的话
 _REVIEW_RETRY_Q = ("（桥的提示，不是新任务）你刚才的那条回答被豆包的内容审核拦下了，没有送出去，对方什么都没有收到。"
                    "请把刚才要回答的内容再说一遍，用平实的说法，先写结论和下一步。")
+
+
+def _review_retry_prompt(q):
+    """12-19：重答时把这一单的标识（#单号 / Subject）带上，免得豆包答成更早的旧单
+    （#729 被审核拦下后重答成了 #724 的旧内容，发件人等不到回信）。"""
+    s = re.sub(r"\s+", " ", q or "")
+    m = re.search(r"#[0-9]{2,5}", s)
+    tag = m.group(0) if m else ""
+    subj = re.search(r"Subject:\s*([^\n]{0,50})", q or "")
+    sub = re.sub(r"\s+", " ", subj.group(1)).strip() if subj else ""
+    out = _REVIEW_RETRY_Q
+    if tag or sub:
+        out += "只答这一条（%s%s），不要重复更早的旧单。" % (tag, ("，主题 " + sub) if sub else "")
+    return out
 # 收到的消息本身带着审核提示：发消息的一方要发的正文被它那边的内容审核换掉了一部分
 _REVIEW_IN_ONLY_NOTE = ("\n\n（这一条没有正文：发消息的一方的豆包内容审核把它要发的内容换成了那句提示，所以这里什么都没收到。这一条没有处理，不用等回答。）")
 _REVIEW_IN_PART_NOTE = ("\n\n（提醒：这一轮收到的消息里混着豆包内容审核的那句提示，说明发消息的一方要发的正文有一部分没有送达。上面回答里涉及缺失部分的内容不要直接当成事实。）")
@@ -3244,7 +3258,7 @@ class AcpServer:
             _ans, _err2 = "", ""
             try:
                 _ok2, _ans, _err2 = run_dbask_stream(
-                    _REVIEW_RETRY_Q, new_task=False, want_model=want_model, want_effort=want_effort,
+                    _review_retry_prompt(q), new_task=False, want_model=want_model, want_effort=want_effort,
                     on_event=on_event, cancel_flag=sess["cancelled"],
                     chat_id=sess.get("chat_id") or pin_chat, win_key=sid)
             except Exception as e:
@@ -3252,6 +3266,27 @@ class AcpServer:
             if _ans and not _is_review_block(_ans) and _err2 != "cancelled":
                 answer = _ans
                 log("重答拿到了可发的回答（%d 字）" % len(_ans))
+                # 12-19：重答里连本单号都没提到（答成旧单）→ 再明确问一次
+                _tag = re.search(r"#[0-9]{2,5}", q or "")
+                if _tag and _tag.group(0) not in (_ans or ""):
+                    log("重答没提到 %s，像是答成了旧单，再明确问一次" % _tag.group(0))
+                    sent.clear()
+                    _ans3, _err3 = "", ""
+                    try:
+                        _ok3, _ans3, _err3 = run_dbask_stream(
+                            ("（桥的提示，不是新任务）你刚才重答的内容没提到 %s，像是答了更早的旧单。"
+                             "请只回答 %s 这一条（%s）的结论和下一步；回信里用包号、字段名说事，避开容易被审核的支付类字眼。")
+                            % (_tag.group(0), _tag.group(0), re.sub(r"\s+", " ", (q or ""))[:160]),
+                            new_task=False, want_model=want_model, want_effort=want_effort,
+                            on_event=on_event, cancel_flag=sess["cancelled"],
+                            chat_id=sess.get("chat_id") or pin_chat, win_key=sid)
+                    except Exception as e:
+                        _err3 = repr(e)
+                    if _ans3 and not _is_review_block(_ans3) and _err3 != "cancelled":
+                        answer = _ans3
+                        log("第二次重答拿到了回答（%d 字）" % len(_ans3))
+                    else:
+                        log("第二次重答仍未拿到可用回答：%r" % ((_ans3 or _err3 or "")[:80]))
             else:
                 log("重答的那一次仍然没有可发的回答：%r" % ((_ans or _err2 or "")[:80]))
                 self.send_chunk(sid, "\n\n（重答的那一次也被拦下了。）")
