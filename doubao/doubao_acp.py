@@ -3258,7 +3258,7 @@ class AcpServer:
             _ans, _err2 = "", ""
             try:
                 _ok2, _ans, _err2 = run_dbask_stream(
-                    _review_retry_prompt(q), new_task=False, want_model=want_model, want_effort=want_effort,
+                    _review_retry_prompt(question), new_task=False, want_model=want_model, want_effort=want_effort,
                     on_event=on_event, cancel_flag=sess["cancelled"],
                     chat_id=sess.get("chat_id") or pin_chat, win_key=sid)
             except Exception as e:
@@ -3267,7 +3267,7 @@ class AcpServer:
                 answer = _ans
                 log("重答拿到了可发的回答（%d 字）" % len(_ans))
                 # 12-19：重答里连本单号都没提到（答成旧单）→ 再明确问一次
-                _tag = re.search(r"#[0-9]{2,5}", q or "")
+                _tag = re.search(r"#[0-9]{2,5}", question or "")
                 if _tag and _tag.group(0) not in (_ans or ""):
                     log("重答没提到 %s，像是答成了旧单，再明确问一次" % _tag.group(0))
                     sent.clear()
@@ -3276,7 +3276,7 @@ class AcpServer:
                         _ok3, _ans3, _err3 = run_dbask_stream(
                             ("（桥的提示，不是新任务）你刚才重答的内容没提到 %s，像是答了更早的旧单。"
                              "请只回答 %s 这一条（%s）的结论和下一步；回信里用包号、字段名说事，避开容易被审核的支付类字眼。")
-                            % (_tag.group(0), _tag.group(0), re.sub(r"\s+", " ", (q or ""))[:160]),
+                            % (_tag.group(0), _tag.group(0), re.sub(r"\s+", " ", (question or ""))[:160]),
                             new_task=False, want_model=want_model, want_effort=want_effort,
                             on_event=on_event, cancel_flag=sess["cancelled"],
                             chat_id=sess.get("chat_id") or pin_chat, win_key=sid)
@@ -3290,6 +3290,8 @@ class AcpServer:
             else:
                 log("重答的那一次仍然没有可发的回答：%r" % ((_ans or _err2 or "")[:80]))
                 self.send_chunk(sid, "\n\n（重答的那一次也被拦下了。）")
+        # 12-19：这个旗标只在本轮有效；以前设了 True 从不清，同会话下一次再被审核拦就不重答了
+        sess.pop("_review_retry_done", None)
         if err == "cancelled":
             if sess.pop("_break_hit", False):
                 self.send_chunk(sid, "\n\n（这一轮被【打断】消息中止，没有做完；打断的内容马上到，按它处理后再决定这轮的活怎么接着做）")
