@@ -470,3 +470,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 - 现象：#729 派给豆包分身2，回答被豆包内容审核拦下 → 桥自动重答一次，拿到 394 字却是 #724 的旧内容；Orca 记 unanswered，大脑收不到回信。
 - 已改：doubao_acp.py 新增 _review_retry_prompt(q)：重答提示带上本单 #号 + Subject，并注明「只答这一条，不要重复更早的旧单」；重答里没提到本单 #号（判为答成旧单）时再明确问一次。主桥 D:\Tools\doubao-agent\doubao_acp.py（AD29EC71→4A9711F4）、克隆桥 D:\Tools\doubao-clones\豆包分身2\bridge\doubao_acp.py（89F7B139→6BF53DF3）、仓库副本 doubao/doubao_acp.py（DE77CB6B→B87A81E0）三处同改，备份 .bak-before-reviewtag-20261219，py_compile 过；生效需桥重启/新会话。
 - 纪律：① 共用同一克隆桥的 豆包分身/豆包分身2 不要同时派单（09:47 同时发 #728/#729 两边抢窗口：新窗口 15s/30s 起不来→退回共用窗口→Inspected target navigated or closed rc=2，消息没送到）；② 给豆包类 bot 的派单正文避开 商城/购买/支付/订单/礼包/充值/SDK 等字眼，用 16/3、16/9、101705、字段名说事。
+## 2026-12-19 重答补丁两处修正（#retryflag）
+- _review_retry_done 旗标只设 True 从不清 → 同会话第一次被审核拦并重答过后，之后每次再被拦都直接跳过重答；改为每轮结束 pop 掉。
+- 重答提示里误用未定义变量 q（应为函数形参 question）→ 10:11 一次重答报 NameError；已改。
+- 主桥 doubao_acp.py→D43CB46E、克隆桥→FC86FB38、仓库副本→143F5956，均 py_compile 过，备份 .bak-before-retryflag-20261219；克隆桥进程 31292/8492 已杀由 Orca 重起（28884 已用新码）。
