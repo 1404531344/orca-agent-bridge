@@ -11,6 +11,7 @@
   python dbask.py "问题" --no-continue          # 停了也不补
   python dbask.py "问题" --timeout 300 --max-continue 5 --idle 25
   python dbask.py "问题" --new                  # 先开新工作任务（任务模式，能读写文件）
+  python dbask.py "问题" --attach-only          # 只等这条会话里已经在跑的回答（超时重试专用，不发送）
 
 退出码：0 有答案；2 环境/连接问题；3 没等到答案；4 输入框有别人的草稿；6 额度用尽（豆包回了「积分已用完」）
 """
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
@@ -1376,7 +1378,12 @@ def wait_answer(cdp: Cdp, before: str, timeout: int, idle: int, watch_quiet: boo
             _hb_next = time.time() + 30.0
             log("等待回答中：已等 %.0fs，当前 %d 字" % (time.time() - t0, len(last or "")))
         _ft = float(os.environ.get("DOUBAO_FIRST_TOKEN_TIMEOUT", "1800"))
-        if not (last or "").strip() and time.time() - t0 >= _ft and not cdp.busy():
+        # 12-17：页面那行「已处理 X 分 Y 秒」计时器还在走（last_change 一直在刷新）= 豆包确实
+        # 在干活（长任务正文可能几十分钟 0 字），不算「无响应」；计时器也不动满 _ft 才放弃。
+        # #413 真机回归跑了 80 分钟、页面 0 字，旧逻辑 30 分钟就退出 → 上层重试把同一条派单
+        # 原文又点了两遍，机器人收了三遍、回了两遍「重复派单，同前」。
+        if (not (last or "").strip() and time.time() - t0 >= _ft and not cdp.busy()
+                and time.time() - last_change >= _ft):
             # 9012 场景：额度/限流/页面阻塞时对方一个字都不出，只靠总超时会空等一小时。
             # 首字超过阈值就按「无响应」结束，让上层看到原因而不是一直转。
             log("已等 %.0fs 仍 0 字，按无响应结束（可能额度/限流）" % (time.time() - t0))
@@ -1934,6 +1941,89 @@ def with_lock(fn):
     return wrapper
 
 
+def _prompt_hash(q: str) -> str:
+    """同一条问题的指纹：忽略空白差异，超时重试时原文哪怕多/少个换行也认得出是同一条。"""
+    return hashlib.sha1(re.sub(r"\s+", "", q or "").encode("utf-8")).hexdigest()
+
+
+def _read_sent_state(path: str) -> dict:
+    try:
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as fh:
+                d = json.load(fh)
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    return {}
+
+
+def _mark_sent_answered(ghash: str) -> None:
+    """这条问题已经拿到答案了：标上已回，之后同样的原文再发就是新的一轮。"""
+    try:
+        p = _side_file("dbask-sent.json")
+        d = _read_sent_state(p)
+        if d.get("hash") == ghash:
+            d["answered"] = True
+            with open(p, "w", encoding="utf-8") as fh:
+                json.dump(d, fh, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _wait_once_finish(cdp, args, q, expect_chat, before, before_count, tag="attach") -> int:
+    """只等答案、不重发：等这条会话里「最后一个用户气泡之后」的回复，答完照常交回。
+
+    给 --attach-only 和「同一条原文已发过、还没拿到答案」的保护共用（12-17）：
+    超时重试只许接着等，绝不再点一次发送 —— 再点一次，豆包会把同一条派单收好几遍、回好几遍。
+    返回 dbask 的退出码：0=拿到答案，3=这一轮没等到。
+    """
+    def on_progress(rnd, text):
+        emit({"type": "progress", "round": rnd, "text": text})
+
+    r = wait_answer(cdp, before, args.timeout, args.idle, before_count=before_count,
+                    rnd=0, on_progress=on_progress, expect_chat=expect_chat)
+    emit({"type": "round_end", "round": 0, "text": r["text"], "chars": r["chars"],
+          "seconds": r["seconds"], "stopped": r["stopped"]})
+    log("%s 第 1 轮：%d 字 / %.0fs / %s" % (
+        tag, r["chars"], r["seconds"], "已停" if r["stopped"] else "等待超时"))
+    final = r["text"] or ""
+    _fvs, _imgs = [], []
+    try:
+        _fvs = cdp.answer_files()
+        for _fv in _fvs:
+            emit({"type": "file", "url": _fv.get("url") or "",
+                  "name": _fv.get("name") or ""})
+        _imgs = cdp.answer_images()
+        for _im in _imgs:
+            emit({"type": "image", "data": _im.get("data") or "",
+                  "src": _im.get("src") or "", "w": _im.get("w") or 0,
+                  "h": _im.get("h") or 0})
+    except Exception as _ie:
+        log("发图事件失败：%r" % (_ie,))
+    if not (final or "").strip() and (_imgs or _fvs):
+        final = "（%s）" % ("图片 %d 张" % len(_imgs) if _imgs else "附件 %d 个" % len(_fvs))
+        log("文字为空但有 %d 个图片/附件，按有答案处理" % (len(_imgs) + len(_fvs)))
+    if (final or "").strip():
+        _mark_sent_answered(_prompt_hash(q))
+    emit({"type": "final", "ok": bool((final or "").strip()), "question": q,
+          "answer": final, "chars": len(final or ""), "continued": 0,
+          "bubble": norm(cdp.last_bubble())[:120]})
+    if args.json:
+        print(json.dumps({
+            "ok": bool((final or "").strip()),
+            "question": q,
+            "answer": final,
+            "chars": len(final or ""),
+            "continued": 0,
+            "bubble": norm(cdp.last_bubble())[:120],
+        }, ensure_ascii=False))
+    elif not STREAM:
+        print("\n===== 豆包回复（%d 字，补了 0 次） =====" % len(final or ""))
+        print(final)
+    return 0 if (final or "").strip() else 3
+
+
 @with_lock
 def _ask(args) -> int:
     cdp = Cdp()
@@ -1975,6 +2065,20 @@ def _ask(args) -> int:
         os.remove(_stop_flag())
     except OSError:
         pass
+
+    # 12-17：--attach-only —— 只等这条会话里已经在跑的回答，不上屏也不发送。
+    # 豆包长任务期间页面一直 0 字，dbask 到首字超时先退出；上层超时重试必须走这里接着等，
+    # 不能再把同一条原文点一遍（点了就是「重复派单」：#413 被点了 3 遍、回了 2 遍「同前」）。
+    if getattr(args, "attach_only", False):
+        expect_chat = want_chat or chat_now(cdp) or ""
+        for _t in restore_doubao_window(_own_hwnd(cdp), tid=cdp.tid if cdp.key else ""):
+            log("窗口原先最小化，已还原：%s" % _t)
+            time.sleep(1.5)
+        before = cdp.last_answer()
+        before_count = cdp.answer_count()
+        log("attach：不重发，只等这条对话的答案（会话=%s，当前 %d 字，已有回复 %d 条）"
+            % (expect_chat or "?", len(before or ""), before_count))
+        return _wait_once_finish(cdp, args, q, expect_chat, before, before_count, tag="attach")
 
     # 有人在输入框里打草稿时不要直接覆盖：先备份，再确认这 0.6 秒没人接着敲
     draft = cdp.draft()
@@ -2051,6 +2155,19 @@ def _ask(args) -> int:
                   "chars": 0, "continued": 0, "error": "chat-switch-failed"})
             return 5
 
+    # 12-17：重复发送保护。同一条原文已经发进这条会话、还没拿到答案（上一次等首字超时先
+    # 退出了，比如 #413 真机回归跑了 80 分钟才出字），上层超时重试又拿同样的原文来发 ——
+    # 这里认出来：不重发，只接着等答案（豆包窗口里那条回答还在跑）。
+    _ghash = _prompt_hash(q)
+    _g = _read_sent_state(_side_file("dbask-sent.json"))
+    _gttl = float(os.environ.get("DOUBAO_DUP_GUARD_TTL", "21600"))
+    if (_g.get("hash") == _ghash and not _g.get("answered")
+            and (not _g.get("chat") or not expect_chat or _g.get("chat") == expect_chat)
+            and time.time() - float(_g.get("ts") or 0) < _gttl):
+        log("同一条问题 %.0f 秒前已发进会话 %s、还没收到答案：不重发，只接着等（防重复派单）"
+            % (time.time() - float(_g.get("ts") or 0), _g.get("chat") or expect_chat or "?"))
+        return _wait_once_finish(cdp, args, q, expect_chat,
+                                 cdp.last_answer(), cdp.answer_count(), tag="dup-guard")
     before = cdp.last_answer()
     before_count = cdp.answer_count()
     st = cdp.send(q)
@@ -2148,6 +2265,14 @@ def _ask(args) -> int:
     if not expect_chat:
         expect_chat = _after_chat
 
+    # 12-17：记下「这条原文已发进这条会话、还没拿到答案」，给重复发送保护用。
+    try:
+        with open(_side_file("dbask-sent.json"), "w", encoding="utf-8") as _gf:
+            json.dump({"hash": _ghash, "ts": time.time(), "chat": expect_chat or "",
+                       "answered": False}, _gf, ensure_ascii=False)
+    except Exception as _ge:
+        log("写发送记录失败：%r" % (_ge,))
+
     def on_progress(rnd, text):
         emit({"type": "progress", "round": rnd, "text": text})
 
@@ -2237,6 +2362,8 @@ def _ask(args) -> int:
     elif not STREAM:
         print("\n===== 豆包回复（%d 字，补了 %d 次） =====" % (len(final or ""), rounds))
         print(final)
+    if (final or "").strip():
+        _mark_sent_answered(_ghash)
     return 0 if (final or "").strip() else 3
 
 
@@ -2255,6 +2382,8 @@ def main() -> int:
     p.add_argument("--stop", action="store_true", help="让豆包停下正在进行的生成")
     p.add_argument("--json", action="store_true", help="机器可读输出")
     p.add_argument("--new", action="store_true", help="先开新工作任务（任务模式，能读写文件）")
+    p.add_argument("--attach-only", dest="attach_only", action="store_true",
+                   help="只等这条会话里已经在跑的回答，不发送（超时重试专用，防重复派单）")
     p.add_argument("--no-continue", dest="continue_", action="store_false", help="停下也不补继续")
     p.add_argument("--max-continue", type=int, default=3)
     p.add_argument("--timeout", type=int, default=240, help="每轮等待上限（秒）")

@@ -523,7 +523,24 @@ if ($orca) {
             }
             $dNums = ($dispRows | ForEach-Object { $_.num }) -join ','
             # 12-17 #342：负责人 15 分钟内在 Orca 有动静（updatedAt）→ 算「已落地」，不再当没落地叫。
+            # 12-19 09:17：收严——光有动静不够（回一句废话也算落地，09:07 #724 就这样被误判）；
+            # 还要 sent-by-bot.jsonl 里 8 分钟内有该 bot 带证据的回信（reports\ 路径 / 提案-编号 / md5）。
             $ownerPat2 = @{ '豆包test' = '^豆包test$'; '豆包分身2' = '^豆包分身2$'; '豆包分身' = '^豆包分身$'; 'workBuddy' = '监工|workBuddy'; '千问' = '千问' }
+            $evidByTitle = @{}
+            try {
+                $sbP = 'D:\Tools\doubao-agent\sent-by-bot.jsonl'
+                if (Test-Path -LiteralPath $sbP) {
+                    $nowS = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+                    foreach ($ln in (Get-Content -LiteralPath $sbP -Tail 60 -Encoding UTF8)) {
+                        if (-not $ln.Trim()) { continue }
+                        try { $o = $ln | ConvertFrom-Json } catch { continue }
+                        $fr = [string]$o.from
+                        if (-not $fr) { continue }
+                        if (($nowS - [double]$o.t) -gt 480) { continue }
+                        if ([string]$o.text -match '(reports\\|提案-\d|md5\s*[0-9A-Fa-f]{6})') { $evidByTitle[$fr] = $true }
+                    }
+                }
+            } catch { }
             $landed = @{}
             foreach ($dr in $dispRows) {
                 $ownTxt = [string]$dr.owner
@@ -536,7 +553,7 @@ if ($orca) {
                     $og = @($all | Where-Object { $_.title -eq $t })
                     if ($og.Count -eq 0) { continue }
                     $oMax = [int64](($og | Measure-Object updatedAt -Maximum).Maximum)
-                    if ((($nowMs - $oMax) / 60000) -lt 15) { $landed[$dr.num] = $t }
+                    if ((($nowMs - $oMax) / 60000) -lt 8 -and $evidByTitle.ContainsKey($t)) { $landed[$dr.num] = $t }
                 }
             }
             $dispActive = @($dispRows | Where-Object { -not $landed.ContainsKey($_.num) })
@@ -565,8 +582,25 @@ if ($orca) {
             $la2 = $null
             if ($pb[$key2]) { try { $la2 = [datetime]$pb[$key2] } catch { } }
             $cool2 = (-not $la2) -or (((Get-Date) - $la2).TotalMinutes -ge 30)
-            $need2 = (($dispActive.Count -gt 0) -and ((($busyW -eq 0) -or ($prodAge -gt 15))) -and $dAge -gt 15 -and $cool2)
-            $why2 = if ($dispActive.Count -eq 0) { '已落地' } elseif ($busyW -eq 0) { '在场0' } elseif ($prodAge -gt 15) { ('在场{0}但无产出{1}m' -f $busyW, $prodAge) } else { ('在场{0}有产出{1}m' -f $busyW, $prodAge) }
+            # 12-17 #401：锁在谁手里=谁在干活（抓包/改码长任务不落 reports 产出，不误叫）
+            $lockBusy = $false
+            $lockHolders = @()
+            try {
+                $lkPath = 'D:\Tools\orca-env\.locks.json'
+                if (Test-Path -LiteralPath $lkPath) {
+                    $lk = Get-Content -LiteralPath $lkPath -Raw | ConvertFrom-Json
+                    $epochNow = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+                    foreach ($pn in @('device', 'server')) {
+                        $lo = $lk.$pn
+                        if ($lo -and $lo.until -and ([double]$lo.until -gt $epochNow)) {
+                            $lockBusy = $true
+                            if ($lo.owner) { $lockHolders += [string]$lo.owner }
+                        }
+                    }
+                }
+            } catch { }
+            $need2 = (($dispActive.Count -gt 0) -and (-not $lockBusy) -and ((($busyW -eq 0) -or ($prodAge -gt 15))) -and $dAge -gt 8 -and $cool2)
+            $why2 = if ($dispActive.Count -eq 0) { '已落地' } elseif ($lockBusy) { ('持锁干活({0})' -f ($lockHolders -join '+')) } elseif ($busyW -eq 0) { '在场0' } elseif ($prodAge -gt 15) { ('在场{0}但无产出{1}m' -f $busyW, $prodAge) } else { ('在场{0}有产出{1}m' -f $busyW, $prodAge) }
             $perbotLog += ('派单闭环 已派#{0} log{1}m {2} -> {3}' -f $dNums, $dAge, $why2, $(if ($need2 -and -not $blockActive) { '叫大脑' } elseif ($need2) { 'BLOCKED 标记在位，不叫' } else { '不叫' }))
             if ($need2 -and $blockActive) { L ('  ' + $blockNote) }
             if ($need2 -and -not $DryRun -and -not $blockActive) {
@@ -585,18 +619,33 @@ if ($orca) {
             # 去重：同一单同一 bot 10 分钟内只叫一次（pb 里键 直呼#<单>@<bot>）；paused 的 bot 永不叫。
             $dwPlan = @(Get-DirectWakePlan -Rows $dispActive -Agents $all -State $pb -Now (Get-Date) `
                     -PausedTitles @($pausedBots | ForEach-Object { $_.title }))
+            # 12-17 #401：同一 bot 本轮只直呼一条（多单合并成一串单号），按 bot 30 分钟冷却；旧版每单一条、10 分钟冷却，一次能刷 8 条
+            $dwNumsByTitle = @{}
+            foreach ($pd in $dwPlan) {
+                if ($pd.why -eq 'wake') {
+                    if (-not $dwNumsByTitle.ContainsKey($pd.title)) { $dwNumsByTitle[$pd.title] = @() }
+                    if ($dwNumsByTitle[$pd.title] -notcontains [string]$pd.num) { $dwNumsByTitle[$pd.title] += [string]$pd.num }
+                }
+            }
+            $dwSentTitles = @{}
             foreach ($pd in $dwPlan) {
                 if ($pd.why -ne 'wake') { $perbotLog += ('直呼#{0}@{1}={2}' -f $pd.num, $pd.title, $pd.why); continue }
                 $pdMark = $blockOwnedBy[$pd.title]
                 # 12-13 #217：只有「该 bot 自己的标记在位」才不叫；别人的标记不再替它静音。
                 if (-not $need2) { $perbotLog += ('直呼#{0}@{1}=不叫(未达阈值或BLOCKED标记在位)' -f $pd.num, $pd.title); continue }
                 if ($pdMark) { $perbotLog += ('直呼#{0}@{1}=不叫(本bot自身BLOCKED标记: {2})' -f $pd.num, $pd.title, $pdMark); continue }
+                if ($dwSentTitles.ContainsKey($pd.title)) { $perbotLog += ('直呼#{0}@{1}=合并入本轮已发' -f $pd.num, $pd.title); continue }
+                $keyBot = '直呼@' + $pd.title
+                $laBot = $null
+                if ($pb[$keyBot]) { try { $laBot = [datetime]$pb[$keyBot] } catch { } }
+                if ($laBot -and ((Get-Date) - $laBot).TotalMinutes -lt 30) { $perbotLog += ('直呼#{0}@{1}=bot冷却' -f $pd.num, $pd.title); continue }
                 if ($DryRun) { $perbotLog += ('直呼#{0}@{1}=DRY' -f $pd.num, $pd.title); continue }
-                $w3 = ('看门狗：队列把你标为已派（#{0}），但最近一条派单记录已 {1} 分钟没更新、执行位也没有新产出（最近产出 {2} 分钟前）——这条派单可能没落到你这边。收到就按单开工；若你压根没收到这条单，回一条给大脑说明。' -f $pd.num, [int]$dAge, [int]$prodAge)
+                $numTxt = ($dwNumsByTitle[$pd.title] -join ',')
+                $w3 = ('看门狗：队列把你标为已派（#{0}），但最近一条派单记录已 {1} 分钟没更新、执行位也没有新产出（最近产出 {2} 分钟前）——这条派单可能没落到你这边。收到就按单开工；若你压根没收到这条单，回一条给大脑说明。' -f $numTxt, [int]$dAge, [int]$prodAge)
                 $r3 = & $orca agent send $pd.sid $w3 --json 2>&1
                 $ok3 = ($r3 | Out-String) -match '"ok"\s*:\s*true'
-                L ('  DIRECT ALERT #{0} owner={1} log{2}m -> wake {3} {4}' -f $pd.num, $pd.title, $dAge, $pd.sid.Substring(0, 8), $(if ($ok3) { 'ok' } else { 'failed' }))
-                if ($ok3) { $pb[$pd.key] = (Get-Date).ToString('s'); $pbSave = $true }
+                L ('  DIRECT ALERT #{0} owner={1} log{2}m -> wake {3} {4}' -f $numTxt, $pd.title, $dAge, $pd.sid.Substring(0, 8), $(if ($ok3) { 'ok' } else { 'failed' }))
+                if ($ok3) { $pb[$pd.key] = (Get-Date).ToString('s'); $pb[$keyBot] = (Get-Date).ToString('s'); $pbSave = $true; $dwSentTitles[$pd.title] = $true }
             }
         }
         if ($pbSave) { $pb | ConvertTo-Json | Set-Content -LiteralPath $pbPath -Encoding utf8 }
