@@ -283,6 +283,11 @@ def test_sender():
         ok = bool(ran) and first_text(0).startswith("（来自：豆包分身｜回信")
         bad += 0 if ok else 1
         print(("  PASS  " if ok else "  FAIL  ") + "机器人来信：回答的第一段写明来自谁" + ("" if ok else "  实际 %r" % (first_text(0) if sent else None)))
+        ok = not any("已收到，正在处理" in t for t in
+                     [o["params"]["update"]["content"]["text"] for o in sent
+                      if o.get("method") == "session/update" and "content" in o["params"]["update"]])
+        bad += 0 if ok else 1
+        print(("  PASS  " if ok else "  FAIL  ") + "机器人来信：不补「已收到」占位（免得污染回信）")
         srv.handle({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {
             "sessionId": sid, "prompt": [{"type": "text", "text": "把 #12 做完"}]}})
         time.sleep(0.5)
@@ -293,6 +298,15 @@ def test_sender():
         ok = any(t.startswith("（来自：你）") for t in texts) and len(ran) == 2
         bad += 0 if ok else 1
         print(("  PASS  " if ok else "  FAIL  ") + "主人来信：写明「来自：你」" + ("" if ok else "  实际 %r" % texts[-3:]))
+        ok = any(t == acp._ACK_NOTE for t in texts)
+        bad += 0 if ok else 1
+        print(("  PASS  " if ok else "  FAIL  ") + "主人来信：先回「已收到，正在处理…」占位" + ("" if ok else "  实际 %r" % texts[-4:]))
+        ok = (acp._should_ack("user", "", "把 #12 做完")
+              and not acp._should_ack("user", "豆包分身", "把 #12 做完")
+              and not acp._should_ack("tidy", "", "Tidy-up: tidy your memory")
+              and not acp._should_ack("user", "", "──── From: X ────\nSubject: 测试\n正文"))
+        bad += 0 if ok else 1
+        print(("  PASS  " if ok else "  FAIL  ") + "占位只发给主人直发的消息")
 
         def live_texts():
             return [o["params"]["update"]["content"]["text"] for o in sent

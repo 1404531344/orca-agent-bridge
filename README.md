@@ -155,6 +155,14 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 <details>
 <summary>点开看：这一天一共改了什么</summary>
 
+#### 主人直发消息先回「已收到，正在处理…」占位
+
+- 现象：从 Orca 发消息，桥 1–5 秒就能写进豆包并点发送；但豆包调工具时页面正文会长时间 0 字，`dbask` 只能每 30 秒记一行「等待回答中」，Orca 聊天里长时间不出正文，实测单轮 2–8 分钟，体感像卡住。
+- 已改（`doubao/doubao_acp.py`）：真人在 Orca 窗口直接打字发来的 `user` 消息，在抬头「（来自：你）」后立刻发一行「已收到，正在处理…」占位，豆包正文出来后继续流式输出；机器人邮件、群消息、整理记忆不加，避免污染机器人之间的回信。判定用纯函数 `_should_ack()`。
+- 测试：`doubao/tests/test_urgent.py` 加断言——主人直发有占位、机器人来信没有；`python tools/run_tests.py` 离线回归全过。
+- 改后指纹：`doubao/doubao_acp.py` 993BE72476B34EC021E68E6FFD808BB5（3518 行）。
+- 生效需桥重启/新会话（运行中的桥进程还是旧代码）；`python tools/deploy_doubao.py` 会把仓库这份同步到主豆包与分身并留备份。
+
 #### Orca 桥接窗口复用与 clone3 路由撤回（#winreuse）
 
 - 主人口径：主豆包应用（9222）承载 豆包/豆包test/豆包2；豆包分身应用（9228）承载 豆包分身/豆包分身2；豆包分身3（clone3，9229）没有创建机器人，不再使用。
@@ -384,7 +392,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 - 清理：`python tools/clean_workspace.py`（加 `--dry-run` 只看不做）。把编队脚本目录里一小时前的临时文件打进 `D:\Tools\_archive\` 的压缩包后删除，各目录的备份每个文件只留最近两份。不动机器人目录。
 - 测试：`doubao/tests/test_urgent.py` 现在把「读模型清单」也换成了假的，不会碰真实的豆包窗口。
 - 这两处的位置（主豆包、分身的目录和端口）写在 `deploy_doubao.py` 开头的 `INSTANCES` 里，新增分身时加一条。
-- 回答上方显示「来自谁」：豆包、千问、WorkBuddy 的桥都会在每条回答最前面写一行。机器人邮件写成「（来自：某某｜回信 #任务号「标题」｜说：开头一句话）」，机器人直接发的消息写成「（来自：某某｜说：开头一句话）」，主人自己打字的写成「（来自：你）」。发件人的名字靠 `python tools/orca_senders.py` 生成的对照表（`D:\Tools\doubao-agent\senders.json`）。**12-15 起自动**：桥收到查不到的会话编号时会自己调 `orca_senders.refresh()` 向 Orca 现要一份并写回（同进程 30 秒内最多一次），新建、删除、改名机器人后不用再手动重跑；手动跑 `python tools/orca_senders.py` 仍可用。没有桥的机器人（如 DeepSeek Harness）不会自动加抬头，回复时自己第一行写（主人打字的写「（来自：你）」，回别的机器人写「（来自：对方名｜说：…）」）。
+- 回答上方显示「来自谁」：豆包、千问、WorkBuddy 的桥都会在每条回答最前面写一行。机器人邮件写成「（来自：某某｜回信 #任务号「标题」｜说：开头一句话）」，机器人直接发的消息写成「（来自：某某｜说：开头一句话）」，主人自己打字的写成「（来自：你）」。发件人的名字靠 `python tools/orca_senders.py` 生成的对照表（`D:\Tools\doubao-agent\senders.json`）。**12-15 起自动**：桥收到查不到的会话编号时会自己调 `orca_senders.refresh()` 向 Orca 现要一份并写回（同进程 30 秒内最多一次），新建、删除、改名机器人后不用再手动重跑；手动跑 `python tools/orca_senders.py` 仍可用。没有桥的机器人（如 DeepSeek Harness）不会自动加抬头，回复时自己第一行写（主人打字的写「（来自：你）」，回别的机器人写「（来自：对方名｜说：…）」）。**12-21 起**：主人在 Orca 窗口直接打字的豆包消息，抬头后会先补一行「已收到，正在处理…」，豆包正文出来后再接着流式输出。
 - 机器人直接给别的机器人发消息（`orca agent send`，没有邮件头）时，要在正文第一行写「（来自：自己的名字）」，否则对方只能把它当成主人发来的。`orca_send.py` 的回退直发和 `queue_dispatch.py` 的 chat send 会自动记下发件人，不用手写。
 
 #### 12-12 改看门狗：桥进程 0 个不再整轮跳过

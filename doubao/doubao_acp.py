@@ -240,6 +240,7 @@ _QUEUE_NOTE = {
     "": "（这个会话的上一条还没结束，这条排队等待…）\n\n",
 }
 _QUEUE_NOTE["owner"] = "（这是主人直接发来的消息：已排在所有机器人邮件前面，当前这一轮结束后马上处理）\n\n"
+_ACK_NOTE = "已收到，正在处理…\n\n"
 _MERGE_NOTE = "（干活时又收到 %d 条消息，已并进这一轮一起处理，不用再排队；内容重复的只按一条处理。）\n\n"
 # 12-14：并进来的那几条已经从 Orca 的「已排队」里去掉了，聊天里就看不到它们原来写了什么。
 # 所以在回答里放一个折叠块：默认只显示一行标题，点开才看到每条的原文。
@@ -880,6 +881,15 @@ def _owner_typed(raw: str) -> bool:
     if "排队等待" in t:
         return False             # 桥自己发的排队提示被原样带了回来，不是主人说的话
     return True
+
+
+def _should_ack(kind: str, sent_by: str, raw: str) -> bool:
+    """要不要先回一句「已收到，正在处理…」占位。
+
+    只给真人直接在 Orca 里发的消息回；机器人邮件、群消息、整理记忆不加，
+    免得把占位文字写进机器人之间的回信。纯函数，有测试覆盖。
+    """
+    return kind == "user" and not sent_by and _owner_typed(raw)
 
 
 def _urgent_kind(raw: str) -> str:
@@ -2918,6 +2928,14 @@ class AcpServer:
             sess["_from_names"] = list(from_)      # 这一轮是哪些机器人发来的（内容审核拦截时要通知它们）
             if from_:
                 self.send_chunk(sid, _incoming_line(from_[0], q) + "\n")
+            if _should_ack(_kind, sent_by, _raw):
+                # 12-21：豆包跑工具时页面可能长时间 0 字，Orca 里只剩转圈，主人以为没反应。
+                # 先发一句占位，正文出来后再继续流式输出；只回主人直发的，不污染机器人邮件。
+                try:
+                    self.send_chunk(sid, _ACK_NOTE)
+                    log("已给主人发占位提示：已收到，正在处理…")
+                except Exception as e:
+                    log("占位提示没发出去（不影响这一轮）：%r" % (e,))
             if _merged_named and _MERGE_DETAILS:
                 try:
                     self.send_chunk(sid, _merge_details(_merged_named))
