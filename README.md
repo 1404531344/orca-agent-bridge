@@ -485,6 +485,6 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
   3. 自动清理无会话号且正文 0 字的空白残留页；
   4. `main()` 把 `--chat-id` 存入 `WANT_CHAT`；
   5. clone2 桥删掉 `_route_to_clone3_if_needed()` / `CLONE3_ROUTE`，分身/分身2 均走 clone2（9228）。
-- 实测（12-21 12:47–12:50）：分身2 24s、豆包test 30s、豆包2 34s、分身 25s 回执，均复用已有会话窗口、无新空白窗；9222 剩 豆包/豆包test/豆包2 各 1 窗 + 首页，9228 剩 分身/分身2 各 1 窗。
+- 实测（12-21 12:47–12:50）：分身2 24s、豆包test 30s、豆包2 34s 回执，均复用已有会话窗口、无新空白窗（分身 #984 长任务占用中，未重复压测）；9222 剩 豆包/豆包test/豆包2 各 1 窗 + 首页，9228 剩 分身/分身2 各 1 窗。
 - 改前指纹：doubao/dbask.py AD814674F22CEC8AAE61D6A3E341D102；doubao/doubao_acp.py 143F5956F712959BEF1AA231A53687E0；doubao/dbmodel.py 6A618FC56EADC766ADE226029DA459DA。
 - 改后指纹：doubao/dbask.py 096E03E30F43D5EFA26FFC9C745471FB；doubao/doubao_acp.py AD2AFD5C35359107A3B7D78FF9C79B51；doubao/dbmodel.py 378626CACB4B0A5055CFFC59A8F17146（均 py_compile rc=0）。
