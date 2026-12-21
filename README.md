@@ -150,6 +150,52 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 
 ## 更新记录
 
+### 2026-12-21
+
+<details>
+<summary>点开看：这一天一共改了什么</summary>
+
+#### Orca 桥接窗口复用与 clone3 路由撤回（#winreuse）
+
+- 主人口径：主豆包应用（9222）承载 豆包/豆包test/豆包2；豆包分身应用（9228）承载 豆包分身/豆包分身2；豆包分身3（clone3，9229）没有创建机器人，不再使用。
+- 根因：`dbask.own_window()` 每轮用 `Target.createTarget(url="doubao://doubao-chat/")` 新开专用窗，该 URL 在当前豆包桌面版永远空白（15+30 秒超时、刷新无效、残留关不掉的空白窗），导致窗口堆积、退回共用窗口、每轮白等约 45 秒。
+- 已改（`doubao/dbask.py`、`doubao/dbmodel.py`、`doubao/doubao_acp.py` 同步；本机 main/clone2 两份 dbask 只差默认端口 9222/9228）：
+  1. `own_window()` 新开窗改用 `chrome://doubao-chat/chat/<chat_id>`，超时 8+12 秒；
+  2. 开窗前先按 URL 中 chat_id 复用本会话已打开的窗口（不抢其它会话已登记 `window.name` 的窗口），命中即返回；
+  3. 自动清理无会话号且正文 0 字的空白残留页；
+  4. `main()` 把 `--chat-id` 存入 `WANT_CHAT`；
+  5. clone2 桥删掉 `_route_to_clone3_if_needed()` / `CLONE3_ROUTE`，分身/分身2 均走 clone2（9228）。
+- 实测（12-21 12:47–12:50）：分身2 24s、豆包test 30s、豆包2 34s 回执，均复用已有会话窗口、无新空白窗（分身 #984 长任务占用中，未重复压测）；9222 剩 豆包/豆包test/豆包2 各 1 窗 + 首页，9228 剩 分身/分身2 各 1 窗。
+- 改前指纹：doubao/dbask.py AD814674F22CEC8AAE61D6A3E341D102；doubao/doubao_acp.py 143F5956F712959BEF1AA231A53687E0；doubao/dbmodel.py 6A618FC56EADC766ADE226029DA459DA。
+- 改后指纹：doubao/dbask.py 096E03E30F43D5EFA26FFC9C745471FB；doubao/doubao_acp.py AD2AFD5C35359107A3B7D78FF9C79B51；doubao/dbmodel.py 378626CACB4B0A5055CFFC59A8F17146（均 py_compile rc=0）。
+
+</details>
+
+### 2026-12-19
+
+<details>
+<summary>点开看：这一天一共改了什么</summary>
+
+#### 豆包桥模型缓存被报错文案写坏（#infofix）
+
+- 现象：豆包/豆包test/豆包2（主桥 D:\Tools\doubao-agent）在 Orca 里选不了推理档位；分身/分身2（克隆桥）正常。
+- 根因：08:14 主桥读浮层只见到「快速/专家」两模式，set-model 失败返回的 info=报错文案「浮层里没有「DeepSeek V4.1 Flash」，可选：['快速', '专家']」被 doubao_acp.py apply_config_worker 当成当前模型写进 D:\Tools\doubao-agent\models.json（current_model / efforts_model 都成这句报错）→ 报给 Orca 的 configOptions currentValue 非法。
+- 已改（12-19 09:35）：apply_config_worker 先判 ok=False 直接 return，不再写缓存；models.json 的 current_model/efforts_model 改回 DeepSeek V4.1 Flash（备份 .bak-before-infofix-20261219，doubao_acp.py 3DD5184F→AD29EC71，py_compile 过）。生效需桥重启/新会话（旧进程内存里还是旧缓存）。
+
+#### 审核拦下后重答答成旧单（#reviewtag）
+
+- 现象：#729 派给豆包分身2，回答被豆包内容审核拦下 → 桥自动重答一次，拿到 394 字却是 #724 的旧内容；Orca 记 unanswered，大脑收不到回信。
+- 已改：doubao_acp.py 新增 _review_retry_prompt(q)：重答提示带上本单 #号 + Subject，并注明「只答这一条，不要重复更早的旧单」；重答里没提到本单 #号（判为答成旧单）时再明确问一次。主桥 D:\Tools\doubao-agent\doubao_acp.py（AD29EC71→4A9711F4）、克隆桥 D:\Tools\doubao-clones\豆包分身2\bridge\doubao_acp.py（89F7B139→6BF53DF3）、仓库副本 doubao/doubao_acp.py（DE77CB6B→B87A81E0）三处同改，备份 .bak-before-reviewtag-20261219，py_compile 过；生效需桥重启/新会话。
+- 纪律：① 共用同一克隆桥的 豆包分身/豆包分身2 不要同时派单（09:47 同时发 #728/#729 两边抢窗口：新窗口 15s/30s 起不来→退回共用窗口→Inspected target navigated or closed rc=2，消息没送到）；② 给豆包类 bot 的派单正文避开 商城/购买/支付/订单/礼包/充值/SDK 等字眼，用 16/3、16/9、101705、字段名说事。
+
+#### 重答补丁两处修正（#retryflag）
+
+- _review_retry_done 旗标只设 True 从不清 → 同会话第一次被审核拦并重答过后，之后每次再被拦都直接跳过重答；改为每轮结束 pop 掉。
+- 重答提示里误用未定义变量 q（应为函数形参 question）→ 10:11 一次重答报 NameError；已改。
+- 主桥 doubao_acp.py→D43CB46E、克隆桥→FC86FB38、仓库副本→143F5956，均 py_compile 过，备份 .bak-before-retryflag-20261219；克隆桥进程 31292/8492 已杀由 Orca 重起（28884 已用新码）。
+
+</details>
+
 ### 2026-12-17
 
 <details>
@@ -460,31 +506,3 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 新增踩坑记录：`PITFALLS.md` **第 33–60 条**。
 
 </details>
-
-## 2026-12-19 豆包桥模型缓存被报错文案写坏（#infofix）
-- 现象：豆包/豆包test/豆包2（主桥 D:\Tools\doubao-agent）在 Orca 里选不了推理档位；分身/分身2（克隆桥）正常。
-- 根因：08:14 主桥读浮层只见到「快速/专家」两模式，set-model 失败返回的 info=报错文案「浮层里没有「DeepSeek V4.1 Flash」，可选：['快速', '专家']」被 doubao_acp.py apply_config_worker 当成当前模型写进 D:\Tools\doubao-agent\models.json（current_model / efforts_model 都成这句报错）→ 报给 Orca 的 configOptions currentValue 非法。
-- 已改（12-19 09:35）：apply_config_worker 先判 ok=False 直接 return，不再写缓存；models.json 的 current_model/efforts_model 改回 DeepSeek V4.1 Flash（备份 .bak-before-infofix-20261219，doubao_acp.py 3DD5184F→AD29EC71，py_compile 过）。生效需桥重启/新会话（旧进程内存里还是旧缓存）。
-
-## 2026-12-19 审核拦下后重答答成旧单（#reviewtag）
-- 现象：#729 派给豆包分身2，回答被豆包内容审核拦下 → 桥自动重答一次，拿到 394 字却是 #724 的旧内容；Orca 记 unanswered，大脑收不到回信。
-- 已改：doubao_acp.py 新增 _review_retry_prompt(q)：重答提示带上本单 #号 + Subject，并注明「只答这一条，不要重复更早的旧单」；重答里没提到本单 #号（判为答成旧单）时再明确问一次。主桥 D:\Tools\doubao-agent\doubao_acp.py（AD29EC71→4A9711F4）、克隆桥 D:\Tools\doubao-clones\豆包分身2\bridge\doubao_acp.py（89F7B139→6BF53DF3）、仓库副本 doubao/doubao_acp.py（DE77CB6B→B87A81E0）三处同改，备份 .bak-before-reviewtag-20261219，py_compile 过；生效需桥重启/新会话。
-- 纪律：① 共用同一克隆桥的 豆包分身/豆包分身2 不要同时派单（09:47 同时发 #728/#729 两边抢窗口：新窗口 15s/30s 起不来→退回共用窗口→Inspected target navigated or closed rc=2，消息没送到）；② 给豆包类 bot 的派单正文避开 商城/购买/支付/订单/礼包/充值/SDK 等字眼，用 16/3、16/9、101705、字段名说事。
-## 2026-12-19 重答补丁两处修正（#retryflag）
-- _review_retry_done 旗标只设 True 从不清 → 同会话第一次被审核拦并重答过后，之后每次再被拦都直接跳过重答；改为每轮结束 pop 掉。
-- 重答提示里误用未定义变量 q（应为函数形参 question）→ 10:11 一次重答报 NameError；已改。
-- 主桥 doubao_acp.py→D43CB46E、克隆桥→FC86FB38、仓库副本→143F5956，均 py_compile 过，备份 .bak-before-retryflag-20261219；克隆桥进程 31292/8492 已杀由 Orca 重起（28884 已用新码）。
-
-
-## 2026-12-21 Orca 桥接窗口复用与 clone3 路由撤回（#winreuse）
-- 主人口径：主豆包应用（9222）承载 豆包/豆包test/豆包2；豆包分身应用（9228）承载 豆包分身/豆包分身2；豆包分身3（clone3，9229）没有创建机器人，不再使用。
-- 根因：`dbask.own_window()` 每轮用 `Target.createTarget(url="doubao://doubao-chat/")` 新开专用窗，该 URL 在当前豆包桌面版永远空白（15+30 秒超时、刷新无效、残留关不掉的空白窗），导致窗口堆积、退回共用窗口、每轮白等约 45 秒。
-- 已改（`doubao/dbask.py`、`doubao/dbmodel.py`、`doubao/doubao_acp.py` 同步；本机 main/clone2 两份 dbask 只差默认端口 9222/9228）：
-  1. `own_window()` 新开窗改用 `chrome://doubao-chat/chat/<chat_id>`，超时 8+12 秒；
-  2. 开窗前先按 URL 中 chat_id 复用本会话已打开的窗口（不抢其它会话已登记 `window.name` 的窗口），命中即返回；
-  3. 自动清理无会话号且正文 0 字的空白残留页；
-  4. `main()` 把 `--chat-id` 存入 `WANT_CHAT`；
-  5. clone2 桥删掉 `_route_to_clone3_if_needed()` / `CLONE3_ROUTE`，分身/分身2 均走 clone2（9228）。
-- 实测（12-21 12:47–12:50）：分身2 24s、豆包test 30s、豆包2 34s 回执，均复用已有会话窗口、无新空白窗（分身 #984 长任务占用中，未重复压测）；9222 剩 豆包/豆包test/豆包2 各 1 窗 + 首页，9228 剩 分身/分身2 各 1 窗。
-- 改前指纹：doubao/dbask.py AD814674F22CEC8AAE61D6A3E341D102；doubao/doubao_acp.py 143F5956F712959BEF1AA231A53687E0；doubao/dbmodel.py 6A618FC56EADC766ADE226029DA459DA。
-- 改后指纹：doubao/dbask.py 096E03E30F43D5EFA26FFC9C745471FB；doubao/doubao_acp.py AD2AFD5C35359107A3B7D78FF9C79B51；doubao/dbmodel.py 378626CACB4B0A5055CFFC59A8F17146（均 py_compile rc=0）。
