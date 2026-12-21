@@ -150,6 +150,25 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 
 ## 更新记录
 
+### 2026-12-22
+
+<details>
+<summary>点开看：这一天一共改了什么</summary>
+
+#### 分身重开窗改走应用单实例（修复共用豆包时窗口被误收 + CDP 新窗空白）
+
+- 现象（12-22 03:14–04:52 日志与 9228 实测）：同一份豆包应用下有多支 bot 时，某支 bot 的桥进程退出后，下一轮另一支 bot 的 `_sweep_dead_windows()` 会把刚用过的专用窗口当成「主人进程已退」收掉；随后 `own_window()` 用 CDP `Target.createTarget(newWindow=true)` 重开窗口只得到空壳（`location.href=chrome://doubao-chat/chat/<cid>`，body 0 字、无输入框，实测 24 秒仍加载不出来），8/12 秒超时后退回共用窗口并以 `dbask 退出码 2` 失败。
+- 已改（`doubao/dbask.py`）：
+  1. `own_window()` 新开窗改走应用单实例：同 `user-data-dir` 再启动一次 `Doubao.exe --remote-debugging-port=<port> --user-data-dir=<dir> "doubao://doubao-chat/chat/<cid>"`，由豆包主进程开带应用壳的真窗口，再按新 target + 会话号 + 输入框出现认领（8+12 秒超时关掉重试）。
+  2. `_save_win()` 记录 `ts`，复用即刷新；`_sweep_dead_windows()` 跳过 2 小时内用过的窗口（旧记录没有 `ts` 时退回看登记文件 mtime），不再抢收另一支 bot 只用过几分钟的窗口。
+  3. `_doubao_user_data_dir()` 自动认分身目录旁的 `UserData`（主豆包退回默认 `%LOCALAPPDATA%\Doubao\User Data`，可用环境变量 `DOUBAO_USER_DATA_DIR` 覆盖）。
+- 实测（12-22 05:27–05:31，本机 clone2 9228）：关掉专用窗后 6.7 秒开出真窗且输入框出现、`window.name` 已钉、窗口已最小化并登记 hwnd；换一个 key 跑 sweep 后两支 bot 的窗口都保留；复用 0.02 秒；两份 `dbask.py`（main/clone2）`py_compile` rc=0。
+- 改前指纹：`doubao/dbask.py` 096E03E30F43D5EFA26FFC9C745471FB / 123,415 B；`doubao/doubao_acp.py` 993BE72476B34EC021E68E6FFD808BB5；`doubao/dbmodel.py` 378626CACB4B0A5055CFFC59A8F17146。
+- 改后指纹：`doubao/dbask.py` 10344DA5292150070C0E2E07CF2E5FA1 / 125,989 B / 2,556 行；另两份未变（均 `py_compile` rc=0）。
+- 说明：12-21 的 `chrome://doubao-chat/chat/<chat_id>` CDP 新窗方案在当前豆包桌面版仍会开成空壳，本条目已取代它；其余按 chat_id 复用窗口、空白页清理、clone3 路由撤回等改动保留。
+
+</details>
+
 ### 2026-12-21
 
 <details>
@@ -168,7 +187,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 - 主人口径：主豆包应用（9222）承载 豆包/豆包test/豆包2；豆包分身应用（9228）承载 豆包分身/豆包分身2；豆包分身3（clone3，9229）没有创建机器人，不再使用。
 - 根因：`dbask.own_window()` 每轮用 `Target.createTarget(url="doubao://doubao-chat/")` 新开专用窗，该 URL 在当前豆包桌面版永远空白（15+30 秒超时、刷新无效、残留关不掉的空白窗），导致窗口堆积、退回共用窗口、每轮白等约 45 秒。
 - 已改（`doubao/dbask.py`、`doubao/dbmodel.py`、`doubao/doubao_acp.py` 同步；本机 main/clone2 两份 dbask 只差默认端口 9222/9228）：
-  1. `own_window()` 新开窗改用 `chrome://doubao-chat/chat/<chat_id>`，超时 8+12 秒；
+  1. `own_window()` 新开窗改用 `chrome://doubao-chat/chat/<chat_id>`，超时 8+12 秒（**12-22 再修：当前桌面版用 CDP 新窗仍会开成空壳，已改为应用单实例 URL 开窗，见 2026-12-22 条目**）；
   2. 开窗前先按 URL 中 chat_id 复用本会话已打开的窗口（不抢其它会话已登记 `window.name` 的窗口），命中即返回；
   3. 自动清理无会话号且正文 0 字的空白残留页；
   4. `main()` 把 `--chat-id` 存入 `WANT_CHAT`；

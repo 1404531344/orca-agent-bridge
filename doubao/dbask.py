@@ -211,7 +211,8 @@ def _save_win(tid: str, hwnd: int | None = None, key=None) -> None:
             owner = int(os.environ.get("DBASK_PARENT_PID") or 0) or os.getpid()
         except Exception:
             owner = os.getpid()
-        data = {"targetId": tid, "hwnd": old.get("hwnd") if hwnd is None else hwnd, "pid": owner}
+        data = {"targetId": tid, "hwnd": old.get("hwnd") if hwnd is None else hwnd, "pid": owner,
+                "ts": time.time()}
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f)
     except Exception:
@@ -242,6 +243,17 @@ def _sweep_dead_windows(pages) -> None:
             if not tid or tid not in by_id:
                 os.remove(os.path.join(WIN_DIR, fn))   # 窗口早就没了，只清登记
                 continue
+            try:
+                ts = float(rec.get("ts") or 0)
+            except Exception:
+                ts = 0.0
+            if not ts:                       # 旧记录没有 ts，退回看登记文件最近修改时间
+                try:
+                    ts = os.path.getmtime(os.path.join(WIN_DIR, fn))
+                except Exception:
+                    ts = 0.0
+            if ts and time.time() - ts < 7200:
+                continue                        # 最近用过的窗口不抢收（共用一座豆包时别把另一支 bot 的窗口收掉）
             if os.path.exists(os.path.join(DIR, "dbask-%s.lock" % fn[:-5])):
                 continue                        # 有一轮正在用它
             if _pid_alive(int(rec.get("pid") or 0)):
@@ -391,6 +403,39 @@ def _find_chat_page(pages, chat_id, name, key=None):
     return None
 
 
+def _doubao_user_data_dir() -> str:
+    """当前这座豆包用的 user-data-dir：分身取桥目录旁 UserData，主豆包用默认目录。"""
+    env = (os.environ.get("DOUBAO_USER_DATA_DIR") or "").strip()
+    if env:
+        return env
+    cand = os.path.abspath(os.path.join(DIR, os.pardir, "UserData"))
+    if os.path.isdir(cand):
+        return cand
+    return os.path.join(os.environ.get("LOCALAPPDATA") or "", "Doubao", "User Data")
+
+
+def _launch_doubao_window(url: str) -> None:
+    """请已经在跑的豆包主进程开一个带应用壳的新窗口。
+
+    12-22 实测：CDP Target.createTarget(newWindow) 开出来的窗口只有空壳
+    （location.href=chrome://…，body 0 字、无输入框，24 秒都加载不出来）；
+    同一 user-data-dir 再启动一次 Doubao.exe 并带会话 URL，会被单实例交给
+    主进程自己开窗口，约 2-3 秒就能加载出输入框。
+    """
+    if os.name != "nt" or not os.path.isfile(DOUBAO_EXE):
+        raise RuntimeError("找不到豆包程序，无法新开窗口：%s" % DOUBAO_EXE)
+    args = [DOUBAO_EXE, "--remote-debugging-port=%d" % DOUBAO_PORT]
+    ud = _doubao_user_data_dir()
+    if ud:
+        args.append("--user-data-dir=%s" % ud)
+    args.append(url)
+    flags = (getattr(subprocess, "DETACHED_PROCESS", 0)
+             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    subprocess.Popen(args, cwd=os.path.dirname(DOUBAO_EXE), creationflags=flags,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL)
+
+
 def own_window(pages, key=None, create=True):
     """返回这个会话专用窗口对应的页面；还没有就新开一个（后台打开，不抢焦点）。
 
@@ -407,6 +452,7 @@ def own_window(pages, key=None, create=True):
     if saved:
         for t in pages:
             if t.get("id") == saved:
+                _save_win(t["id"], None, key=key)
                 return t
     for t in pages:
         try:
@@ -431,35 +477,45 @@ def own_window(pages, key=None, create=True):
     clone = _is_clone() or bool(k)
     size = {"width": 1180, "height": 800, "left": 40, "top": 40} if _is_clone() else \
         {"width": 760, "height": 560, "left": 60, "top": 60}
-    # 2026-12-21 修：原来用 doubao://doubao-chat/ 新开的窗口一直是空白页（加载不出来），
-    # 实测带会话号的 chrome://doubao-chat/chat/<cid> 约 3 秒就能加载出输入框；
-    # 超时也从 15+30=45 秒缩到 8+12=20 秒，失败才退回共用窗口。
-    _open_url = ("chrome://doubao-chat/chat/%s" % WANT_CHAT) if WANT_CHAT else "chrome://doubao-chat/chat"
+    # 2026-12-22：CDP Target.createTarget 开的窗口只是空壳（chrome:// 也能被改写但 body 0 字、
+    # 24 秒加载不出输入框）；改成请豆包主进程自己开窗口，再按会话号认领新页面。
+    _open_url = ("doubao://doubao-chat/chat/%s" % WANT_CHAT) if WANT_CHAT else "doubao://doubao-chat/chat"
     last = "新开的豆包窗口没有加载出来"
     for _attempt, _wait in enumerate((8, 12), 1):
+        before_ids = {t.get("id") for t in _chat_pages()}
         before = set(_win_hwnds())       # 用来认出新窗口的系统句柄
-        tid = _browser_call("Target.createTarget",
-                            {"url": _open_url, "newWindow": True, "background": True,
-                             **size}).get("targetId")
-        if not tid:
-            raise RuntimeError("新开窗口没有返回 targetId")
+        try:
+            _launch_doubao_window(_open_url)
+        except Exception as e:
+            last = "请豆包新开窗口失败：%r" % (e,)
+            log(last)
+            break
         log("已为桥新开一个豆包窗口%s%s" % ("（会话 %s）" % k if k else "",
                                         "（最小化，发问时才悄悄还原）" if clone else ""))
         t0 = time.time()
+        found = None
+        seen = set()
         while time.time() - t0 < _wait:
-            time.sleep(0.5)
+            time.sleep(0.4)
             for t in _chat_pages():
-                if t.get("id") != tid:
+                tid_now = t.get("id") or ""
+                if tid_now in before_ids:
+                    continue
+                seen.add(tid_now)
+                if WANT_CHAT and ("/chat/%s" % WANT_CHAT) not in (t.get("url") or ""):
                     continue
                 try:
                     if _eval_on(t, "!!document.querySelector(%r)" % SEL_EDITOR):
+                        found = t
                         break
                 except Exception:
                     pass
-            else:
-                continue
+            if found:
+                break
+        if found:
+            tid = found["id"]
             try:
-                _eval_on(t, "window.name=%r" % name)
+                _eval_on(found, "window.name=%r" % name)
             except Exception:
                 pass
             new = [h for h in _win_hwnds() if h not in before]
@@ -467,12 +523,13 @@ def own_window(pages, key=None, create=True):
             _save_win(tid, hwnd, key=key)
             if clone:
                 _minimize_own_window(tid, hwnd)
-            return t
+            return found
         last = "新开的豆包窗口 %d 秒内没有加载出来" % _wait
-        try:
-            _browser_call("Target.closeTarget", {"targetId": tid})
-        except Exception as e:
-            log("关掉没加载出来的窗口没成功：%r" % (e,))
+        for tid_now in seen:
+            try:
+                _browser_call("Target.closeTarget", {"targetId": tid_now})
+            except Exception as e:
+                log("关掉没加载出来的窗口没成功：%r" % (e,))
         log("新开的豆包窗口 %d 秒内没有加载出来，已关掉它，再试一次" % _wait)
     raise RuntimeError(last)
 
