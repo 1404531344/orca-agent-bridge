@@ -474,3 +474,17 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 - _review_retry_done 旗标只设 True 从不清 → 同会话第一次被审核拦并重答过后，之后每次再被拦都直接跳过重答；改为每轮结束 pop 掉。
 - 重答提示里误用未定义变量 q（应为函数形参 question）→ 10:11 一次重答报 NameError；已改。
 - 主桥 doubao_acp.py→D43CB46E、克隆桥→FC86FB38、仓库副本→143F5956，均 py_compile 过，备份 .bak-before-retryflag-20261219；克隆桥进程 31292/8492 已杀由 Orca 重起（28884 已用新码）。
+
+
+## 2026-12-21 Orca 桥接窗口复用与 clone3 路由撤回（#winreuse）
+- 主人口径：主豆包应用（9222）承载 豆包/豆包test/豆包2；豆包分身应用（9228）承载 豆包分身/豆包分身2；豆包分身3（clone3，9229）没有创建机器人，不再使用。
+- 根因：`dbask.own_window()` 每轮用 `Target.createTarget(url="doubao://doubao-chat/")` 新开专用窗，该 URL 在当前豆包桌面版永远空白（15+30 秒超时、刷新无效、残留关不掉的空白窗），导致窗口堆积、退回共用窗口、每轮白等约 45 秒。
+- 已改（`doubao/dbask.py`、`doubao/dbmodel.py`、`doubao/doubao_acp.py` 同步；本机 main/clone2 两份 dbask 只差默认端口 9222/9228）：
+  1. `own_window()` 新开窗改用 `chrome://doubao-chat/chat/<chat_id>`，超时 8+12 秒；
+  2. 开窗前先按 URL 中 chat_id 复用本会话已打开的窗口（不抢其它会话已登记 `window.name` 的窗口），命中即返回；
+  3. 自动清理无会话号且正文 0 字的空白残留页；
+  4. `main()` 把 `--chat-id` 存入 `WANT_CHAT`；
+  5. clone2 桥删掉 `_route_to_clone3_if_needed()` / `CLONE3_ROUTE`，分身/分身2 均走 clone2（9228）。
+- 实测（12-21 12:47–12:50）：分身2 24s、豆包test 30s、豆包2 34s、分身 25s 回执，均复用已有会话窗口、无新空白窗；9222 剩 豆包/豆包test/豆包2 各 1 窗 + 首页，9228 剩 分身/分身2 各 1 窗。
+- 改前指纹：doubao/dbask.py AD814674F22CEC8AAE61D6A3E341D102；doubao/doubao_acp.py 143F5956F712959BEF1AA231A53687E0；doubao/dbmodel.py 6A618FC56EADC766ADE226029DA459DA。
+- 改后指纹：doubao/dbask.py 096E03E30F43D5EFA26FFC9C745471FB；doubao/doubao_acp.py AD2AFD5C35359107A3B7D78FF9C79B51；doubao/dbmodel.py 378626CACB4B0A5055CFFC59A8F17146（均 py_compile rc=0）。

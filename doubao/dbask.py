@@ -122,6 +122,7 @@ WIN_NAME = "db-bridge-window"
 # 会话，每个会话各开、各认各的窗口，锁和停止标记也按会话分开，互不排队。
 # 没传 --win-key（人工运行、旧版桥）时一切照旧：共用原来那一个窗口、原来那把锁。
 WIN_KEY = ""                                   # 本轮属于哪个会话；空 = 共用方式
+WANT_CHAT = ""                                 # 本轮要钉的豆包会话号（--chat-id）
 WIN_DIR = os.path.join(DIR, "bridge_windows")  # 各会话窗口的登记，一个会话一个文件
 
 
@@ -348,6 +349,48 @@ def _own_hwnd(cdp) -> int | None:
         return None
 
 
+def _blank_page_cleanup(pages):
+    """收掉历史上「新开窗口」失败残留的空白豆包页（URL 无会话号且正文 0 字）。"""
+    for t in list(pages):
+        u = (t.get("url") or "").rstrip("/")
+        if u not in ("doubao://doubao-chat", "doubao://doubao-chat/chat"):
+            continue
+        try:
+            n = _eval_on(t, "(document.body&&document.body.innerText||'').length")
+        except Exception:
+            continue
+        if n == 0:
+            try:
+                _browser_call("Target.closeTarget", {"targetId": t["id"]})
+                log("收掉空白残留窗口 %s" % (t.get("id") or "")[:8])
+            except Exception:
+                pass
+
+
+def _find_chat_page(pages, chat_id, name, key=None):
+    """已有同会话窗口就直接复用（按 URL 里的 chat_id 认），不抢别的会话已登记的窗口。"""
+    if not chat_id:
+        return None
+    for t in pages:
+        m = re.search(r"/chat/(\d{6,})(?:$|[?#])", t.get("url") or "")
+        if not m or m.group(1) != str(chat_id):
+            continue
+        try:
+            wn = _eval_on(t, "window.name") or ""
+        except Exception:
+            continue
+        if wn and wn != name and wn.startswith(WIN_NAME):
+            continue
+        try:
+            _eval_on(t, "window.name=%r" % name)
+        except Exception:
+            pass
+        _save_win(t["id"], None, key=key)
+        log("复用已打开的会话窗口 %s（会话 %s）" % ((t.get("id") or "")[:8], chat_id))
+        return t
+    return None
+
+
 def own_window(pages, key=None, create=True):
     """返回这个会话专用窗口对应的页面；还没有就新开一个（后台打开，不抢焦点）。
 
@@ -372,23 +415,31 @@ def own_window(pages, key=None, create=True):
                 return t
         except Exception:
             pass
+    # 2026-12-21：优先复用这个会话已经开着的窗口，避免每次都新开导致窗口越堆越多、
+    # 也避免新开失败时白等 45 秒才退回共用窗口。
+    t = _find_chat_page(pages, WANT_CHAT, name, key)
+    if t:
+        return t
     if not create:
         raise RuntimeError("这个会话还没有自己的窗口")
 
     if k:
         _sweep_dead_windows(pages)
+    _blank_page_cleanup(pages)
     # 分身的专用窗口不占用用户正在看的那个窗口（否则用户点开别的会话会被桥切回、整页刷新）。
     # 分身、以及按会话新开的窗口，都最小化：不在屏幕上露面。
     clone = _is_clone() or bool(k)
     size = {"width": 1180, "height": 800, "left": 40, "top": 40} if _is_clone() else \
         {"width": 760, "height": 560, "left": 60, "top": 60}
-    # 12-12：Orca 刚重启时几个桥同时开窗口，新窗口 15 秒内加载不出来是有的。
-    # 等不到就把这个没加载出来的窗口关掉（否则每失败一次多留一个空窗口），再等久一点试一次。
+    # 2026-12-21 修：原来用 doubao://doubao-chat/ 新开的窗口一直是空白页（加载不出来），
+    # 实测带会话号的 chrome://doubao-chat/chat/<cid> 约 3 秒就能加载出输入框；
+    # 超时也从 15+30=45 秒缩到 8+12=20 秒，失败才退回共用窗口。
+    _open_url = ("chrome://doubao-chat/chat/%s" % WANT_CHAT) if WANT_CHAT else "chrome://doubao-chat/chat"
     last = "新开的豆包窗口没有加载出来"
-    for _attempt, _wait in enumerate((15, 30), 1):
+    for _attempt, _wait in enumerate((8, 12), 1):
         before = set(_win_hwnds())       # 用来认出新窗口的系统句柄
         tid = _browser_call("Target.createTarget",
-                            {"url": "doubao://doubao-chat/", "newWindow": True, "background": True,
+                            {"url": _open_url, "newWindow": True, "background": True,
                              **size}).get("targetId")
         if not tid:
             raise RuntimeError("新开窗口没有返回 targetId")
@@ -415,11 +466,6 @@ def own_window(pages, key=None, create=True):
             hwnd = new[0] if len(new) == 1 else 0
             _save_win(tid, hwnd, key=key)
             if clone:
-                # 专用窗口最小化：不在屏幕上露面。发问时由 restore_doubao_window 只把它
-                # 还原到最底层，这一轮结束后 put_back_windows 再放回最小化。
-                # 注意一：最小化状态下改窗口大小会自动变成非最小化，所以先按正常大小创建。
-                # 注意二：刚创建就最小化，会被随后的「页面加载完、窗口显示出来」冲掉，
-                #        所以要等页面加载完（走到这里）再最小化。
                 _minimize_own_window(tid, hwnd)
             return t
         last = "新开的豆包窗口 %d 秒内没有加载出来" % _wait
@@ -915,9 +961,27 @@ class Cdp:
         self.key = _safe_key(key)          # 空 = 共用方式
         _page = self._pick(self.key, create)
         self.tid = (_page or {}).get("id") or ""       # 这次连的是哪个页面
-        self.ws = websocket.create_connection(
-            _page["webSocketDebuggerUrl"], max_size=None,
-            suppress_origin=True, timeout=20)
+        try:
+            self.ws = websocket.create_connection(
+                _page["webSocketDebuggerUrl"], max_size=None,
+                suppress_origin=True, timeout=20)
+        except Exception:
+            # 12-20 会话隔离：刚关掉的专用窗口可能还残留在 /json/list 里，首个页面连不上
+            # （500 No such target id）；换清单里下一个活着的对话页再连，别整轮报废。
+            last = None
+            for _p in _chat_pages():
+                if (_p.get("id") or "") == self.tid:
+                    continue
+                try:
+                    self.ws = websocket.create_connection(
+                        _p["webSocketDebuggerUrl"], max_size=None,
+                        suppress_origin=True, timeout=20)
+                    self.tid = _p.get("id") or ""
+                    break
+                except Exception as e:
+                    last = e
+            else:
+                raise last or RuntimeError("没有可连的豆包页面")
 
     @staticmethod
     def _pick(key=None, create=True):
@@ -2131,6 +2195,17 @@ def _ask(args) -> int:
             return 5
 
     cur_chat = chat_now(cdp)
+    if want_chat and cur_chat != want_chat:
+        # 12-20 会话隔离：钉住的会话在等窗口/对齐模型期间被别的进程或用户切走了。
+        # 绝不能把当前显示的别的会话当成自己的用（分身和分身2 就是这样串的）。
+        log("钉住的会话被切走（现在=%s，应为=%s），先切回钉住的会话" % (cur_chat or "?", want_chat))
+        if goto_chat(cdp, want_chat):
+            cur_chat = chat_now(cdp)
+        if cur_chat != want_chat:
+            log("切不回钉住的会话 %s（现在=%s），本轮不发送（绝不写进别的会话）" % (want_chat, cur_chat or "?"))
+            emit({"type": "final", "ok": False, "question": q, "answer": "",
+                  "chars": 0, "continued": 0, "error": "chat-switch-failed"})
+            return 5
     if cur_chat:
         emit({"type": "chat", "chat_id": cur_chat})
         log("本轮豆包会话：%s" % cur_chat)
@@ -2146,7 +2221,7 @@ def _ask(args) -> int:
 
     # 发送前最后一道闸：从切会话到现在，用户随时可能点开别的对话。
     # 豆包只有一个窗口，写谁就是谁 —— 这里不确认，消息就会落进用户正看的那条。
-    expect_chat = cur_chat or want_chat or ""
+    expect_chat = want_chat or cur_chat or ""
     if expect_chat and chat_now(cdp) != expect_chat:
         log("窗口被切走（现在=%s，应为=%s），切回后再说" % (chat_now(cdp), expect_chat))
         if not goto_chat(cdp, expect_chat):
@@ -2401,9 +2476,10 @@ def main() -> int:
     p.add_argument("--win-key", default=None,
                    help="这一轮属于哪个 Orca 会话：每个会话各用各的豆包窗口、各排各的队（不传 = 共用一个窗口）")
     args = p.parse_args()
-    global STREAM, WIN_KEY
+    global STREAM, WIN_KEY, WANT_CHAT
     STREAM = bool(args.stream)
     WIN_KEY = _safe_key(getattr(args, "win_key", None)) if OWN_WINDOW else ""
+    WANT_CHAT = str(getattr(args, "chat_id", None) or "").strip()
     try:
         if args.stop:
             # 不走 ask()/with_lock：锁此刻正被「正在生成的那一轮」握着，排队=永远等不到

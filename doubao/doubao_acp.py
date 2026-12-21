@@ -1463,6 +1463,26 @@ def _save_bot_chats(m: dict) -> None:
         log("保存 bot 会话表失败：%r" % (e,))
 
 
+def _chat_claimed_by_other(cid, cwd=None):
+    """12-20 会话隔离：这条豆包会话是否已被别的 bot 目录占用。
+    同一个豆包客户端里几个 bot 共用窗口时，绝不允许两条会话绑同一个 chat_id。"""
+    if not cid:
+        return ""
+    try:
+        m = _load_bot_chats()
+    except Exception:
+        return ""
+    mine = _cwd_key(cwd) if cwd else ""
+    for k, rec in m.items():
+        if not k.startswith("cwd:") or k == mine:
+            continue
+        if "\\acp-tool-free\\" in k or "\\temp\\" in k:
+            continue
+        if ((rec or {}).get("chat_id") or "") == str(cid):
+            return k
+    return ""
+
+
 def _read_bot_chat_id(cwd: str):
     """读 bot 目录里的会话标记（bot_chats.json 被清/换机器时还能找回）。"""
     try:
@@ -2487,13 +2507,18 @@ class AcpServer:
             sys_prompt = meta_system_prompt(meta)
             cwd = params.get("cwd") or os.getcwd()
             settings_file = write_settings_file(cwd, sys_prompt) if sys_prompt else None
+            _new_chat = _load_chat_map().get(sid)
+            _new_owner = _chat_claimed_by_other(_new_chat, cwd) if _new_chat else ""
+            if _new_owner:
+                log("!! 会话隔离：%s 已被 %s 占用，新会话 %s 不接管" % (_new_chat, _new_owner, sid))
+                _new_chat = None
             with self.lock:
                 self.sessions[sid] = {
                     "cwd": cwd,
                     "first": True,
                     "system_prompt": sys_prompt,
                     "settings_file": settings_file,
-                    "chat_id": _load_chat_map().get(sid),
+                    "chat_id": _new_chat,
                     "cancelled": threading.Event(),
                 }
             log("session/new -> %s (cwd=%s, systemPrompt=%d chars, 落盘=%s)"
@@ -2518,6 +2543,10 @@ class AcpServer:
                              or _read_bot_chat_id(cwd))
                 if _old_chat:
                     log("session/load 没带设定，按目录找回豆包会话 %s" % _old_chat)
+            _other_owner = _chat_claimed_by_other(_old_chat, cwd) if _old_chat else ""
+            if _other_owner:
+                log("!! 会话隔离：%s 已被 %s 占用，%s 不接管（当作新会话）" % (_old_chat, _other_owner, sid))
+                _old_chat = None
             with self.lock:
                 self.sessions[sid] = {
                     "cwd": cwd,
@@ -2723,6 +2752,14 @@ class AcpServer:
             # 没有设定可注入，但已经记住了这个 bot 的豆包会话：接着用，别新建。
             first = False
             log("这轮没有设定可注入，沿用已记住的豆包会话 %s" % sess["chat_id"])
+        if not first and not sess.get("chat_id"):
+            # 12-20 会话隔离：没有钉住的会话绝不能去认领「窗口当前显示的对话」，
+            # 那可能是别的 bot 的会话（分身和分身2 就是这样串的）。强制新开一条。
+            first = True
+            log("!! 会话未钉住：强制新开豆包对话，不认领当前窗口的会话")
+            if not sys_prompt and sess.get("_sys_prompt_full"):
+                sys_prompt = sess["_sys_prompt_full"]
+                sess["system_prompt"] = sys_prompt
         if first and sys_prompt:
             _namek = _bot_name_key(sys_prompt)
             _key = _namek or _bot_key(sys_prompt)
@@ -3150,9 +3187,13 @@ class AcpServer:
                 elif t == "chat":
                     cid = ev.get("chat_id")
                     if cid:
-                        sess["chat_id"] = cid
-                        _save_chat_map(sid, cid)
-                        log("钉住豆包会话：%s" % cid)
+                        _owner = _chat_claimed_by_other(cid, sess.get("cwd"))
+                        if _owner:
+                            log("!! 会话隔离：拒绝把 %s 钉给 %s（已被 %s 占用）" % (cid, sess.get("cwd") or "?", _owner))
+                        else:
+                            sess["chat_id"] = cid
+                            _save_chat_map(sid, cid)
+                            log("钉住豆包会话：%s" % cid)
                 elif t == "model":
                     self.on_model_event(sid, ev.get("model"), ev.get("effort"),
                                         ev.get("switched"))
@@ -3304,10 +3345,17 @@ class AcpServer:
         if not answer:
             # 别把桥的内部日志灌进聊天框（用户看到的应该是一句人话）
             log("本轮没拿到答案：%s" % (err or ""))
-            if "chat-switch" in (err or "") or "left-chat" in (err or ""):
+            if (err or "").strip() == "chat-switch-failed":
+                # 12-20 会话隔离：只是切不回钉住的会话（窗口被占用/切走），保留原映射下一轮再试；
+                # 不能当成会话丢失去清记录，否则会漂到别人的会话上。
+                log("切不到钉住的豆包会话，保留原映射，下一轮重试")
+            elif "chat-switch" in (err or "") or "left-chat" in (err or ""):
                 # 复用的那条会话已经不在了：把记录清掉，下一轮重新新建并注入
                 _forget_bot_chat(sess.get("_bot_key"))
                 sess["chat_id"] = ""
+                sess["first"] = True
+                if sess.get("_sys_prompt_full"):
+                    sess["system_prompt"] = sess["_sys_prompt_full"]
             if not sent:
                 self.send_chunk(sid, "（%s）" % _why_no_answer(err or ""))
             self.reply(rid, {"stopReason": "end_turn"})
