@@ -142,6 +142,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 |---|---|
 | 一步一步的手动安装、备份与复原、关键设计 | [详细说明.md](docs/详细说明.md) |
 | 整体是怎么搭起来的 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| 为什么老出新问题、准备怎么重新设计（分步替换计划） | [DESIGN.md](docs/DESIGN.md) |
 | 遇到怪问题，先查别人踩过的坑 | [PITFALLS.md](docs/PITFALLS.md) |
 | 多个 bot 怎么互相派活 | [协作守则.md](docs/协作守则.md) · [群聊投递口径.md](docs/群聊投递口径.md) |
 | 指挥方（大脑）的常驻设定 | [大脑守则.md](docs/大脑守则.md) |
@@ -149,6 +150,20 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 | 想再接一个别的应用 | [接入新应用指南.md](docs/接入新应用指南.md) |
 
 ## 更新记录
+
+### 2026-12-23
+
+<details>
+<summary>点开看：这一天一共改了什么</summary>
+
+#### 重新设计启动：统一状态存储落地（地基，尚未接入任何桥）
+
+- 为什么：桥「每修一个点、冒出一个新点」的根因不在某一行代码，而在结构——状态散在十来个 JSON 里由十几个进程加五种锁文件抢，窗口归属靠猜，选择器和界面文案散在三份各抄一遍的驱动里。完整分析、目标结构和分步替换计划见 [`docs/DESIGN.md`](docs/DESIGN.md)。
+- 已加：`bridge/store.py`（SQLite 统一状态存储：键值 / 窗口登记 / 事件流水，WAL 模式，多进程安全，替代 JSON + 锁文件）；`tests/test_store.py`（7 项离线测试，含 4 个进程同时改同一个键不丢更新、多个进程同时首次打开新库不冲突）；`tools/run_tests.py` 新增 `bridge-store` 一项。
+- 现状：这一步只是地基，三座桥仍按原来的方式运行，行为不变。下一步按 `docs/DESIGN.md` 第 1 步在豆包分身 3 上试接入。
+- 测试：`python -X utf8 tests\test_store.py` 7 项 ALL PASS。
+
+</details>
 
 ### 2026-12-22
 

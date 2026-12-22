@@ -18,6 +18,7 @@ PY = sys.executable
 
 # (显示名, [参数...])，全部从仓库根目录运行
 TESTS = [
+    ("bridge-store", [r"tests\test_store.py"]),
     ("prompt-parse", [r"tests\test_prompt_parse.py"]),
     ("doubao-urgent", [r"doubao\tests\test_urgent.py"]),
     ("doubao-merge-details", [r"doubao\tests\test_merge_details.py"]),
