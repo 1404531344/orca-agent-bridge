@@ -144,6 +144,65 @@ def main():
             ok("with_lock：陈旧锁删不掉时有限退出（返回 3）", rc2 == 3 and calls == [], (rc2, calls))
         finally:
             dbask.DIR = old_dir
+
+        # 6) dbmodel 模型浮层：页面内 PointerEvent 快开，打不开退回真实鼠标
+        old_sleep = dbmodel.time.sleep
+        dbmodel.time.sleep = lambda s: None
+        try:
+            class FastPicker(dbmodel.Picker):
+                def __init__(self):
+                    self.ws = None
+                    self._hook = None
+                    self._own = False
+                    self.title = ""
+                    self.clicks = 0
+                    self.n_menu = 0
+
+                def ev(self, expr):
+                    return "ok"
+
+                def menu(self):
+                    self.n_menu += 1
+                    return {"open": self.n_menu > 1, "items": []}
+
+                def click(self, x, y):
+                    self.clicks += 1
+
+                def button_rect(self):
+                    return {"x": 1, "y": 1}
+
+            fp = FastPicker()
+            m = fp.open()
+            ok("模型浮层：PointerEvent 快开命中，不走真实鼠标",
+               m.get("open") is True and fp.clicks == 0, (m.get("open"), fp.clicks))
+
+            class FallbackPicker(FastPicker):
+                def ev(self, expr):
+                    return "no-btn"
+
+                def menu(self):
+                    return {"open": False, "items": []}
+
+            fb = FallbackPicker()
+            m2 = fb.open()
+            ok("模型浮层：快开失败退回真实鼠标 3 次",
+               m2.get("open") is False and fb.clicks == 3, (m2.get("open"), fb.clicks))
+
+            class CurPicker(FastPicker):
+                def __init__(self):
+                    FastPicker.__init__(self)
+                    self.cur_n = 0
+
+                def current(self):
+                    self.cur_n += 1
+                    return "旧模型 | 高" if self.cur_n < 3 else "目标模型 | 高"
+
+            cp = CurPicker()
+            got = cp._wait_model("目标模型", 1.0)
+            ok("模型浮层：_wait_model 轮询到目标值",
+               got == "目标模型 | 高" and cp.cur_n == 3, (got, cp.cur_n))
+        finally:
+            dbmodel.time.sleep = old_sleep
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

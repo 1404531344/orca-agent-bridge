@@ -206,6 +206,19 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 - 改后指纹：`doubao/doubao_acp.py` `40823425391180833A9929487494F7F4` / 172,884 B（3598 行）；`doubao/dbask.py` `235FCE8287E50F8098BF5B4A5858EAD0` / 137,822 B（2863 行）；`doubao/dbmodel.py` `FDCC36BE816A449C11B3428AE9915D72` / 15,866 B；`tools/run_tests.py` `D65B324B599165DCA95243CD2F401950`；新增 `doubao/tests/test_state_hygiene.py` `29E62AC4C6901FD4CE0DB333DE457B29`。
 - 备份：改前副本在 `D:\Repos\_bridge_rollback_20261222\hardening_20261222-134341\`；部署目录由 `deploy_doubao.py` 生成 `.bak-deploy-<时间>` 备份。
 
+#### 模型/推理强度切换提速：页面内 PointerEvent 开浮层（12-22 第四轮）
+
+- 实测瓶颈（豆包2 专用窗，屏幕外还原态）：`Picker.set_model` 8.27s、`Picker.set_effort` 9.29s。拆开测：CDP `Input.dispatchMouseEvent(mouseMoved)` 在屏幕外/后台窗一次要等约 5.0 秒才回 ack（mousePressed/Released 仅 0.05/0.0s），再加上 `open()` 后固定 sleep 1.2s、选完固定 sleep 1.5s；而页面内 PointerEvent 点模型按钮 0.09s 就能把浮层打开（21 项）。
+- 已改（`doubao/dbmodel.py`）：
+  1. 新增 `Picker.js_open()`：用页面内 pointermove/pointerdown/pointerup/click 点模型按钮，并 60ms 轮询浮层（上限 0.8s）；`open()` 按「浮层已开 → `js_open()` → 原真实鼠标 3 次重试」顺序，老路径原样保留。
+  2. `open_effort_submenu()` / `set_model()` / `set_effort()` 的固定 1.0/1.5 秒 sleep 改为短轮询实际状态（`_wait_submenu` / `_wait_model` / `_wait_effort`，上限不变）；`set_effort()` 选完若主浮层还开着，等 0.2s 后调用原 `close()` 关掉。
+  3. `doubao/tests/test_state_hygiene.py` 新增 3 条离线断言：PointerEvent 快开命中不走真实鼠标、快开失败退回真实鼠标 3 次、`_wait_model` 轮询到目标值。
+- 实测（12-22 14:19–14:22，豆包2 专用窗）：`set_model` 8.27s → 0.23–0.63s（切「自动」0.25–0.28s、切回 DeepSeek V4.1 Flash 0.23–0.35s）；`set_effort` 9.29s → 0.36–1.10s。Orca 端到端回归（先故意把豆包2 设为「自动」）：14:22:09 切模型同秒完成、14:22:09→10 切强度完成、14:22:11 已发送、14:22:23 回「收到」，`dbask exited rc=0 after 16.72s`（改前同场景 32.77s；豆包test 无模型变化 15.74s）；两 bot 均 `done`，9222 页面数未增（5 个）、无新窗。
+- 测试：`python -X utf8 tools\run_tests.py` 共 21 项，PASS 21 / FAIL 0（135.2s）；`py_compile` 全 rc=0。
+- 改前指纹：`doubao/dbmodel.py` `FDCC36BE816A449C11B3428AE9915D72` / 15,866 B；`doubao/tests/test_state_hygiene.py` `29E62AC4C6901FD4CE0DB333DE457B29` / 5,952 B。
+- 改后指纹：`doubao/dbmodel.py` `3E74E9591A3BA097481509B4D4A25B59` / 18,930 B / 469 行；`doubao/tests/test_state_hygiene.py` `A18C3A5F5423C443685C53F1E069C520` / 8,069 B / 213 行。
+- 部署：`D:\Tools\db\v2\dbmodel.py` 已复制为同哈希 `3E74E959…`；改前备份在 `D:\Repos\_bridge_rollback_20261222\perf_20261222-1422\`（含仓库三文件与部署副本）。`dbask.py` 每轮新起、导入的 `dbmodel` 即时生效，无需重启桥。
+
 </details>
 
 ### 2026-12-21

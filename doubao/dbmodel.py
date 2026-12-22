@@ -168,7 +168,48 @@ return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2});})()""" % BTN)
     def menu(self):
         return self.js(self.MENU) or {"open": False}
 
+    def js_open(self, timeout=0.8):
+        """用页面内 PointerEvent 点开模型浮层，并短轮询等浮层出现。
+
+        2026-12-22 实测：窗口在屏幕外/后台时，CDP 的真实鼠标事件
+        `Input.dispatchMouseEvent(mouseMoved)` 每次要等约 5 秒才回 ack，
+        切一次模型 8.3 秒、切一次推理强度 9.3 秒，大头全耗在这里。
+        页面内 pointerdown/up/click 0.1 秒内就能打开（和 js_select 同一套事件）；
+        打不开时由 open() 退回原来的真实鼠标点击。
+        """
+        js = r"""(() => {
+  const b = document.querySelector('%s');
+  if (!b) return 'no-btn';
+  const r = b.getBoundingClientRect();
+  if (r.width < 1 || r.height < 1) return 'no-rect';
+  const o = {bubbles: true, cancelable: true, pointerType: 'mouse', button: 0,
+             clientX: r.left + r.width / 2, clientY: r.top + r.height / 2,
+             isPrimary: true, pointerId: 1};
+  b.dispatchEvent(new PointerEvent('pointermove', o));
+  b.dispatchEvent(new PointerEvent('pointerdown', o));
+  b.dispatchEvent(new PointerEvent('pointerup', o));
+  b.dispatchEvent(new MouseEvent('click', o));
+  return 'ok';
+})()""" % BTN
+        res = self.ev(js)
+        if not (res or "").startswith("ok"):
+            return {"open": False}
+        deadline = time.time() + timeout
+        while True:
+            m = self.menu()
+            if m.get("open"):
+                return m
+            if time.time() >= deadline:
+                return {"open": False}
+            time.sleep(0.06)
+
     def open(self):
+        m = self.menu()
+        if m.get("open"):
+            return m
+        m = self.js_open()
+        if m.get("open"):
+            return m
         for _ in range(3):
             rect = self.button_rect()
             if not rect:
@@ -254,20 +295,32 @@ return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2});})()""" % BTN)
 """ % json.dumps(name, ensure_ascii=False)
         return self.ev(js)
 
+    def _wait_submenu(self, menu, timeout):
+        """等「推理强度」子菜单真正展开（替代原来的固定 sleep）。"""
+        deadline = time.time() + timeout
+        while True:
+            sub = self.menu()
+            if sub.get("open") and sub is not menu:
+                names = [(it.get("name") or it["text"]).strip() for it in sub.get("items", [])]
+                if names and not any(n.startswith("推理强度") for n in names):
+                    return sub
+            if time.time() >= deadline:
+                return sub
+            time.sleep(0.06)
+
     def open_effort_submenu(self, menu):
         """点开「推理强度」子菜单，返回子菜单（点不动时回退到真实鼠标点击）。"""
         rows = [it for it in menu.get("items", []) if it["text"].startswith("推理强度")]
         if not rows:
             return {"open": False, "items": []}
-        res = self.js_select("推理强度")
-        time.sleep(1.0)
-        sub = self.menu()
-        if sub.get("open") and sub is not menu:
-            names = [(it.get("name") or it["text"]).strip() for it in sub.get("items", [])]
-            if names and not any(n.startswith("推理强度") for n in names):
-                return sub
+        self.js_select("推理强度")
+        sub = self._wait_submenu(menu, 1.0)
+        if sub.get("open"):
+            return sub
         self.click(rows[0]["x"], rows[0]["y"])
-        time.sleep(1.0)
+        sub = self._wait_submenu(menu, 1.0)
+        if sub.get("open"):
+            return sub
         return self.menu()
 
     def effort_options(self, menu=None):
@@ -285,6 +338,39 @@ return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2});})()""" % BTN)
                 out.append(name)
         return out
 
+    def _wait_model(self, name, timeout):
+        """等输入框上的模型名变成目标值（替代原来的固定 1.5 秒 sleep）。"""
+        deadline = time.time() + timeout
+        while True:
+            cur = self.current() or ""
+            if cur.split("|")[0].strip() == name:
+                return cur
+            if time.time() >= deadline:
+                return cur
+            time.sleep(0.08)
+
+    def _wait_effort(self, level, timeout):
+        """等输入框上的推理强度变成目标值。"""
+        deadline = time.time() + timeout
+        while True:
+            cur = self.current() or ""
+            parts = [p.strip() for p in cur.split("|")]
+            if len(parts) > 1 and parts[1] == level:
+                return cur
+            if time.time() >= deadline:
+                return cur
+            time.sleep(0.08)
+
+    def _close_menu_if_open(self, timeout=0.6):
+        """选完强度后浮层若还开着，等它自己关；关不掉再按 Escape。"""
+        deadline = time.time() + timeout
+        while True:
+            if not self.menu().get("open"):
+                return True
+            if time.time() >= deadline:
+                return self.close()
+            time.sleep(0.08)
+
     def set_model(self, name):
         m = self.open()
         if not m.get("open"):
@@ -298,7 +384,7 @@ return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2});})()""" % BTN)
         if not (res or "").startswith("ok"):
             hit = models[names.index(name)]
             self.click(hit["x"], hit["y"])
-        time.sleep(1.5)
+        self._wait_model(name, 1.5)
         return True, self.current()
 
     def set_effort(self, level):
@@ -317,7 +403,8 @@ return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2});})()""" % BTN)
         if not (res or "").startswith("ok"):
             hit = sub["items"][names.index(level)]
             self.click(hit["x"], hit["y"])
-        time.sleep(1.5)
+        self._wait_effort(level, 1.5)
+        self._close_menu_if_open(0.2)
         return True, self.current()
 
     def close_ws(self):
