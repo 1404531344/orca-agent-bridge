@@ -70,6 +70,8 @@ bridge/
 | 步 | 内容 | 上线方式 | 回退 |
 |---|---|---|---|
 | 0 | **地基**：`bridge/store.py` + 测试（已落地，CI 跑 `tests\test_store.py`） | 已在仓库里，尚未接入任何桥 | — |
+| 0½ | **去重①**：三份驱动里一字不差、连常量也一字不差的 17 个函数 + 13 个常量 → `bridge/orca_mail.py`（已落地，五处部署） | 已上线；`tools/deploy_doubao.py` 会把 `bridge\` 包随桥部署 | 把各目录的 `*_acp.py.bak-deploy-*` 换回 |
+| 0⅔ | **去重②**：剩 11 个一字不差但依赖各桥自己路径 / 日志的函数（Orca 队列、撤回、发件人等）：把差异变成参数后再抽；5 个已漂移的（`_fix_paths / live_current / load_catalog / log / main`）人工对齐 | 抽一批、测一批、部署一批 | 同上 |
 | 1 | 豆包线：hub 骨架，接管「会话 ↔ 聊天」映射和窗口登记；页面操作暂由旧 `dbask.py` 执行 | 先在豆包分身 3 上试运行一周 | Orca 里把分身 3 的智能体切回旧桥 |
 | 2 | 豆包线：`apps/doubao/contract.py`，`dbask.py` 里 49 处 `querySelector` 改读契约；`bridge doctor --dom` | 同上 | 同上 |
 | 3 | 豆包线：`TurnRunner` 替换 `busy / finished_marker / looks_done`；事件流水接入 | 同上 | 同上 |

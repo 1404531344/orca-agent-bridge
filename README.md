@@ -163,6 +163,15 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 - 现状：这一步只是地基，三座桥仍按原来的方式运行，行为不变。下一步按 `docs/DESIGN.md` 第 1 步在豆包分身 3 上试接入。
 - 测试：`python -X utf8 tests\test_store.py` 7 项 ALL PASS。
 
+#### 去重第一步：三份驱动里一字不差的 17 个函数，只留一份
+
+- 为什么：`doubao/doubao_acp.py`、`qwenwork/qw_acp.py`、`workbuddy/wb_acp.py` 是三份抄着改的驱动。量过：同名函数 44 个，其中 30 个函数体一字不差——每修一个点要改三处，漏一处就「修好一个、冒出一个」。
+- 改了：其中**连依赖的常量也一字不差**的 17 个函数（253 行）加 13 个常量，抽到 `bridge/orca_mail.py`（Orca 邮件摘要、群聊合并、审核重答、路径修正、Orca 运行时调用）。三份驱动各删约 280 行，改成一行 `from bridge.orca_mail import …`，共删 858 行重复。按文件不同的东西（路径、日志函数、各桥自己的逻辑）没有动，仍在各桥里。
+- 以后怎么改：这一簇里的函数**只改 `bridge/orca_mail.py`**，三座桥同时生效；只属于某一座桥的逻辑加在那一座桥里，不要加回去。
+- 部署：`tools/deploy_doubao.py` 现在会把 `bridge\` 整个包随桥一起拷到部署目录（和桥平级，桥按脚本所在目录找它）；千问（`D:\Tools\qw-office`）、WorkBuddy（`D:\Tools\wb-agent`）用 `python -X utf8 tools\deploy_other_two.py` 部署（同样先备份、把 `bridge\` 包一起拷）；改了 `bridge\` 里的文件，两个脚本都要跑。
+- 测试：`python -X utf8 tools\run_tests.py` 22 项 ALL PASS（三座桥都真正导入新模块）；部署后三处豆包的排队测试 ALL PASS。
+- 还没做：另外 11 个一字不差但依赖各桥自己路径/日志的函数（Orca 队列、撤回、发件人等）要先把这些差异变成参数才能抽；5 个已经各改各的（`_fix_paths / live_current / load_catalog / log / main`）要人工对齐。见 `docs/DESIGN.md` 第 0½ 步。
+
 </details>
 
 ### 2026-12-22

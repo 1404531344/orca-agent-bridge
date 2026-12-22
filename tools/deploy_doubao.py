@@ -31,6 +31,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_BRIDGE = os.path.join(REPO, "doubao", "doubao_acp.py")
 SRC_DBASK = os.path.join(REPO, "doubao", "dbask.py")
 SRC_COMMON = os.path.join(REPO, "bridge_common.py")
+SRC_PKG = os.path.join(REPO, "bridge")
 TEST = os.path.join(REPO, "tools", "test_merge_owner.py")
 KEEP_BACKUPS = 2
 
@@ -103,6 +104,48 @@ def prune_backups(path):
     return len(gone)
 
 
+def deploy_pkg(inst, check_only, stamp, failed, changed):
+    """2026-12-23：bridge/ 包（三座桥一字不差的共用函数）跟着桥一起部署，放在和桥同一层。
+    桥运行时按「脚本所在目录」找这个包，所以每个部署目录都要有一份；新旧按字节比，和上面的单文件一个口径。"""
+    names = sorted(n for n in os.listdir(SRC_PKG) if n.endswith(".py"))
+    touched = False
+    for name in names:
+        path = os.path.join(os.path.dirname(inst["bridge"]), "bridge", name)
+        have = _read(path) if os.path.exists(path) else None
+        text = _read(os.path.join(SRC_PKG, name)).decode("utf-8").replace("\r\n", "\n")
+        if have is not None and b"\r\n" in have:
+            text = text.replace("\n", "\r\n")
+        want = text.encode("utf-8")
+        label = "%s 的 bridge\\%s" % (inst["name"], name)
+        if have == want:
+            print("一致    " + label)
+            continue
+        if check_only:
+            print("不一致  " + label)
+            failed.append(label)
+            continue
+        bak = None
+        if have is not None:
+            bak = "%s.bak-deploy-%s" % (path, stamp)
+            shutil.copy2(path, bak)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(want)
+        try:
+            py_compile.compile(path, doraise=True)
+        except Exception as e:
+            if bak:
+                shutil.copy2(bak, path)
+            failed.append(label)
+            print("没部署  %s：写进去的文件有语法错误，已换回原来的（%r）" % (label, e))
+            continue
+        touched = True
+        print("已更新  %s（%s）" % (label, ("备份 " + os.path.basename(bak)) if bak else "新文件，无备份"))
+    if touched:
+        # 包变了，跑着的桥同样要重启才生效：按这座桥的桥文件记一笔
+        changed.setdefault(inst["bridge"], inst["name"])
+
+
 def running_bridges(changed):
     """列出还在跑的豆包桥进程，以及它用的是不是旧代码。"""
     script = ("Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
@@ -167,6 +210,7 @@ def main(argv):
                 continue
             changed[path] = inst["name"]
             print("已更新  %s（%s）" % (label, ("备份 " + os.path.basename(bak)) if bak else "新文件，无备份"))
+        deploy_pkg(inst, check_only, stamp, failed, changed)
     if check_only:
         print("\n" + ("有 %d 处和仓库源码不一致" % len(failed) if failed else "各处都和仓库源码一致"))
         return 1 if failed else 0

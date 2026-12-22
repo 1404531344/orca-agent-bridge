@@ -28,6 +28,12 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager, redirect_stdout
+# 2026-12-23：三座桥一字不差的 Orca 协作函数抽到 bridge/orca_mail.py（去重，改一处三座桥同时生效）。
+# 路径兜底照 bridge_common 的口径：仓库里 bridge/ 在上一级，部署目录里 bridge/ 和本文件平级。
+for _p in (os.path.dirname(os.path.abspath(__file__)), os.path.dirname(os.path.dirname(os.path.abspath(__file__)))):
+    if os.path.isfile(os.path.join(_p, "bridge", "orca_mail.py")) and _p not in sys.path:
+        sys.path.insert(0, _p)
+from bridge.orca_mail import ORCA_DB_FILE, _LABEL_RE, _LABEL_START_RE, _MAIL_KIND, _MAIL_SUBJ_RE, _MAIL_TAG_RE, _MERGE_DETAIL_MAX, _ORCA_RUNTIME_JSON, _PUNCT, _REVIEW_FRAGS, _REVIEW_LABEL_RE, _WIN_PATH, _digest_parts, _has_review_text, _incoming_line, _label_sender, _md_path, _merge_details, _orca_agent_id, _orca_runtime_call, _out_pieces, _owner_typed, _path_dirs, _path_exists, _path_seen, _pid_alive, _qnorm, _rest_after_review, _short, _typed_by_host  # 三座桥共用（去重）
 
 VERSION = "0.2.0"
 PROTOCOL_VERSION = 1
@@ -212,20 +218,6 @@ class _TurnGate:
                 ev.set()
 
 
-def _pid_alive(pid) -> bool:
-    try:
-        import ctypes
-        k = ctypes.windll.kernel32
-        h = k.OpenProcess(0x1000, False, int(pid))      # PROCESS_QUERY_LIMITED_INFORMATION
-        if not h:
-            return False
-        try:
-            code = ctypes.c_ulong()
-            return bool(k.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259
-        finally:
-            k.CloseHandle(h)
-    except Exception:
-        return False
 
 
 _URGENT_TAG = re.compile(r"[\【\[](打断|加急)[\】\]]")
@@ -247,174 +239,32 @@ _MERGE_NOTE = "（干活时又收到 %d 条消息，已并进这一轮一起处�
 # Orca 的回答区认 <details> 折叠块，条件是 <details> 单独占一行、下一行紧跟 <summary>标题</summary>。
 # 想关掉：设环境变量 DOUBAO_MERGE_DETAILS=0。
 _MERGE_DETAILS = os.environ.get("DOUBAO_MERGE_DETAILS", "1") != "0"
-_MERGE_DETAIL_MAX = 2000          # 每条最多显示这么多字
-
-
-def _short(text, limit):
-    """压成一行并截短：超过 limit 个字时，尽量断在标点处，末尾加「…」。"""
-    t = re.sub(r"\s+", " ", (text or "").strip())
-    if len(t) <= limit:
-        return t
-    cut = t[:limit]
-    last = None
-    for mm in re.finditer(r"[，。；、！？,;!?]", cut[8:]):
-        last = mm
-    if last:
-        return cut[:8 + last.start()] + "…"
-    return cut.rstrip("，、；,; ") + "…"
-
-
-_MAIL_TAG_RE = re.compile(r"──── From:[^\n]*?\(\s*([a-z_]+)\s*\)[^\n]*?────")
-_MAIL_SUBJ_RE = re.compile(r"(?m)^[ \t]*Subject:[ \t]*(.+?)[ \t]*$")
-_LABEL_START_RE = re.compile(r"^[（(]来自[:：]([^）)\n]{1,30})[）)]")
-_MAIL_KIND = {"status": "回信", "question": "提问", "handoff": "派单", "escalation": "求救",
-              "result": "交结果", "report": "报告"}
-
-
-def _digest_parts(name, text):
-    """一条收到的消息 → (抬头, 开头那句话的前缀, 开头那句话, 正文)。纯函数，有测试覆盖。
-
-    抬头   ：「来自：豆包分身｜回信 #328「遗忘之穴进洞崩…」」
-    前缀   ：对方是在提问就写「问」，其它写「说」
-    开头   ：正文第一句，最多 50 个字
-    正文   ：去掉邮件头（From / Subject 行）和邮件工具自动加的固定说明以后的原文
-    """
-    t = (text or "").replace("\r\n", "\n")
-    lines = t.split("\n")
-    want = (name or "").strip()
-    mt = _MAIL_TAG_RE.search(t)
-    tag = (mt.group(1).lower() if mt else "")
-    ms = _MAIL_SUBJ_RE.search(t)
-    subj = (ms.group(1).strip() if ms else "")
-    label_at, rest = -1, ""
-    for i, ln in enumerate(lines[:8]):
-        mm = _LABEL_START_RE.match(ln.strip())
-        if mm:
-            if not want:
-                want = mm.group(1).strip()
-            label_at, rest = i, ln.strip()[len(mm.group(0)):].strip()
-            break
-    start = 0
-    if mt:
-        start = [k for k, ln in enumerate(lines) if "──── From:" in ln][0] + 1
-    if label_at >= start:
-        start = label_at + 1
-    kept = [rest] if rest else []
-    for ln in lines[start:]:
-        s = ln.strip()
-        if s.startswith("[Reply:") or s.startswith("[Agent mail") or s.startswith("────"):
-            break
-        if s.startswith("Subject:"):
-            continue
-        kept.append(ln)
-    body = "\n".join(kept).strip()
-    replied = False
-    while True:
-        mm = re.match(r"^(?:Re|RE|回复|答复|回答)\s*[:：]\s*", subj)
-        if not mm:
-            break
-        replied, subj = True, subj[mm.end():].strip()
-    subj = re.sub(r"^(?:[\【\[][^\】\]]{1,12}[\】\]]\s*)+", "", subj).strip()
-    task = ""
-    for src in (subj, body):
-        mm = re.search(r"#\d{2,6}", src or "")
-        if mm:
-            task = mm.group(0)
-            break
-    kind = ("回信" if replied else _MAIL_KIND.get(tag, tag or ""))
-    parts = ["来自：" + (want or "未署名")]
-    if kind:
-        parts.append(kind + (" " + task if task else ""))
-    if subj:
-        parts.append("「%s」" % _short(subj, 30))
-    lead = "问" if (tag == "question" and not replied) else "说"
-    return "｜".join(parts), lead, _short(body, 50), body
-
-
-def _incoming_line(name, text):
-    """回答最前面的那一行：谁发来的、是回信还是提问、关于哪个任务、开头说了什么。主人自己打字的照旧写「你」。"""
-    if (name or "").strip() == "你":
-        return "（来自：你）"
-    head, lead, said, _body = _digest_parts(name, text)
-    return ("（%s｜%s：%s）" % (head, lead, said)) if said else ("（%s）" % head)
-
-
-def _merge_details(named):
-    """并进这一轮的几条消息 → 回答里的折叠块。named：[(发件人的名字, 消息原文)]，名字可以是空。
-    纯函数，有测试覆盖。"""
-    parts = ["<summary>并进这一轮的 %d 条消息（点开看原文）</summary>" % len(named)]
-    for i, item in enumerate(named):
-        name, text = (item if isinstance(item, (tuple, list)) else ("", item))
-        head, _lead, _said, body = _digest_parts(name, text)
-        if len(body) > _MERGE_DETAIL_MAX:
-            body = body[:_MERGE_DETAIL_MAX] + "\n…（后面还有 %d 字，这里没有显示）" % (len(body) - _MERGE_DETAIL_MAX)
-        for tag in ("</details", "<details", "</summary", "<summary"):
-            body = re.sub(re.escape(tag), tag[0] + "\u200b" + tag[1:], body, flags=re.I)
-        parts.append("**第 %d 条 · %s**\n\n%s" % (i + 1, head, body or "（空）"))
-    return "\n\n<details>\n" + parts[0] + "\n\n" + "\n\n".join(parts[1:]) + "\n\n</details>\n\n"
 
 
 
 
 
-# ---- 12-13：回答里的文件路径让 Orca 显示成可以点击的链接 ------------------------------------
-# 在 Orca 里实测（让豆包test 回显七种写法）：只有机器人的回答会自动变成链接；路径在磁盘上
-# 存在、并且前后是空格，才会变成链接。另外，路径里点开头的文件夹（.tmp、.orca）前面的那个
-# 反斜杠，在豆包窗口里会被当成排版符号吃掉，路径就错了。
-# 这里做两件事：①路径按原样找不到时，在点开头的文件夹前补一个反斜杠再看，补了以后确实存在
-# 才改用补好的；②路径前后各留一个空格。其它文字原样不动。想关掉：设环境变量 DOUBAO_PATH_FIX=0。
-# ---- 12-13：回答里的文件路径让 Orca 显示成可以点击的链接 ------------------------------------
-# 在 Orca 里实测（让豆包test 回显七种写法）：只有机器人的回答会自动变成链接；路径在磁盘上
-# 存在、并且前后是空格，才会变成链接。另外，路径里点开头的文件夹（.tmp、.orca）前面的那个
-# 反斜杠，在豆包窗口里会被当成排版符号吃掉，路径就错了。
-# 这里做三件事：①路径按原样找不到时，在点开头的文件夹前补一个反斜杠再看，补了以后确实存在
-# 才改用补好的；②路径前后各留一个空格；③不带盘符的路径（如 reports\x.md）在「同一段文字里
-# 出现过的目录、这一轮消息里出现过的目录、会话的工作目录」下面找得到同一个文件时，写成
-# 带盘符的完整路径。其它文字原样不动。想关掉：设环境变量 DOUBAO_PATH_FIX=0。
-_WIN_PATH = r"[A-Za-z]:\\[^\s\"'`<>|，。；、）]*"
+
+
+
+
+
+
+
+
+
+
 _PATH_TAIL = '）」』，。；：、！？)]};,.:!'
-_PUNCT = r'!"#$%&\'()*+,\-./:;<=>?@\[\]^_`{|}~'
 # 不带盘符的路径：至少有一层目录；前一个字符不能是字母、数字、点、斜杠（网址、日期不算）
 _REL_PATH = r"(?<![\w.:/\\~-）」』，。；：、])[\w\-]+(?:[\\/][\w.\-]+)+"
 _ANY_PATH = re.compile("(%s)|(%s)" % (_WIN_PATH, _REL_PATH))
 _REL_FILE = re.compile(r"\.[A-Za-z0-9]{1,8}$")      # 最后一部分要像文件名（带扩展名）
-_path_seen = {}           # 路径 -> (查过的时刻, 在不在)：同一个路径 60 秒内不重复查盘
 
 
-def _path_exists(path):
-    if not path or path.startswith("\\\\"):
-        return False
-    try:
-        now = time.time()
-        hit = _path_seen.get(path)
-        if hit and now - hit[0] < 60:
-            return hit[1]
-        yes = os.path.exists(path)
-        if len(_path_seen) > 5000:
-            _path_seen.clear()
-        _path_seen[path] = (now, yes)
-        return yes
-    except Exception:
-        return False
 
 
-def _md_path(path):
-    """Orca 按 Markdown 显示回答：反斜杠后面跟着标点时会被当成转义符吃掉，写成两个才留得住一个。"""
-    return re.sub(r'\\(?=[%s])' % _PUNCT, r'\\\\', path)
 
 
-def _path_dirs(*texts):
-    """这些文字里出现过的目录（写的是文件就算它所在的目录），按出现先后。只收磁盘上存在的。"""
-    dirs = []
-    for t in texts:
-        if not t:
-            continue
-        for m in re.finditer(_WIN_PATH, t):
-            p = re.sub(r'\\\\(?=[%s])' % _PUNCT, r'\\', m.group())
-            d = p if os.path.isdir(p) else os.path.dirname(p)
-            if d and os.path.isdir(d) and d.lower() not in [x.lower() for x in dirs]:
-                dirs.append(d)
-    return dirs
 
 
 def _fix_paths(text, bases=()):
@@ -471,17 +321,6 @@ def _fix_paths(text, bases=()):
     return "".join(out)
 
 
-def _out_pieces(text, step=400):
-    """长回答分段发出：在空格或换行处断开，免得把一条路径切成两半。"""
-    i = 0
-    while i < len(text):
-        j = min(i + step, len(text))
-        if j < len(text):
-            k = max(text.rfind(" ", i + step // 2, j), text.rfind("\n", i + step // 2, j))
-            if k > i:
-                j = k + 1
-        yield text[i:j]
-        i = j
 
 
 def _hold_from(text):
@@ -524,12 +363,8 @@ _ORCA_MERGED_MAX = 12                                              # 一轮最�
 _ORCA_MERGED_TTL = 1800                                            # 「已并过」的记录留多久（秒）
 
 
-def _qnorm(s) -> str:
-    return re.sub(r"\s+", "", str(s or ""))
 
 
-def _orca_agent_id() -> str:
-    return (os.environ.get("ORCA_AGENT_SESSION_ID") or "").replace("orca_session_id:", "").strip().lower()
 
 
 def _orca_merged_dir() -> str:
@@ -611,33 +446,9 @@ def _orca_merged_seen(text) -> bool:
         return False
 
 
-_ORCA_RUNTIME_JSON = os.environ.get(
-    "ORCA_RUNTIME_JSON",
-    os.path.join(os.environ.get("APPDATA", r"C:\Users\fz\AppData\Roaming"), "orca", "orca-runtime.json"))
 _ORCA_QUEUE_WITHDRAW = os.environ.get("ORCA_QUEUE_WITHDRAW", "1") != "0"   # 设成 0 就不去掉排队里的消息
 
 
-def _orca_runtime_call(method, params):
-    """向 Orca 本机的内部通道发一次请求（一行一个 JSON），拿回它的结果。
-    连接地址和令牌每次都从 Orca 自己写的运行时文件里现读：Orca 重启后这两样都会变。"""
-    with open(_ORCA_RUNTIME_JSON, encoding="utf-8-sig") as fh:
-        doc = json.load(fh)
-    pipe = [t.get("endpoint") for t in doc.get("transports") or [] if t.get("kind") == "named-pipe"][0]
-    with open(pipe, "r+b", buffering=0) as f:
-        f.write((json.dumps({"id": str(uuid.uuid4()), "method": method, "params": params,
-                             "authToken": doc.get("authToken") or ""}) + "\n").encode("utf-8"))
-        end = time.time() + 3
-        buf = b""
-        while time.time() < end and b"\n" not in buf:
-            chunk = f.read(65536)
-            if chunk:
-                buf += chunk
-            else:
-                time.sleep(0.05)
-        reply = json.loads(buf.decode("utf-8", "replace").strip())
-    if not reply.get("ok"):
-        raise RuntimeError(json.dumps(reply.get("error") or reply.get("result"), ensure_ascii=False)[:200])
-    return reply.get("result")
 
 
 def _orca_queue_withdraw(session_id, message_id, _call=None):
@@ -726,23 +537,10 @@ _review_notice_at = {}          # 对方名字 -> 最近发通知的时刻；同
 _REVIEW_NOTICE_MAX = 3
 
 
-def _has_review_text(text):
-    """文字里有没有豆包内容审核的那句提示（整句，或者被截开后的碎片）。"""
-    t = text or ""
-    return "该内容涉嫌违反" in t or ("若有误判" in t and "反馈与举报" in t)
 
 
-_REVIEW_FRAGS = ("该内容涉嫌违反", "请长按本条消息后点击", "反馈与举报", "若有误判", "进行反馈",
-                "豆包使用规范", "使用规范")
-_REVIEW_LABEL_RE = re.compile(r"[（(]来自[:：][^）)\n]{0,40}[）)]")
 
 
-def _rest_after_review(text):
-    """把「来自谁」和内容审核提示的碎片去掉以后剩下的字。"""
-    t = _REVIEW_LABEL_RE.sub("", text or "")
-    for f in sorted(_REVIEW_FRAGS, key=len, reverse=True):
-        t = t.replace(f, "")
-    return re.sub(r"[\s“”\"'‘’。，,、；;：:！!（）()]+", "", t)
 
 
 def _is_review_block(answer):
@@ -865,22 +663,6 @@ def _notify_review_block(name, question, raw, kind="block"):
         _review_notice_at[name] = recent
     return ok
 
-def _owner_typed(raw: str) -> bool:
-    """主人直接在对话里打字发来的消息：不是机器人邮件，也不是群消息。
-
-    群里 @ 的消息认不出当前这句是谁说的，一律不算（照普通优先级）。
-    纯函数，有测试覆盖（tests/test_urgent.py）。
-    """
-    t = raw or ""
-    if not t.strip():
-        return False
-    if "──── From:" in t or "\nSubject:" in t or t.startswith("Subject:"):
-        return False
-    if "quoted_room_history" in t or re.search(r"Original human instruction\s*\(room message", t, re.I):
-        return False
-    if "排队等待" in t:
-        return False             # 桥自己发的排队提示被原样带了回来，不是主人说的话
-    return True
 
 
 def _should_ack(kind: str, sent_by: str, raw: str) -> bool:
@@ -1285,70 +1067,11 @@ def _sender_name(raw, names):
 # 两种都没有的，照旧当作主人发来的。
 SENT_LOG_FILE = os.environ.get("ORCA_SENT_LOG") or os.path.join(
     os.path.dirname(SENDER_MAP_FILE) or HERE, "sent-by-bot.jsonl")
-_LABEL_RE = re.compile(
-    r"^\s*(?:[\【\[](?:加急|打断)[\】\]]\s*)?[（(]来自[:：]\s*([^）)\n]{1,30})[）)]")   # 前面带【加急】也认
 _LABEL_LEAD = re.compile(r"[（(]来自[:：]\s*[^）)\n]{1,30}[）)]\s*")              # 行首的「（来自：某某）」，认标记时跳过它
 
 
-ORCA_DB_FILE = os.environ.get("ORCA_DB_FILE") or os.path.join(
-    os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Roaming"),
-    "orca", "agent-session-domain.db")
 
 
-def _typed_by_host(question, db_file=None, session_id=None, wait=1.2, now=None):
-    """这一句是不是主人在 Orca 窗口里打字发来的：到 Orca 自己的记录里查。
-
-    12-14 实测：Orca 的记录里，主人打字发的消息上带着 typedBy: {by: host}；机器人用 agent send
-    发来的没有这个标记。机器人发消息时没在第一行写「（来自：某某）」、发消息的工具也没留记录的，
-    原来只能当成主人发来的，回答上方就写成「（来自：你）」，还排到队首。现在多这一步。
-    只读打开数据库。返回 True（主人打字）/ False（不是主人打字）/ ""（记录里还没找到这一句）。
-    纯函数，有测试覆盖（tests/test_typed_by_host.py）。
-    """
-    q = re.sub(r"\s+", "", question or "")
-    if len(q) < 2:
-        return ""
-    sid = (session_id or (os.environ.get("ORCA_AGENT_SESSION_ID") or ""))
-    sid = sid.replace("orca_session_id:", "").strip().lower()
-    path = db_file or ORCA_DB_FILE
-    if not sid or not path or not os.path.exists(path):
-        return ""
-    try:
-        import sqlite3
-    except Exception:
-        return ""
-    tail = q[-120:]
-    t0 = time.time() if now is None else now
-    while True:
-        try:
-            con = sqlite3.connect("file:%s?mode=ro" % path.replace("\\", "/"), uri=True, timeout=1)
-            try:
-                rows = con.execute(
-                    "select payload_json from journal_items where session_id=? and message_role='user' "
-                    "order by sequence desc limit 12", (sid,)).fetchall()
-            finally:
-                con.close()
-        except Exception:
-            return ""
-        for (p,) in rows:
-            try:
-                j = json.loads(p)
-            except Exception:
-                continue
-            body = j.get("body") if isinstance(j, dict) else None
-            if not isinstance(body, dict):
-                continue
-            text = "".join(b.get("text") or "" for b in body.get("blocks") or [] if isinstance(b, dict))
-            t = re.sub(r"\s+", "", text)
-            if len(q) < 8:
-                # 短消息（「继续」「好的」）不能用「谁包含谁」去对，要整句一样才算
-                if t == q:
-                    return bool(body.get("typedBy"))
-                continue
-            if len(t) >= 8 and (t[-120:] == tail or t in q or q in t):
-                return bool(body.get("typedBy"))
-        if time.time() - t0 >= wait:
-            return ""
-        time.sleep(0.2)
 
 
 def _echo_sender(question, db_file=None, session_id=None, span=1800, now=None, names=None):
@@ -1404,10 +1127,6 @@ def _echo_sender(question, db_file=None, session_id=None, span=1800, now=None, n
 
 
 
-def _label_sender(question):
-    """正文第一行是不是机器人自己写的「（来自：某某）」；是就返回名字。"""
-    m = _LABEL_RE.match(question or "")
-    return m.group(1).strip() if m else ""
 
 
 def _merged_sender_name(text):
