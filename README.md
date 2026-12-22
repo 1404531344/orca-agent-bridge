@@ -183,6 +183,14 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 - 改后指纹：仓库 `doubao/dbask.py` `FE51D2577A1193BC07E7BA70E1CDCF25` / 135,615 B；`doubao/doubao_acp.py` `4505CBF640630FC15766F190A41644B5`；`tools/watchdog.ps1` `1ED30F12E60897B2B82D4B3EE7C419A0`；`tools/bot_send.py` `47913297F6AD1D59BA54FD073D9194AA`。部署后主豆包 `D:\Tools\db\v2\dbask.py` `FDC7AFAA1690F17C6BAD758E82AC3795`、分身2 `7679D282F83B5C7B5EFC417907A1D8D1`、分身3 `33EC2DE1AB6E27ABE690124031108153`。
 - 备份：改前仓库/部署文件、旧窗口登记和复现截图在 `D:\Repos\_bridge_rollback_20261222\`；部署目录留有 `.bak-deploy-20261222-130234` 等备份，未删除用户主窗口 `0x80588`（豆包大脑）。
 
+#### 模型读取不再新开空白窗（修复回复后豆包浏览器弹到前台）
+
+- 现象（12-22 13:22–13:23 Orca 回归）：两条消息都回复「收到」后，一个标题为「豆包 - 豆包浏览器」、地址为 `doubao://doubao-chat` 的空白首页窗弹到 Orca 前面；随后 9222 出现 3 个同样的空白窗（窗口句柄 70321678 等）。13:23:30 `D:\Tools\db\v2\bridge_window.json` 被写成 `targetId=372F…`、`hwnd=70321678`、`pid=3604`。
+- 根因：`doubao/dbmodel.py` 的 `pick_page()` 调用了 `dbask.pick_page()`（默认 `key=None, create=True`）。回复后 ACP 调 `dbmodel` 刷新模型清单时，主豆包没有 key=None 的共用窗口，`own_window()` 就用 `Doubao.exe --new-window doubao://doubao-chat/chat` 新开空白窗；key 为空时 `clone=False`，既不走 `_hide_new_window()` 也不最小化，直接弹到前台；`load_catalog()` 失败重试 3 次就连开 3 个。
+- 已改（`doubao/dbmodel.py`）：新增 `_pick_existing_page()`，只从已经打开的页面里选（优先 `bridge_windows` 已登记且确实是豆包浏览器窗口的页面，其次带会话号 `/chat/<id>` 的页面），移除 `dbask.pick_page()` 调用；没有可用页面时只报错，绝不新建窗口。已同步部署到 `D:\Tools\db\v2\dbmodel.py`（主豆包/分身共用同一份）。
+- 实测：旧空白窗关闭后单跑 `dbmodel --current-json`，输出 `{"ok": true, "info": "DeepSeek V4.1 Flash | 最高"}`，页面数 4→4、前台不变；13:30:59 并发发给豆包2、豆包test，13:31:25 两条均回「收到」、状态 `done`，全程 55 秒每 0.2 秒采样前台一直是 Orca，未出现新的豆包浏览器窗。
+- 改前/改后指纹：`doubao/dbmodel.py` `378626CACB4B0A5055CFFC59A8F17146` / 14,857 B → `809D81BCD14CF58FEE20AA947EC94919` / 15,770 B；部署文件同哈希；备份 `D:\Repos\_bridge_rollback_20261222\dbmodel_repo_before_nopopup.py` 与 `dbmodel_deployed_before_nopopup.py`。
+
 </details>
 
 ### 2026-12-21

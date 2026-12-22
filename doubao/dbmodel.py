@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 import urllib.request
@@ -32,6 +33,19 @@ CDP = os.environ.get("DOUBAO_CDP", "http://127.0.0.1:9222")
 BTN = '[data-testid="chat_input_action_model"]'
 
 
+def _pick_existing_page(pages, dbask=None):
+    """只从已经打开的页面里选；优先桥登记的专用窗口，其次真实会话页。"""
+    def rank(t):
+        u = t.get("url") or ""
+        conv = bool(re.search(r"/chat/\d{6,}(?:$|[?#])", u))
+        try:
+            reg = bool(dbask and dbask._registered_browser_target(t.get("id") or ""))
+        except Exception:
+            reg = False
+        return (0 if reg else 1, 0 if conv else 1)
+    return sorted(pages, key=rank)[0]
+
+
 def pick_page():
     # 2026-12-11：桥可以用 DOUBAO_CATALOG_PAGE 指定去哪个页面读。
     # 共用窗口停在一个空白的新对话页上时，模型按钮是「快速 / 专家」两个模式，
@@ -42,17 +56,22 @@ def pick_page():
         for t in tabs:
             if t.get("id") == want and t.get("type") == "page":
                 return t
-    # 跟 dbask 连同一个页面（正常是桥专用窗口），不要各挑各的。
+    # 2026-12-22：这里原来调用 dbask.pick_page()（key=None、create=True）。回复后
+    # ACP 调 dbmodel 读模型清单时，主豆包没有共用窗口，dbask 会用
+    # `Doubao.exe --new-window doubao://doubao-chat/chat` 连开空白窗口并弹到前台
+    # （load_catalog 重试 3 次就弹 3 个）。dbmodel 只读，只能选已有页面，绝不新开窗。
     try:
         import dbask
-        return dbask.pick_page()
-    except ImportError:
+        pages = dbask._chat_pages()
+        if pages:
+            return _pick_existing_page(pages, dbask)
+    except Exception:
         pass
     tabs = json.load(urllib.request.urlopen(CDP + "/json"))
     pages = [t for t in tabs if t.get("type") == "page" and "doubao-chat" in t.get("url", "")]
     if not pages:
         raise RuntimeError("找不到豆包聊天页面（CDP %s）" % CDP)
-    return pages[0]
+    return _pick_existing_page(pages)
 
 
 class Picker:
