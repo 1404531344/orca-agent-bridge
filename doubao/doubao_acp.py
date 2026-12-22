@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 
 VERSION = "0.2.0"
 PROTOCOL_VERSION = 1
@@ -1017,6 +1017,84 @@ class WindowLock:
             pass
         self.fh = None
 
+@contextmanager
+def _state_lock(path, timeout=10.0):
+    """按文件路径命名的跨进程互斥量（Windows）。拿不到/非 Windows 就直接放行，不阻塞主流程。
+
+    12-22：同一个豆包桥目录会被主人/分身/多个 bot 的桥进程（每轮一个进程）共用，
+    chat_sessions.json / bot_chats.json / models.json 都是读-改-写；并发落盘会丢更新或
+    留下半截 JSON。用命名互斥量把这些读写串起来，进程退出时系统自动释放。
+    """
+    if os.name != "nt":
+        yield
+        return
+    handle = None
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        k32.WaitForSingleObject.restype = ctypes.c_uint
+        k32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        h = hashlib.md5(os.path.normcase(os.path.abspath(path)).encode("utf-8")).hexdigest()[:16]
+        handle = k32.CreateMutexW(None, False, "DoubaoBridgeState_" + h)
+        if handle:
+            r = k32.WaitForSingleObject(handle, int(timeout * 1000))
+            if r not in (0, 0x80):             # WAIT_OBJECT_0 / WAIT_ABANDONED
+                log("等状态文件锁超时：%s（继续，不阻塞本轮）" % os.path.basename(path))
+                k32.CloseHandle(handle)
+                handle = None
+    except Exception:
+        handle = None
+    try:
+        yield
+    finally:
+        if handle:
+            try:
+                import ctypes
+                k32 = ctypes.windll.kernel32
+                k32.ReleaseMutex(handle)
+                k32.CloseHandle(handle)
+            except Exception:
+                pass
+
+
+def _write_json_atomic(path, data, indent=None):
+    """先写同目录临时文件再 os.replace；写的过程拿同路径的跨进程锁。"""
+    with _state_lock(path, timeout=5.0):
+        d = os.path.dirname(os.path.abspath(path)) or "."
+        try:
+            os.makedirs(d, exist_ok=True)
+        except Exception:
+            pass
+        tmp = "%s.tmp-%d-%d" % (path, os.getpid(), time.time_ns())
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, indent=indent)
+                try:
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                except Exception:
+                    pass
+            last = None
+            for _i in range(10):
+                try:
+                    os.replace(tmp, path)
+                    return
+                except OSError as e:
+                    last = e
+                    time.sleep(0.05 * min(_i + 1, 4))
+            raise last or OSError("os.replace 失败")
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+
+
 # 会话 → 豆包会话 id 的映射。桥是「每轮一个进程」，内存里的东西留不住，
 # 必须落盘，否则下一轮又不知道要切回哪条会话（豆包桌面只有一个窗口，
 # 显示的是用户最后点开的那条 —— 不钉住就会把话发进别的对话里）。
@@ -1032,14 +1110,17 @@ def _load_chat_map() -> dict:
 
 
 def _save_chat_map(sid: str, chat_id: str) -> None:
-    m = _load_chat_map()
-    if chat_id and m.get(sid) != chat_id:
-        m[sid] = chat_id
-        try:
-            with open(SESSION_MAP, "w", encoding="utf-8") as f:
-                json.dump(m, f, ensure_ascii=False, indent=1)
-        except Exception as e:
-            log("保存会话映射失败：%r" % (e,))
+    if not chat_id:
+        return
+    # 跨进程读-改-写：锁住整段，避免两个 bot 同时收尾各写各的、把对方的映射冲掉
+    with _state_lock(SESSION_MAP):
+        m = _load_chat_map()
+        if m.get(sid) != chat_id:
+            m[sid] = chat_id
+            try:
+                _write_json_atomic(SESSION_MAP, m, indent=1)
+            except Exception as e:
+                log("保存会话映射失败：%r" % (e,))
 
 # ------------------------------------------------------------ bot 会话复用
 # 同一个 bot 的常驻设定（system prompt）没变时，没必要每次开新会话都把开头那
@@ -1467,8 +1548,7 @@ def _load_bot_chats() -> dict:
 
 def _save_bot_chats(m: dict) -> None:
     try:
-        with open(BOT_CHATS, "w", encoding="utf-8") as f:
-            json.dump(m, f, ensure_ascii=False, indent=1)
+        _write_json_atomic(BOT_CHATS, m, indent=1)
     except Exception as e:
         log("保存 bot 会话表失败：%r" % (e,))
 
@@ -1515,36 +1595,38 @@ def _write_bot_chat_id(cwd: str, chat_id: str) -> None:
 def _bump_bot_chat(key, chat_id, cwd="") -> None:
     if not chat_id:
         return
-    m = _load_bot_chats()
-    ts = time.strftime("%Y-%m-%d %H:%M:%S")
-    if key:
-        rec = m.get(key) or {}
-        if rec.get("chat_id") != chat_id:
-            m[key] = {"chat_id": chat_id, "turns": 1, "ts": ts}
-        else:
-            rec["turns"] = int(rec.get("turns") or 0) + 1
-            rec["ts"] = ts
-            m[key] = rec
-    if cwd:
-        ck = _cwd_key(cwd)
-        crec = m.get(ck) or {}
-        if crec.get("chat_id") != chat_id:
-            m[ck] = {"chat_id": chat_id, "turns": 1, "ts": ts}
-        else:
-            crec["turns"] = int(crec.get("turns") or 0) + 1
-            crec["ts"] = ts
-            m[ck] = crec
-        _write_bot_chat_id(cwd, chat_id)
-    _save_bot_chats(m)
+    with _state_lock(BOT_CHATS):
+        m = _load_bot_chats()
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        if key:
+            rec = m.get(key) or {}
+            if rec.get("chat_id") != chat_id:
+                m[key] = {"chat_id": chat_id, "turns": 1, "ts": ts}
+            else:
+                rec["turns"] = int(rec.get("turns") or 0) + 1
+                rec["ts"] = ts
+                m[key] = rec
+        if cwd:
+            ck = _cwd_key(cwd)
+            crec = m.get(ck) or {}
+            if crec.get("chat_id") != chat_id:
+                m[ck] = {"chat_id": chat_id, "turns": 1, "ts": ts}
+            else:
+                crec["turns"] = int(crec.get("turns") or 0) + 1
+                crec["ts"] = ts
+                m[ck] = crec
+            _write_bot_chat_id(cwd, chat_id)
+        _save_bot_chats(m)
 
 
 def _forget_bot_chat(key) -> None:
     if not key:
         return
-    m = _load_bot_chats()
-    if m.pop(key, None) is not None:
-        _save_bot_chats(m)
-        log("清掉 bot 会话记录 %s（下次重新开一条）" % key)
+    with _state_lock(BOT_CHATS):
+        m = _load_bot_chats()
+        if m.pop(key, None) is not None:
+            _save_bot_chats(m)
+            log("清掉 bot 会话记录 %s（下次重新开一条）" % key)
 
 
 # ---------------------------------------------------------------- 模型目录
@@ -1734,8 +1816,7 @@ def load_catalog(force=False, quick=False):
         return _prev
     if not data.get("fallback"):
         try:
-            with open(CATALOG_CACHE, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, ensure_ascii=False, indent=1)
+            _write_json_atomic(CATALOG_CACHE, data, indent=1)
         except Exception:
             pass
     return data
@@ -1744,8 +1825,7 @@ def load_catalog(force=False, quick=False):
 def save_catalog(data):
     try:
         data["ts"] = time.time()
-        with open(CATALOG_CACHE, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=1)
+        _write_json_atomic(CATALOG_CACHE, data, indent=1)
     except Exception:
         pass
 
@@ -1753,8 +1833,7 @@ def save_catalog(data):
 def persist_current(data):
     """只把「当前模型/档位」写回缓存，不动 ts（否则模型清单永远不会过期重读）。"""
     try:
-        with open(CATALOG_CACHE, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=1)
+        _write_json_atomic(CATALOG_CACHE, data, indent=1)
     except Exception:
         pass
 
@@ -1788,17 +1867,17 @@ CHOICE_FILE = os.path.join(HERE, "orca_choice.json")
 
 def save_choice(model=None, effort=None):
     try:
-        data = {}
-        if os.path.exists(CHOICE_FILE):
-            with open(CHOICE_FILE, encoding="utf-8") as fh:
-                data = json.load(fh) or {}
-        if model:
-            data["model"] = model
-        if effort:
-            data["effort"] = effort
-        data["ts"] = time.time()
-        with open(CHOICE_FILE, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=1)
+        with _state_lock(CHOICE_FILE):
+            data = {}
+            if os.path.exists(CHOICE_FILE):
+                with open(CHOICE_FILE, encoding="utf-8") as fh:
+                    data = json.load(fh) or {}
+            if model:
+                data["model"] = model
+            if effort:
+                data["effort"] = effort
+            data["ts"] = time.time()
+            _write_json_atomic(CHOICE_FILE, data, indent=1)
     except Exception:
         pass
 
@@ -2397,6 +2476,7 @@ class AcpServer:
             r = subprocess.run(cmd, env=_utf8_env(),
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, timeout=10,
+                               creationflags=NO_WIN,
                                text=True, encoding="utf-8", errors="replace")
             log("已请求豆包停止生成：%r" % ((r.stdout or "").strip()[-40:],))
             return True
@@ -2782,9 +2862,10 @@ class AcpServer:
                     _oldrec = _load_bot_chats().get(_oldk) or {}
                     if _oldrec.get("chat_id"):
                         _rec = _oldrec
-                        _all = _load_bot_chats()
-                        _all[_key] = dict(_oldrec)
-                        _save_bot_chats(_all)
+                        with _state_lock(BOT_CHATS):
+                            _all = _load_bot_chats()
+                            _all[_key] = dict(_oldrec)
+                            _save_bot_chats(_all)
                         log("会话记录迁移 %s -> %s" % (_oldk, _key))
             _cid = _rec.get("chat_id")
             if _cid and int(_rec.get("turns") or 0) < BOT_CHAT_MAX_TURNS:
@@ -3472,12 +3553,11 @@ SESSION_FILE = os.environ.get("DOUBAO_ORCA_SESSION_FILE") or os.path.join(HERE, 
 def dump_agent_session() -> str:
     sid = os.environ.get("ORCA_AGENT_SESSION_ID") or ""
     try:
-        with open(SESSION_FILE, "w", encoding="utf-8") as fh:
-            json.dump({"agentSessionId": sid,
-                       "cliCommand": os.environ.get("ORCA_CLI_COMMAND") or "",
-                       "pid": os.getpid(),
-                       "writtenAt": time.strftime("%Y-%m-%d %H:%M:%S")},
-                      fh, ensure_ascii=False, indent=2)
+        _write_json_atomic(SESSION_FILE, {"agentSessionId": sid,
+                                          "cliCommand": os.environ.get("ORCA_CLI_COMMAND") or "",
+                                          "pid": os.getpid(),
+                                          "writtenAt": time.strftime("%Y-%m-%d %H:%M:%S")},
+                           indent=2)
     except Exception:
         pass
     log("orca agentSessionId：%s" % ((sid[:8] + "…") if sid else "空"))

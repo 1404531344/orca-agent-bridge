@@ -191,6 +191,21 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 - 实测：旧空白窗关闭后单跑 `dbmodel --current-json`，输出 `{"ok": true, "info": "DeepSeek V4.1 Flash | 最高"}`，页面数 4→4、前台不变；13:30:59 并发发给豆包2、豆包test，13:31:25 两条均回「收到」、状态 `done`，全程 55 秒每 0.2 秒采样前台一直是 Orca，未出现新的豆包浏览器窗。
 - 改前/改后指纹：`doubao/dbmodel.py` `378626CACB4B0A5055CFFC59A8F17146` / 14,857 B → `809D81BCD14CF58FEE20AA947EC94919` / 15,770 B；部署文件同哈希；备份 `D:\Repos\_bridge_rollback_20261222\dbmodel_repo_before_nopopup.py` 与 `dbmodel_deployed_before_nopopup.py`。
 
+#### 稳定性加固：共享状态落盘 / 会话隔离兜底 / 后台无窗（12-22 第三轮）
+
+- 多角度复查（并发、隔离、锁、后台、可恢复性）后收口 5 处「平时看不出、并发就出事」的点，行为不变、只加保护：
+  1. **共享 JSON 并发写坏/丢键**：`chat_sessions.json`、`bot_chats.json`、`models.json`、`orca_choice.json` 由同目录多个桥进程（每轮一个进程）同时读-改-写，原来直接 `open(..., "w")`。`doubao_acp.py` 新增 `_state_lock()`（按文件路径命名的 Windows 跨进程互斥量，进程退出自动释放）与 `_write_json_atomic()`（同目录临时文件 + `os.replace`，遇占用重试 10 次）；`_save_chat_map` / `_bump_bot_chat` / `_forget_bot_chat` / 会话记录迁移改为「锁内重读再写」；模型缓存、选择记录、`orca_session.json` 也改原子写。`dbask.py` 的 `_save_win`、`dbask-sent.json`（含 `_mark_sent_answered`）同样改原子写。
+  2. **会话隔离兜底**：`Cdp.__init__` 连本会话专用 target 失败时，原来会去连 `/json/list` 里「下一个活着的页面」（可能是主人或别的 bot 的窗口）。现在带会话键时只重取本会话自己的窗口（必要时按原流程开隐藏专用窗），仍连不上就报错，绝不跨会话。
+  3. **陈旧锁不再空转**：`dbask.with_lock` 超过 30 分钟的陈旧锁原来 `_drop_file` 后直接 `continue`，D 盘删不掉时会死循环。改为删不掉就等 1 秒重试，满 10 次日志记「陈旧锁删不掉」并按退出码 3 放弃（与死进程锁的处理一致）。
+  4. **后台无窗补齐 + 超时**：`doubao_acp.py` 按停兜底 `dbask --stop`、`dbask._doubao_running()` 的 PowerShell 探测补 `CREATE_NO_WINDOW`；`dbmodel.py` 两处 `urlopen` 补 `timeout=5`，CDP 半死不会挂死整轮。
+  5. **回归守护**：新增 `doubao/tests/test_state_hygiene.py`（选页优先级、原子写、并发 8 键映射/6 键 bot 表不丢、死锁清理、陈旧锁有限退出）并加入 `tools/run_tests.py`。
+- **后续改码约束（防复发）**：① 只读模块（`dbmodel.py`）只选已有页面，绝不新开窗；② 带 `--win-key` 的路径绝不退回 `pages[0]` 或任何未登记页面；③ 共享状态文件一律走 `_write_json_atomic()`，读-改-写要套 `_state_lock()`；④ 拉起任何子进程一律带 `NO_WIN` / `CREATE_NO_WINDOW`，并给网络/子进程调用设超时。
+- 实测：`python tools/run_tests.py` 21 项 PASS 21 / FAIL 0（含新增 1 项）；`python -m py_compile` 三文件 + 新测试 rc=0。部署后并发实测（13:50，豆包2/豆包test）：两条均 `accepted`/`admitted_submitted`，13:50:32 / 13:50:50 各回「收到」且状态 `done`；75 秒每 0.2 秒采样窗口列表，新增可见窗口 0 个，专用窗按原流程挪到屏幕外再放回最小化。
+- 已部署：`tools/deploy_doubao.py` 同步主豆包/分身2/分身3（`--check` 全部一致，备份 `.bak-deploy-20261222-134858`）；`D:\Tools\db\v2\dbmodel.py` 同哈希 `FDCC36BE816A449C11B3428AE9915D72`（备份 `dbmodel.py.bak-deploy-20261222-134924`）。已在跑的桥进程（pid 3604/11276/27596，13:22–13:35 启动）仍是旧 `doubao_acp.py`，Orca 重启/新会话后生效；`dbask.py`/`dbmodel.py` 每轮新起，已即时生效。
+- 改前指纹：`doubao/doubao_acp.py` `4505CBF640630FC15766F190A41644B5` / 169,655 B（3518 行）；`doubao/dbask.py` `FE51D2577A1193BC07E7BA70E1CDCF25` / 135,615 B（2810 行）；`doubao/dbmodel.py` `809D81BCD14CF58FEE20AA947EC94919` / 15,770 B；`tools/run_tests.py` `00E827835244CB223FCCF5DF7A909A19`。
+- 改后指纹：`doubao/doubao_acp.py` `40823425391180833A9929487494F7F4` / 172,884 B（3598 行）；`doubao/dbask.py` `235FCE8287E50F8098BF5B4A5858EAD0` / 137,822 B（2863 行）；`doubao/dbmodel.py` `FDCC36BE816A449C11B3428AE9915D72` / 15,866 B；`tools/run_tests.py` `D65B324B599165DCA95243CD2F401950`；新增 `doubao/tests/test_state_hygiene.py` `29E62AC4C6901FD4CE0DB333DE457B29`。
+- 备份：改前副本在 `D:\Repos\_bridge_rollback_20261222\hardening_20261222-134341\`；部署目录由 `deploy_doubao.py` 生成 `.bak-deploy-<时间>` 备份。
+
 </details>
 
 ### 2026-12-21

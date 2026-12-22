@@ -52,7 +52,8 @@ def pick_page():
     # 不是模型清单；桥会换到一个正在真实对话里的页面再读一次。
     want = (os.environ.get("DOUBAO_CATALOG_PAGE") or "").strip()
     if want:
-        tabs = json.load(urllib.request.urlopen(CDP + "/json"))
+        # timeout：CDP 端口在但页面不回话时别让整轮卡死
+        tabs = json.load(urllib.request.urlopen(CDP + "/json", timeout=5))
         for t in tabs:
             if t.get("id") == want and t.get("type") == "page":
                 return t
@@ -67,7 +68,7 @@ def pick_page():
             return _pick_existing_page(pages, dbask)
     except Exception:
         pass
-    tabs = json.load(urllib.request.urlopen(CDP + "/json"))
+    tabs = json.load(urllib.request.urlopen(CDP + "/json", timeout=5))
     pages = [t for t in tabs if t.get("type") == "page" and "doubao-chat" in t.get("url", "")]
     if not pages:
         raise RuntimeError("找不到豆包聊天页面（CDP %s）" % CDP)

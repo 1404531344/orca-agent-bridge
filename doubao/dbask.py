@@ -75,7 +75,8 @@ def _doubao_running() -> bool:
              "Where-Object { $_.ExecutablePath -like 'D:\\doubao\\app*' } | "
              "Select-Object -First 1 -ExpandProperty ProcessId"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-            encoding="utf-8", errors="replace", timeout=25).stdout.strip()
+            encoding="utf-8", errors="replace", timeout=25,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip()
         return bool(out)
     except Exception:
         return False
@@ -126,6 +127,39 @@ def _drop_file(path: str) -> bool:
             return True
         time.sleep(0.1)
     return not os.path.exists(path)
+
+
+def _write_json_atomic(path: str, data, indent=None) -> None:
+    """先写同目录临时文件再 os.replace：读写并发/进程被杀时不会留下半截 JSON。"""
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    tmp = "%s.tmp-%d-%d" % (path, os.getpid(), time.time_ns())
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=indent)
+            try:
+                f.flush()
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        last = None
+        for _i in range(10):
+            try:
+                os.replace(tmp, path)
+                return
+            except OSError as e:
+                last = e
+                time.sleep(0.05 * min(_i + 1, 4))
+        raise last or OSError("os.replace 失败")
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 # ---- 桥专用窗口 ----------------------------------------------------------
@@ -234,8 +268,7 @@ def _save_win(tid: str, hwnd: int | None = None, key=None) -> None:
             owner = os.getpid()
         data = {"targetId": tid, "hwnd": old.get("hwnd") if hwnd is None else hwnd, "pid": owner,
                 "ts": time.time()}
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f)
+        _write_json_atomic(path, data)
     except Exception:
         pass
 
@@ -1220,10 +1253,24 @@ class Cdp:
             self.ws = websocket.create_connection(
                 _page["webSocketDebuggerUrl"], max_size=None,
                 suppress_origin=True, timeout=20)
-        except Exception:
+        except Exception as e0:
             # 12-20 会话隔离：刚关掉的专用窗口可能还残留在 /json/list 里，首个页面连不上
-            # （500 No such target id）；换清单里下一个活着的对话页再连，别整轮报废。
-            last = None
+            # （500 No such target id）。2026-12-22 加固：带会话键时绝不拿「清单里下一个
+            # 活着的页面」凑数——那可能是主人或别的 bot 的窗口；只重建/重连本会话自己的窗口。
+            if self.key:
+                last = e0
+                try:
+                    _p2 = pick_page(None, self.key, True)
+                    if _p2 and (_p2.get("id") or "") != self.tid:
+                        self.ws = websocket.create_connection(
+                            _p2["webSocketDebuggerUrl"], max_size=None,
+                            suppress_origin=True, timeout=20)
+                        self.tid = _p2.get("id") or ""
+                        return
+                except Exception as e2:
+                    last = e2
+                raise RuntimeError("这个会话的专用窗口连不上，不退回其它窗口：%r" % (last,))
+            last = e0
             for _p in _chat_pages():
                 if (_p.get("id") or "") == self.tid:
                     continue
@@ -2294,6 +2341,13 @@ def with_lock(fn):
                 try:
                     if time.time() - os.path.getmtime(lock) > 1800:  # 陈旧锁
                         _drop_file(lock)
+                        if os.path.exists(lock):
+                            # 同样防 D 盘删不掉原地空转：等一下再试，试 10 次仍删不掉就放弃
+                            stale_tries += 1
+                            if stale_tries >= 10:
+                                log("陈旧锁删不掉（%s），本轮放弃" % lock)
+                                return 3
+                            time.sleep(1)
                         continue
                 except OSError:
                     pass
@@ -2343,8 +2397,7 @@ def _mark_sent_answered(ghash: str) -> None:
         d = _read_sent_state(p)
         if d.get("hash") == ghash:
             d["answered"] = True
-            with open(p, "w", encoding="utf-8") as fh:
-                json.dump(d, fh, ensure_ascii=False)
+            _write_json_atomic(p, d)
     except Exception:
         pass
 
@@ -2653,9 +2706,9 @@ def _ask(args) -> int:
 
     # 12-17：记下「这条原文已发进这条会话、还没拿到答案」，给重复发送保护用。
     try:
-        with open(_side_file("dbask-sent.json"), "w", encoding="utf-8") as _gf:
-            json.dump({"hash": _ghash, "ts": time.time(), "chat": expect_chat or "",
-                       "answered": False}, _gf, ensure_ascii=False)
+        _write_json_atomic(_side_file("dbask-sent.json"),
+                           {"hash": _ghash, "ts": time.time(), "chat": expect_chat or "",
+                            "answered": False})
     except Exception as _ge:
         log("写发送记录失败：%r" % (_ge,))
 

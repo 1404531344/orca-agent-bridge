@@ -28,6 +28,7 @@ TESTS = [
     ("doubao-typed-by-host", [r"doubao\tests\test_typed_by_host.py"]),
     ("doubao-timeout-retry", [r"doubao\tests\test_timeout_retry.py"]),
     ("doubao-ask-tail", [r"doubao\tests\test_ask_tail.py"]),
+    ("doubao-state-hygiene", [r"doubao\tests\test_state_hygiene.py"]),
     ("bot-send", [r"tools\test_bot_send.py"]),
     ("who-sent", [r"tools\test_who_sent.py"]),
     ("merge-owner", [r"tools\test_merge_owner.py"]),
