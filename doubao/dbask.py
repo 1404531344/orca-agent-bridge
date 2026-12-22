@@ -107,6 +107,27 @@ def ensure_doubao_with_port(wait=90) -> bool:
     return False
 
 
+def _drop_file(path: str) -> bool:
+    """释放一个运行时文件：先 os.remove；本机对 D 盘删除可能返回成功但文件还在，
+    这时改名成同目录的 .removed-*.bak（内容保留），确保原路径能被重新占用。"""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    if not os.path.exists(path):
+        return True
+    for _i in range(3):
+        dst = "%s.removed-%d-%d-%d.bak" % (path, os.getpid(), int(time.time() * 1000), _i)
+        try:
+            os.replace(path, dst)
+        except OSError:
+            pass
+        if not os.path.exists(path):
+            return True
+        time.sleep(0.1)
+    return not os.path.exists(path)
+
+
 # ---- 桥专用窗口 ----------------------------------------------------------
 # 豆包桌面本来只有一个窗口，桥和你共用它：桥每次发问、等答案时都要把窗口钉回
 # 自己那条会话，你点到别的会话就会被拽回来（2026-12-06 用户反馈「一直锁定那个
@@ -241,7 +262,7 @@ def _sweep_dead_windows(pages) -> None:
                 rec = json.load(f) or {}
             tid = rec.get("targetId") or ""
             if not tid or tid not in by_id:
-                os.remove(os.path.join(WIN_DIR, fn))   # 窗口早就没了，只清登记
+                _drop_file(os.path.join(WIN_DIR, fn))   # 窗口早就没了，只清登记
                 continue
             try:
                 ts = float(rec.get("ts") or 0)
@@ -259,31 +280,10 @@ def _sweep_dead_windows(pages) -> None:
             if _pid_alive(int(rec.get("pid") or 0)):
                 continue                        # 它的桥还在
             _browser_call("Target.closeTarget", {"targetId": tid})
-            os.remove(os.path.join(WIN_DIR, fn))
+            _drop_file(os.path.join(WIN_DIR, fn))
             log("收掉没人用的会话窗口：%s" % fn[:-5])
         except Exception as e:
             log("收会话窗口 %s 没成功：%r" % (fn, e))
-
-
-def _win_title(hwnd: int) -> str:
-    """系统窗口标题（用来区分豆包本体窗口和独立的「豆包浏览器」窗口）。"""
-    if os.name != "nt" or not hwnd:
-        return ""
-    try:
-        import ctypes
-        u = ctypes.windll.user32
-        n = u.GetWindowTextLengthW(hwnd)
-        buf = ctypes.create_unicode_buffer(n + 1)
-        u.GetWindowTextW(hwnd, buf, n + 1)
-        return buf.value or ""
-    except Exception:
-        return ""
-
-
-def _is_browser_window(hwnd: int) -> bool:
-    # 新窗口由 --new-window 拉起时，Windows 标题是「… - 豆包浏览器」；
-    # 豆包本体/分身的普通窗口标题是「… - 豆包」。只认前者，避免把本体当成桥的窗口。
-    return "豆包浏览器" in _win_title(hwnd or 0)
 
 
 def _win_hwnds():
@@ -312,6 +312,48 @@ def _win_hwnds():
         return out
     except Exception:
         return []
+
+
+def _win_title(hwnd: int) -> str:
+    if os.name != "nt" or not hwnd:
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u32 = ctypes.windll.user32
+        buf = ctypes.create_unicode_buffer(256)
+        u32.GetWindowTextW(wintypes.HWND(hwnd), buf, 256)
+        return buf.value
+    except Exception:
+        return ""
+
+
+def _is_browser_window(hwnd: int) -> bool:
+    """只有标题带「豆包浏览器」的才是桥专用窗口；用户主豆包窗口不带这个后缀。"""
+    return bool(hwnd) and "豆包浏览器" in _win_title(hwnd)
+
+
+def _registered_browser_target(tid: str) -> bool:
+    """这个页面是不是已经登记在 bridge_windows 里、且登记窗口确实是豆包浏览器窗口。"""
+    if not tid:
+        return False
+    try:
+        for fn in os.listdir(WIN_DIR):
+            if not fn.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(WIN_DIR, fn), encoding="utf-8") as f:
+                    rec = json.load(f) or {}
+                if (rec.get("targetId") or "") != tid:
+                    continue
+                hwnd = int(rec.get("hwnd") or 0)
+                if hwnd and _is_browser_window(hwnd):
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return False
 
 
 def _app_busy(cdp) -> bool:
@@ -408,6 +450,8 @@ def _find_chat_page(pages, chat_id, name, key=None):
         m = re.search(r"/chat/(\d{6,})(?:$|[?#])", t.get("url") or "")
         if not m or m.group(1) != str(chat_id):
             continue
+        if not _registered_browser_target(t.get("id") or ""):
+            continue                        # 不抢用户主窗口/未登记的页面，只复用桥自己的浏览器窗口
         try:
             wn = _eval_on(t, "window.name") or ""
         except Exception:
@@ -436,39 +480,117 @@ def _doubao_user_data_dir() -> str:
 
 
 def _launch_doubao_window(url: str) -> None:
-    """请已经在跑的豆包主进程开一个独立的「豆包浏览器」新窗口。
+    """请已经在跑的豆包主进程开一个带应用壳的新窗口。
 
-    12-22 实测：CDP Target.createTarget(newWindow) 开出来的是空壳（chrome://…，
-    body 0 字、无输入框）；不带 --new-window 再启动 Doubao.exe 只会在豆包本体窗口
-    里新开一个标签并抢走焦点，桥随后 pin 会话/刷新就会把本体搅乱。带
-    --new-window 才会由主进程开独立的「豆包浏览器」窗口，本体窗口不动。
+    12-22 实测：CDP Target.createTarget(newWindow) 开出来的窗口只有空壳
+    （location.href=chrome://…，body 0 字、无输入框，24 秒都加载不出来）；
+    同一 user-data-dir 再启动一次 Doubao.exe 并带会话 URL，会被单实例交给
+    主进程自己开窗口，约 2-3 秒就能加载出输入框。
     """
     if os.name != "nt" or not os.path.isfile(DOUBAO_EXE):
         raise RuntimeError("找不到豆包程序，无法新开窗口：%s" % DOUBAO_EXE)
-    args = [DOUBAO_EXE, "--remote-debugging-port=%d" % DOUBAO_PORT]
+    # 12-22 回归：不带 --new-window 时，第二次启动会在已有的「豆包浏览器」窗口里
+    # 新开标签页，两个会话连同后来开的窗口共用同一个 HWND，导致并行会话互相打架。
+    args = [DOUBAO_EXE, "--new-window", "--remote-debugging-port=%d" % DOUBAO_PORT]
     ud = _doubao_user_data_dir()
     if ud:
         args.append("--user-data-dir=%s" % ud)
-    args.append("--new-window")
     args.append(url)
     flags = (getattr(subprocess, "DETACHED_PROCESS", 0)
              | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
-    # 12-22：要求后台启动，尽量别把新窗口弹到主人眼前
     si = None
     if os.name == "nt":
-        si = subprocess.STARTUPINFO()
-        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        si.wShowWindow = 7                      # SW_SHOWMINNOACTIVE
+        try:
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 7                     # SW_SHOWMINNOACTIVE：别抢前台
+        except Exception:
+            si = None
     subprocess.Popen(args, cwd=os.path.dirname(DOUBAO_EXE), creationflags=flags,
+                     startupinfo=si,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, startupinfo=si)
+                     stderr=subprocess.DEVNULL)
+
+
+class _WindowCreateLock:
+    """跨进程串行化「新开窗口」：两个会话同时开窗时，避免同时看到同一个新 target 都去认领。"""
+
+    def __init__(self, name: str, timeout: float = 60.0):
+        self.name = name
+        self.timeout = timeout
+        self.handle = None
+
+    def __enter__(self):
+        if os.name != "nt":
+            return self
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+            k32.CreateMutexW.restype = ctypes.c_void_p
+            k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            k32.WaitForSingleObject.restype = ctypes.c_uint
+            k32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            self.handle = k32.CreateMutexW(None, False, self.name)
+            if not self.handle:
+                return self
+            r = k32.WaitForSingleObject(self.handle, int(self.timeout * 1000))
+            if r not in (0, 0x80):                 # WAIT_OBJECT_0 / WAIT_ABANDONED
+                log("等新窗口创建锁超时：%s" % self.name)
+                k32.CloseHandle(self.handle)
+                self.handle = None
+        except Exception as e:
+            log("拿新窗口创建锁失败，按无锁继续：%r" % (e,))
+            self.handle = None
+        return self
+
+    def __exit__(self, *exc):
+        if self.handle and os.name == "nt":
+            try:
+                import ctypes
+                k32 = ctypes.windll.kernel32
+                k32.ReleaseMutex(self.handle)
+                k32.CloseHandle(self.handle)
+            except Exception:
+                pass
+            self.handle = None
+        return False
+
+
+def _hide_new_window(hwnd: int, home=None) -> None:
+    """新开的窗口在加载时先透明着挪到屏幕外：用户看不到，页面照常渲染加载。"""
+    if os.name != "nt" or not hwnd:
+        return
+    try:
+        u32, ctypes, wintypes = _u32()
+        if home is None:
+            r = wintypes.RECT()
+            u32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(r))
+            home = (r.left, r.top, r.right, r.bottom)
+        left = int(home[0])
+        _alpha(hwnd, True)
+        try:
+            u32.ShowWindow(wintypes.HWND(hwnd), 4)          # SW_SHOWNOACTIVE
+            for _ in range(6):
+                u32.SetWindowPos(wintypes.HWND(hwnd), 0, left, _OFF_Y, 0, 0,
+                                 0x0001 | 0x0004 | 0x0010)
+                rr = wintypes.RECT()
+                u32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rr))
+                if rr.top > 8000 and not u32.IsIconic(wintypes.HWND(hwnd)):
+                    break
+                time.sleep(0.03)
+        finally:
+            _alpha(hwnd, False)
+    except Exception as e:
+        log("把新窗口先藏到屏幕外没成功：%r" % (e,))
 
 
 def own_window(pages, key=None, create=True):
-    """返回这个会话专用「豆包浏览器」窗口对应的页面；还没有就新开一个。
+    """返回这个会话专用窗口对应的页面；还没有就新开一个（后台打开，不抢焦点）。
 
-    12-22：一律用独立的「豆包浏览器」窗口，绝不复用豆包本体窗口里的标签页：
-    本体的标签页被桥 pin 会话/刷新时，用户打开新对话会一直被导航回去刷新。
+    key：会话键（桥用 --win-key 传来的 Orca 会话编号）。空 = 共用方式，用原来那一个。
+    create=False 时只找不开（按停用：正在生成的那一轮一定已经有窗口了）。
     """
     k = _safe_key(key)
     name = _win_name(key)
@@ -479,122 +601,153 @@ def own_window(pages, key=None, create=True):
     except Exception:
         rec = {}
     saved = rec.get("targetId") or ""
-    try:
-        saved_hwnd = int(rec.get("hwnd") or 0)
-    except Exception:
-        saved_hwnd = 0
-    if saved:
+    saved_hwnd = int(rec.get("hwnd") or 0)
+    if saved and saved_hwnd and _is_browser_window(saved_hwnd):
         for t in pages:
             if t.get("id") == saved:
-                # 只复用真正的豆包浏览器窗口；旧记录（hwnd=0 或本体窗口的句柄）不复用。
-                if saved_hwnd and _is_browser_window(saved_hwnd):
-                    _save_win(t["id"], saved_hwnd, key=key)
-                    return t
-                log("登记的会话页面不在豆包浏览器窗口里，弃用并新开豆包浏览器窗口")
-                break
-    if not create:
-        raise RuntimeError("这个会话还没有自己的豆包浏览器窗口")
-
-    if k:
-        _sweep_dead_windows(pages)
-    # 先记下现有所有对话页所在的 windowId：新页面必须落在一个新窗口里，
-    # 如果只是本体窗口里新开的标签（windowId 相同），一律不碰。
-    before_ids = {t.get("id") for t in pages}
-    before_wins = set()
+                _save_win(t["id"], None, key=key)
+                return t
     for t in pages:
+        if not _registered_browser_target(t.get("id") or ""):
+            continue                        # 不抢用户主窗口；只认已登记的豆包浏览器窗口
         try:
-            wid = _browser_call("Browser.getWindowForTarget",
-                                {"targetId": t["id"]}).get("windowId")
-            if wid:
-                before_wins.add(wid)
+            if _eval_on(t, "window.name") == name:
+                _save_win(t["id"], key=key)
+                return t
         except Exception:
             pass
+    # 2026-12-21：优先复用这个会话已经开着的窗口，避免每次都新开导致窗口越堆越多、
+    # 也避免新开失败时白等 45 秒才退回共用窗口。
+    t = _find_chat_page(pages, WANT_CHAT, name, key)
+    if t:
+        return t
+    if not create:
+        raise RuntimeError("这个会话还没有自己的窗口")
+
+    # 分身、以及按会话新开的窗口，都最小化：不在屏幕上露面。
     clone = _is_clone() or bool(k)
-    # 2026-12-22：CDP Target.createTarget 开的窗口只是空壳；不带 --new-window 启动
-    # 只会在本体窗口加标签。用 --new-window 才得到独立的「豆包浏览器」窗口。
+    # 2026-12-22：CDP Target.createTarget 开的窗口只是空壳；单实例 URL 在不带
+    # --new-window 时又会把第二个会话开成同一窗口的新标签页。这里用 --new-window
+    # 保证每条会话一个独立顶层窗口，并用命名互斥量把并发开窗串行化，避免两个
+    # 会话同时抢到同一个新 target。
     _open_url = ("doubao://doubao-chat/chat/%s" % WANT_CHAT) if WANT_CHAT else "doubao://doubao-chat/chat"
-    last = "新开的豆包浏览器窗口没有加载出来"
-    for _attempt, _wait in enumerate((8, 12), 1):
-        before = set(_win_hwnds())       # 用来认出新窗口的系统句柄
+    last = "新开的豆包窗口没有加载出来"
+    with _WindowCreateLock("DoubaoBridgeWinCreate_%d" % DOUBAO_PORT, 60):
         try:
-            _launch_doubao_window(_open_url)
-        except Exception as e:
-            last = "请豆包新开浏览器窗口失败：%r" % (e,)
-            log(last)
-            break
-        log("已请豆包新开一个豆包浏览器窗口%s%s" % ("（会话 %s）" % k if k else "",
-                                        "（最小化，发问时才悄悄还原）" if clone else ""))
-        t0 = time.time()
-        found = None
-        seen = set()
-        while time.time() - t0 < _wait:
-            time.sleep(0.2)
-            # 12-22：新窗一露面就立刻最小化（SW_SHOWMINNOACTIVE），别停在屏幕/前台
+            fresh_pages = _chat_pages()
+            if k:
+                _sweep_dead_windows(fresh_pages)
+            _blank_page_cleanup(fresh_pages)
+        except Exception:
+            pass
+        for _attempt, _wait in enumerate((8, 12), 1):
+            before_ids = {t.get("id") for t in _chat_pages()}
+            before = set(_win_hwnds())       # 用来认出新窗口的系统句柄
             try:
-                import ctypes as _ct
-                for _h in _win_hwnds():
-                    if _h not in before and not _ct.windll.user32.IsIconic(_h):
-                        _ct.windll.user32.ShowWindow(_h, 7)
-            except Exception:
-                pass
-            for t in _chat_pages():
-                tid_now = t.get("id") or ""
-                if tid_now in before_ids:
-                    continue
-                seen.add(tid_now)
-                if WANT_CHAT and ("/chat/%s" % WANT_CHAT) not in (t.get("url") or ""):
-                    continue
+                _launch_doubao_window(_open_url)
+            except Exception as e:
+                last = "请豆包新开窗口失败：%r" % (e,)
+                log(last)
+                break
+            log("已为桥新开一个豆包窗口%s%s" % ("（会话 %s）" % k if k else "",
+                                            "（最小化，发问时才悄悄还原）" if clone else ""))
+            t0 = time.time()
+            found = None
+            seen = set()
+            hidden = {}
+            while time.time() - t0 < _wait:
+                if clone:
+                    try:
+                        import ctypes
+                        from ctypes import wintypes
+                        u32 = ctypes.windll.user32
+                        for h in _win_hwnds():
+                            if h in before or h in hidden or not _is_browser_window(h):
+                                continue
+                            r = wintypes.RECT()
+                            u32.GetWindowRect(wintypes.HWND(h), ctypes.byref(r))
+                            if r.right - r.left < 200 or r.bottom - r.top < 200:
+                                home = (_HOME[0], _HOME[1], _HOME[0] + 760, _HOME[1] + 560)
+                            else:
+                                home = (r.left, r.top, r.right, r.bottom)
+                            hidden[h] = home
+                            _hide_new_window(h, home)
+                    except Exception:
+                        pass
+                time.sleep(0.15)
+                for t in _chat_pages():
+                    tid_now = t.get("id") or ""
+                    if tid_now in before_ids:
+                        continue
+                    seen.add(tid_now)
+                    if WANT_CHAT and ("/chat/%s" % WANT_CHAT) not in (t.get("url") or ""):
+                        continue
+                    try:
+                        if _eval_on(t, "!!document.querySelector(%r)" % SEL_EDITOR):
+                            found = t
+                            break
+                    except Exception:
+                        pass
+                if found:
+                    break
+            if found:
+                tid = found["id"]
                 try:
-                    _wid_now = _browser_call("Browser.getWindowForTarget",
-                                             {"targetId": tid_now}).get("windowId")
-                except Exception:
-                    _wid_now = None
-                if _wid_now in before_wins:
-                    continue          # 落进了豆包本体窗口的新标签，不认领
-                try:
-                    if _eval_on(t, "!!document.querySelector(%r)" % SEL_EDITOR):
-                        found = t
-                        break
+                    _eval_on(found, "window.name=%r" % name)
                 except Exception:
                     pass
-            if found:
-                break
-        if found:
-            tid = found["id"]
-            try:
-                _eval_on(found, "window.name=%r" % name)
-            except Exception:
-                pass
-            new = [h for h in _win_hwnds() if h not in before]
-            browser_new = [h for h in new if _is_browser_window(h)]
-            hwnd = browser_new[0] if browser_new else (new[0] if len(new) == 1 else 0)
-            _save_win(tid, hwnd, key=key)
-            log("豆包浏览器窗口已就绪（hwnd=%s）" % (hwnd or "?"))
-            _minimize_own_window(tid, hwnd)     # 12-22：自己的窗一律放后台（最小化、不激活）
-            return found
-        last = "新开的豆包浏览器窗口 %d 秒内没有加载出来" % _wait
-        for tid_now in seen:
-            try:
-                _browser_call("Target.closeTarget", {"targetId": tid_now})
-            except Exception as e:
-                log("关掉没加载出来的窗口没成功：%r" % (e,))
-        log("新开的豆包浏览器窗口 %d 秒内没有加载出来，已关掉它，再试一次" % _wait)
+                new = [h for h in _win_hwnds() if h not in before and _is_browser_window(h)]
+                if len(new) == 1:
+                    hwnd = new[0]
+                else:
+                    hid = [h for h in hidden if h in _win_hwnds()]
+                    hwnd = hid[0] if len(hid) == 1 else 0
+                _save_win(tid, hwnd, key=key)
+                if hwnd and clone:
+                    home = hidden.get(hwnd)
+                    if not home:
+                        try:
+                            import ctypes
+                            from ctypes import wintypes
+                            u32 = ctypes.windll.user32
+                            r = wintypes.RECT()
+                            u32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(r))
+                            home = (r.left, r.top, r.right, r.bottom)
+                        except Exception:
+                            home = (_HOME[0], _HOME[1], _HOME[0] + 760, _HOME[1] + 560)
+                    _minimize_at_home(hwnd, {"home": home})
+                return found
+            last = "新开的豆包窗口 %d 秒内没有加载出来" % _wait
+            for tid_now in seen:
+                try:
+                    _browser_call("Target.closeTarget", {"targetId": tid_now})
+                except Exception as e:
+                    log("关掉没加载出来的窗口没成功：%r" % (e,))
+            log("新开的豆包窗口 %d 秒内没有加载出来，已关掉它，再试一次" % _wait)
     raise RuntimeError(last)
 
 
 def pick_page(pages=None, key=None, create=True):
-    """桥该连哪个豆包页面：只认这个会话专用的「豆包浏览器」窗口，绝不动豆包本体。"""
+    """桥该连哪个豆包页面：优先这个会话的专用窗口，退而求其次用原来的那个页面。"""
     pages = _chat_pages() if pages is None else pages
-    if OWN_WINDOW:
+    if OWN_WINDOW and pages:
         try:
             return own_window(pages, key, create)
         except Exception as e:
             if not create:
                 raise
-            # 12-22：专用豆包浏览器窗口不可用时不再退回 pages[0]（那多半是用户正开着的
-            # 豆包本体页面，一 pin/刷新就会把人家的新对话一直刷新）。宁可这一轮不发。
-            log("专用豆包浏览器窗口不可用，本轮不动豆包本体：%r" % (e,))
-            raise
+            if _safe_key(key):
+                # 有会话键时绝不退回共用窗口：那可能正是主人正在看的主豆包窗口，
+                # 把桥的整段 Payload 填进去会污染主对话。宁可这一轮报错重试。
+                log("桥专用窗口不可用，本轮不退回主窗口：%r" % (e,))
+                raise
+            log("桥专用窗口不可用，退回共用窗口（发问时仍会切回桥的会话）：%r" % (e,))
+            # 手上这份页面清单是新开窗口之前取的，里面的窗口可能刚被收掉，
+            # 拿它去连会报「No such target id」，这一轮直接没有回答。重新取一份。
+            try:
+                pages = _chat_pages()
+            except Exception:
+                pass
     if not pages:
         log("这个豆包（或分身）里没有打开着的对话页，没法发问：先把它的窗口打开")
         raise RuntimeError("没有豆包对话页")
@@ -888,34 +1041,6 @@ def restore_doubao_window(own_hwnd: int | None = None, tid: str = ""):
     返回被还原的窗口标题列表（空列表 = 本来就没最小化 / 不是 Windows）。
     """
     own_target = _is_own_target(tid)
-    # 12-22：独立的「豆包浏览器」窗口挪到屏幕外时，新版前端的 pointer/模型浮层/发送
-    # 按钮点不动（实测 set_model 返回「模型浮层打不开」，发送键点了草稿不走）。
-    # 对豆包浏览器窗口改成：需要发问时像普通窗口一样还原到屏幕上但不抢前台（放最底层），
-    # 本轮结束再最小化；已经在屏幕上的就原地用，不挪走。
-    if tid and own_target:
-        hwnd = _saved_hwnd(tid)
-        if hwnd and _is_browser_window(hwnd):
-            try:
-                u32, ctypes, p = _placement(hwnd)
-                if u32.IsIconic(hwnd):
-                    home = tuple(int(v) for v in (p.rc.left, p.rc.top, p.rc.right, p.rc.bottom))
-                    if home[2] - home[0] < 200 or home[3] - home[1] < 200 or home[0] < -5000:
-                        home = (_HOME[0], _HOME[1], _HOME[0] + 1100, _HOME[1] + 780)
-                    u32.ShowWindow(hwnd, 4)                    # SW_SHOWNOACTIVATE：还原但不抢前台
-                    # 12-22：旧 flags 带 SWP_NOZORDER(0x4)，HWND_BOTTOM 根本不生效→窗口还原后仍压在最上面。
-                    # 去掉 NOZORDER，真正压到最底层且不激活、不抢焦点。
-                    for _z in range(3):
-                        u32.SetWindowPos(hwnd, 1, home[0], home[1], 0, 0,
-                                         0x0001 | 0x0010 | 0x0400 | 0x4000)  # NOSIZE|NOACTIVATE|NOSENDCHANGING|ASYNCWINDOWPOS
-                        if u32.GetForegroundWindow() != hwnd:
-                            break
-                        time.sleep(0.05)
-                    _UNMINIMIZED.append(hwnd)
-                    log("窗口原先最小化，已在后台还原豆包浏览器窗口")
-                    return ["豆包浏览器窗口"]
-            except Exception as e:
-                log("后台还原豆包浏览器窗口失败：%r" % (e,))
-            return []
     if tid and (own_target or not own_hwnd):
         try:
             if own_target:
@@ -1096,17 +1221,21 @@ class Cdp:
                 _page["webSocketDebuggerUrl"], max_size=None,
                 suppress_origin=True, timeout=20)
         except Exception:
-            # 12-22：首选目标连不上时，只能重挑本会话自己的豆包浏览器窗口/页面；
-            # 不能遍历所有对话页去连——那会连到用户正开着的豆包本体标签页。
+            # 12-20 会话隔离：刚关掉的专用窗口可能还残留在 /json/list 里，首个页面连不上
+            # （500 No such target id）；换清单里下一个活着的对话页再连，别整轮报废。
             last = None
-            try:
-                _p2 = self._pick(self.key, False)
-                self.ws = websocket.create_connection(
-                    _p2["webSocketDebuggerUrl"], max_size=None,
-                    suppress_origin=True, timeout=20)
-                self.tid = _p2.get("id") or ""
-            except Exception as e:
-                last = e
+            for _p in _chat_pages():
+                if (_p.get("id") or "") == self.tid:
+                    continue
+                try:
+                    self.ws = websocket.create_connection(
+                        _p["webSocketDebuggerUrl"], max_size=None,
+                        suppress_origin=True, timeout=20)
+                    self.tid = _p.get("id") or ""
+                    break
+                except Exception as e:
+                    last = e
+            else:
                 raise last or RuntimeError("没有可连的豆包页面")
 
     @staticmethod
@@ -1368,6 +1497,72 @@ class Cdp:
             return True
 
     # ---- 动作 ----
+    def _click_xy(self, x, y):
+        for _t in ("mouseMoved", "mousePressed", "mouseReleased"):
+            self.call("Input.dispatchMouseEvent",
+                      {"type": _t, "x": float(x), "y": float(y),
+                       "button": "left", "clickCount": 1})
+            time.sleep(0.12)
+
+    def ensure_cloud_mode(self, timeout=6.0) -> str:
+        """工作会话若绑在「工作 · 本地电脑」，先切到「工作 · 云电脑」。
+
+        豆包桌面版同一个账号同一时间只允许一个会话占用本地电脑；别的会话正在干活时，
+        在绑了本地电脑的会话里点发送会弹「请稍后再试」，草稿留在输入框，桥会误判发送失败。
+        实测「工作 · 云电脑」既能读本机 D:\\ 文件、命令仍在本机执行（hostname=LAPTOP-0UBBTGQC），
+        又能和其它窗口同时生成，所以桥在发送前统一做这一步。
+        """
+        try:
+            chip = (self.js(
+                "(()=>{const b=document.querySelector('[data-testid=\"chat_input_action_mode\"]');"
+                "return b?(b.innerText||'').trim():''})()") or "").strip()
+            if not chip:
+                return ""
+            if ("LAPTOP-" not in chip) and ("本地电脑" not in chip):
+                return chip
+            item_js = (
+                "(()=>{const es=[...document.querySelectorAll('[role=\"menuitem\"]')]"
+                ".filter(e=>{const r=e.getBoundingClientRect();"
+                "const t=(e.innerText||'').trim().replace(/\\s+/g,' ');"
+                "return r.width>50&&r.height>20&&t.includes('云电脑')&&t.length<30});"
+                "const e=es[es.length-1];if(!e)return '';"
+                "const r=e.getBoundingClientRect();"
+                "return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2})})()")
+            if not self.js(item_js):
+                b = self.js(
+                    "(()=>{const b=document.querySelector('[data-testid=\"chat_input_action_mode\"]');"
+                    "if(!b)return '';const r=b.getBoundingClientRect();"
+                    "return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2})})()")
+                if not b:
+                    return chip
+                d = json.loads(b)
+                self._click_xy(d["x"], d["y"])
+                time.sleep(0.7)
+            item = self.js(item_js)
+            if not item:
+                log("切「工作 · 云电脑」：没找到菜单项（当前工作环境 %s）" % chip)
+                return chip
+            di = json.loads(item)
+            self._click_xy(di["x"], di["y"])
+            t0 = time.time()
+            while time.time() - t0 < timeout:
+                time.sleep(0.25)
+                cur = (self.js(
+                    "(()=>{const b=document.querySelector('[data-testid=\"chat_input_action_mode\"]');"
+                    "return b?(b.innerText||'').trim():''})()") or "").strip()
+                if cur == "云电脑":
+                    time.sleep(0.4)
+                    log("工作环境从「%s」切到「云电脑」（本地电脑被其它会话占用时会拒发）" % chip)
+                    return cur
+            cur = (self.js(
+                "(()=>{const b=document.querySelector('[data-testid=\"chat_input_action_mode\"]');"
+                "return b?(b.innerText||'').trim():''})()") or "").strip()
+            log("切「工作 · 云电脑」没生效：%s → %s" % (chip, cur or "?"))
+            return cur
+        except Exception as e:
+            log("切「工作 · 云电脑」失败：%r" % (e,))
+            return ""
+
     def _focus_editor(self) -> bool:
         """把焦点真正放到编辑器上。
 
@@ -1437,31 +1632,6 @@ class Cdp:
             "r.selectNodeContents(e);s.removeAllRanges();s.addRange(r);"
             "document.execCommand('delete',false,null);return 1})()" % SEL_EDITOR)
 
-    def _toast_busy(self) -> str:
-        """12-22：本地电脑被另一个会话占用时，豆包点发送会弹「请稍后再试」而草稿不动。
-        这时再点真实鼠标/回车也只是重复弹提示，应立刻收手。"""
-        r = self.js(
-            "(()=>{const bs=[...document.querySelectorAll('div,span,p')];"
-            "for(const e of bs){if(e.children.length)continue;const t=(e.textContent||'').trim();"
-            "if(!t||t.length>40||!/请稍后再试|操作太频繁|发送太频繁/.test(t))continue;"
-            "const s=getComputedStyle(e),b=e.getBoundingClientRect();"
-            "if(s.display!=='none'&&s.visibility!=='hidden'&&b.width>0&&b.height>0)return t}"
-            "return ''})()")
-        return (r or "").strip()
-
-    def _wait_send_result(self, seconds: float) -> str:
-        """等发送结果：草稿消失=clicked；弹「请稍后再试」=busy；到最后没结果=空串。"""
-        t0 = time.time()
-        while time.time() - t0 < seconds:
-            if not (self.draft() or "").strip():
-                return "clicked"
-            _b = self._toast_busy()
-            if _b:
-                log("发送被豆包拒绝：%s" % _b)
-                return "busy"
-            time.sleep(0.2)
-        return ""
-
     def _draft_gone(self, seconds: float) -> bool:
         """等草稿从输入框消失。刚还原的最小化窗口里，豆包处理发送要慢一些，
         只等零点几秒会误判成「没发出去」（2026-12-10 23:46 实测：判了放弃，那句话却发出去并生成了）。"""
@@ -1472,29 +1642,8 @@ class Cdp:
             time.sleep(0.2)
         return False
 
-    def _real_click_el(self, js_find: str) -> bool:
-        """用 CDP 真实鼠标事件点元素中心（部分新版前端不认 JS 的 .click()）。"""
-        r = self.js(
-            "(()=>{const bs=%s;if(!bs)return '';const b=bs.getBoundingClientRect();"
-            "if(!b.width||!b.height)return '';"
-            "return JSON.stringify({x:Math.round(b.x+b.width/2),y:Math.round(b.y+b.height/2)})})()"
-            % js_find)
-        if not r:
-            return False
-        try:
-            d = json.loads(r)
-        except Exception:
-            return False
-        self.call("Input.dispatchMouseEvent",
-                  {"type": "mouseMoved", "x": d["x"], "y": d["y"]})
-        for t in ("mousePressed", "mouseReleased"):
-            self.call("Input.dispatchMouseEvent",
-                      {"type": t, "x": d["x"], "y": d["y"],
-                       "button": "left", "clickCount": 1})
-            time.sleep(0.05)
-        return True
-
     def send(self, text: str) -> str:
+        self.ensure_cloud_mode()
         self._focus_editor()
         self.clear_editor()
         self.call("Input.insertText", {"text": text})
@@ -1510,45 +1659,27 @@ class Cdp:
             if r == "clicked":
                 # 点了不等于发出去了：实测按钮 click 后草稿仍留在输入框（ProseMirror），
                 # 桥却当成功，于是每轮都「已发送 → 等 0 字 → 超时」。这里必须核对草稿。
-                # 12-22：等到 2.4 秒，让「请稍后再试」toast（约 2 秒后出现）也被抓住。
-                res = self._wait_send_result(2.4)
-                if res == "clicked":
+                if self._draft_gone(2.0):
                     return "clicked"
-                if res == "busy":
-                    return "busy"
-                # 12-22：新版本前端对 JS .click() 不一定认，改用 CDP 真实鼠标事件再点一次。
-                log("JS 点发送后草稿还在，改真实鼠标点发送键")
-                try:
-                    if self._real_click_el(
-                            "[...document.querySelectorAll(%r)].filter(b=>b.offsetParent!==null)"
-                            ".slice(-1)[0]" % SEL_SEND):
-                        res = self._wait_send_result(2.5)
-                        if res == "clicked":
-                            return "clicked"
-                        if res == "busy":
-                            return "busy"
-                except Exception as e:
-                    log("真实鼠标点发送键失败：%r" % (e,))
+                if self.js("document.body.innerText.includes('请稍后再试')"):
+                    log("页面弹「请稍后再试」（本地电脑被其它会话占用 / 服务忙），草稿还在")
                 log("点了发送但草稿还在，改按 Enter")
                 break
         # 「新工作任务」页面是 ProseMirror 编辑器，没有 chat_input_send_button：
         # 回车即发送。草稿还在就说明没提交成功，照旧报 no-button。
         try:
             for _t in ("keyDown", "keyUp"):
-                ev = {"type": _t, "key": "Enter", "code": "Enter",
-                      "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13}
-                if _t == "keyDown":
-                    ev["text"] = "\r"       # 12-22：带 text 才是完整回车，部分页面只认这个
-                self.call("Input.dispatchKeyEvent", ev)
+                self.call("Input.dispatchKeyEvent",
+                          {"type": _t, "key": "Enter", "code": "Enter",
+                           "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13})
                 time.sleep(0.05)
-            res = self._wait_send_result(4.0)
-            if res == "clicked":
+            if self._draft_gone(4.0):
                 log("没找到发送按钮，已用 Enter 提交")
                 return "clicked"
-            if res == "busy":
-                return "busy"
         except Exception as e:
             log("Enter 提交失败：%r" % (e,))
+        if self.js("document.body.innerText.includes('请稍后再试')"):
+            log("页面弹「请稍后再试」（本地电脑被其它会话占用 / 服务忙），本轮未发出")
         return "no-button"
     def new_task(self) -> bool:
         """开一个「新工作任务」，并确认会话真的切过去了。
@@ -1939,7 +2070,7 @@ def save_draft(text: str) -> str:
         olds = sorted(glob.glob(os.path.join(DRAFTS_DIR, "draft-*.txt")))
         for old in olds[:-20]:
             try:
-                os.remove(old)
+                _drop_file(old)
             except OSError:
                 pass
         return p
@@ -2064,19 +2195,13 @@ def _take_stop_flag() -> bool:
     flag = _stop_flag()
     try:
         if time.time() - os.path.getmtime(flag) > STOP_FLAG_TTL:
-            try:
-                os.remove(flag)
-            except OSError:
-                pass
+            _drop_file(flag)
             return False
     except OSError:
         return False
     if not os.path.exists(flag):
         return False
-    try:
-        os.remove(flag)
-    except OSError:
-        pass
+    _drop_file(flag)
     return True
 
 
@@ -2155,10 +2280,7 @@ def with_lock(fn):
                     pid = 0
                 if pid and pid != os.getpid() and not _pid_alive(pid):
                     log("清掉已经死掉的 dbask 留下的锁（pid %d）" % pid)
-                    try:
-                        os.remove(lock)
-                    except OSError:
-                        pass
+                    _drop_file(lock)
                     if os.path.exists(lock):
                         # 12-12：有的运行环境里对 D 盘的删除不生效（不报错，文件还在）。
                         # 原来这里会原地空转：一秒写几十行日志，也走不到「等锁超时放弃」。
@@ -2171,7 +2293,7 @@ def with_lock(fn):
                     continue
                 try:
                     if time.time() - os.path.getmtime(lock) > 1800:  # 陈旧锁
-                        os.remove(lock)
+                        _drop_file(lock)
                         continue
                 except OSError:
                     pass
@@ -2192,10 +2314,7 @@ def with_lock(fn):
         try:
             return fn(args)
         finally:
-            try:
-                os.remove(lock)
-            except OSError:
-                pass
+            _drop_file(lock)
 
     return wrapper
 
@@ -2320,10 +2439,7 @@ def _ask(args) -> int:
 
     # 清掉上一轮遗留的停止标记：那个进程已经退出，没人消费它，
     # 留着会让这一轮刚发出去就被自己按停（2026-12-05 踩过）。
-    try:
-        os.remove(_stop_flag())
-    except OSError:
-        pass
+    _drop_file(_stop_flag())
 
     # 12-17：--attach-only —— 只等这条会话里已经在跑的回答，不上屏也不发送。
     # 豆包长任务期间页面一直 0 字，dbask 到首字超时先退出；上层超时重试必须走这里接着等，
@@ -2442,7 +2558,7 @@ def _ask(args) -> int:
     before_count = cdp.answer_count()
     st = cdp.send(q)
     for _retry in range(2):
-        if st in ("clicked", "busy"):
+        if st == "clicked":
             break
         # 12-07 10:03 实测：窗口被最小化或被别的窗口挡住时 send 返回非 clicked，
         # 桥直接报「没找到发送按钮」，整轮白丢。这里还原窗口后再试两次。
@@ -2459,30 +2575,13 @@ def _ask(args) -> int:
         except Exception:
             pass
         st = cdp.send(q)
-    if st == "clicked":
-        log("已发送：%s" % q[:60])
+    log("已发送（%s）：%s" % (st, q[:60]))
     if st != "clicked":
-        # 12-22：没点上发送键就收手；但要把本轮塞进输入框的原文清掉，否则用户打开
-        # 豆包会看到整段 Orca 邮件壳（[Payload...][Reply...][Agent mail...]）卡在输入框里。
-        try:
-            _left = (cdp.draft() or "").strip()
-            if _left and (q.strip().startswith(_left[:60]) or _left.startswith(q.strip()[:60])):
-                cdp.clear_editor()
-                log("发送失败，已清掉输入框里本轮留下的草稿（%d 字）" % len(_left))
-        except Exception as _ce:
-            log("发送失败后清理输入框草稿没成功：%r" % (_ce,))
         # 没点上发送键就收手：继续往下会在 wait_answer 里白等到超时（实测 240 秒）。
-        # 常见于「目标会话根本不存在」「页面还是空白态」，或本地电脑正被另一个会话占用。
-        if st == "busy":
-            log("发送被豆包拒绝（请稍后再试：本地电脑正被另一个会话占用），queued-unsent-busy，本轮不重试、已清草稿")
-            # 用 queued-unsent 前缀：运行中的桥（旧代码）把它当「没送进去、可重发原文」，
-            # 会按 DOUBAO_TIMEOUT_RETRY_WAIT（默认 60 秒）自动重试，等占用结束后送达。
-            _err = "queued-unsent-busy"
-        else:
-            log("发送键没点上（%s），本轮放弃" % st)
-            _err = "send-failed"
+        # 常见于「目标会话根本不存在」或页面还是空白态。
+        log("发送键没点上（%s），本轮放弃" % st)
         emit({"type": "final", "ok": False, "question": q, "answer": "",
-              "chars": 0, "continued": 0, "error": _err})
+              "chars": 0, "continued": 0, "error": "send-failed"})
         return 5
     if expect_chat and chat_now(cdp) != expect_chat:
         log("发送后会话已变（现在=%s，应为=%s），这一轮可能落进别的对话"

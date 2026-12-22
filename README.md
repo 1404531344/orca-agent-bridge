@@ -167,6 +167,22 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 - 改后指纹：`doubao/dbask.py` 10344DA5292150070C0E2E07CF2E5FA1 / 125,989 B / 2,556 行；另两份未变（均 `py_compile` rc=0）。
 - 说明：12-21 的 `chrome://doubao-chat/chat/<chat_id>` CDP 新窗方案在当前豆包桌面版仍会开成空壳，本条目已取代它；其余按 chat_id 复用窗口、空白页清理、clone3 路由撤回等改动保留。
 
+#### 发消息弹「请稍后再试」/ 多会话被误判串行 / 后台弹窗修复（12-22 午间修订）
+
+- 现象：豆包2、豆包test 在 Orca 里显示 working，但豆包本体早已停；老会话发消息时页面弹「请稍后再试」、草稿留在输入框，桥重试三次后 `dbask 退出码 5`；豆包大脑工作时看门狗仍不停发消息；发消息会弹豆包浏览器/命令行窗口到前台；多个会话一多就被说成「本地电脑被另一个会话占用」。
+- 根因与处理：
+  1. **回退 12-22 上午提交里的错误改动**：恢复 `doubao/doubao_acp.py` 与 `README.md` 到 `a3588fa` 基线，删掉「`queued-unsent-busy` 立即结束本轮」的错误逻辑及对应错误说明；只保留 `tools/watchdog.ps1` 跳过 working 会话、`tools/bot_send.py` 子进程 `CREATE_NO_WINDOW` 这两项后台修复。
+  2. **老会话绑在「工作 · 本地电脑」**：豆包2/豆包test 的旧对话底部环境是 `工作 · LAPTOP-0UBBTGQC`。豆包桌面版同账号同一时间只允许一个会话占用本地电脑；豆包大脑或别的会话正在干活时，这些会话点发送就弹「请稍后再试」，草稿不消失，所以 Orca 一直等、看起来像还在 working。实测同一对话切到「工作 · 云电脑」后，命令仍在本机执行（`hostname` 返回 `LAPTOP-0UBBTGQC`，能读 `D:\Tools\orca-env\README.md`），且多窗口可以同时生成。
+  3. **发送前自动切「云电脑」**：`doubao/dbask.py` 新增 `Cdp.ensure_cloud_mode()`：发送前若工作环境按钮显示 `LAPTOP-…` 或「本地电脑」，先点开菜单选「工作 · 云电脑」再发送；找不到菜单项/切换失败只记日志不中断。另在发送失败时识别页面「请稍后再试」toast 并记明原因，不再误报为单纯的 `no-button`。
+  4. **D 盘锁文件删不掉**：实测 `os.remove(lock)` 返回成功但文件仍在，旧逻辑空转十次后报「死锁删不掉」放弃。新增 `_drop_file()`：`os.remove` 后原路径仍在就 `os.replace` 改名成同目录 `<name>.removed-<pid>-<ms>-<i>.bak`，保留内容不丢；锁、草稿清理、停止标记清理全部改用它。
+  5. **独立窗口与后台运行**：`_launch_doubao_window()` 加 `--new-window`（同应用再启动 URL 会变成已有窗口的新标签页，多个 target 共用同一 HWND/聊天），并加跨进程命名互斥 `_WindowCreateLock` 串行化新开窗；加载期间把新窗口透明移到屏幕外，结束后最小化。`_is_browser_window()` / `_registered_browser_target()` 只认标题含「豆包浏览器」且已登记的窗口；带 `--win-key` 时 `own_window()` 失败不再退回 `pages[0]`（用户主窗口）。`tools/bot_send.py` 调 orca 的子进程加 `CREATE_NO_WINDOW`；`tools/watchdog.ps1` 在直呼计划与目标循环里跳过 `state=working`，且大脑处于 working 时不发「派单闭环」催促。
+- 实测：
+  - 并发新任务（工作 · 云电脑）：`concA` 12:44:59 发送 / 12:45:49 答完，`concB` 12:45:05 发送 / 12:45:55 答完，两轮生成时间重叠约 40 秒，各 491 字、rc=0，会话 id 分别为 `38461669009675522` / `38461521373234690`。
+  - Orca 真实并发回归：13:00:46 旧会话 384597（豆包test）与 13:00:47 旧会话 384603（豆包2）均切云电脑后，13:00:48 / 13:00:51 `已发送（clicked）`，13:01:03 / 13:01:04 收到「收到」2 字，dbask 退出码均 0，`agent_state.json` 两个 bot 均 `done`；模型/强度对齐 `ok=True`。
+  - 自动切环境：分身2 旧会话 `doubao-23dd1b2a608b49e4` 13:02:51 开窗、13:03:15 日志「工作环境从『LAPTOP-0UBBTGQC』切到『云电脑』」、13:03:16 发送成功、13:03:24 收到 2 字 rc=0。
+- 改后指纹：仓库 `doubao/dbask.py` `FE51D2577A1193BC07E7BA70E1CDCF25` / 135,615 B；`doubao/doubao_acp.py` `4505CBF640630FC15766F190A41644B5`；`tools/watchdog.ps1` `1ED30F12E60897B2B82D4B3EE7C419A0`；`tools/bot_send.py` `47913297F6AD1D59BA54FD073D9194AA`。部署后主豆包 `D:\Tools\db\v2\dbask.py` `FDC7AFAA1690F17C6BAD758E82AC3795`、分身2 `7679D282F83B5C7B5EFC417907A1D8D1`、分身3 `33EC2DE1AB6E27ABE690124031108153`。
+- 备份：改前仓库/部署文件、旧窗口登记和复现截图在 `D:\Repos\_bridge_rollback_20261222\`；部署目录留有 `.bak-deploy-20261222-130234` 等备份，未删除用户主窗口 `0x80588`（豆包大脑）。
+
 </details>
 
 ### 2026-12-21
@@ -533,14 +549,3 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 新增踩坑记录：`PITFALLS.md` **第 33–60 条**。
 
 </details>
-
-
-## 2026-12-22 桥接修复：忙碌不装 working / 看门狗不打扰 / 窗口全程后台
-
-- 现象（12-22）：豆包本地电脑被另一个会话占用时点发送会弹「请稍后再试」；旧桥把 `queued-unsent-busy` 当等待超时，在 ACP 里每 60 秒无限重试，Orca 一直显示 working 而豆包本体早停了；看门狗在会话 working 时仍发催促并排队重试；豆包浏览器窗口还原时 `SetWindowPos` 带了 `SWP_NOZORDER`，压底失效会弹到前台；bot_send 起 orca 子进程可能闪黑窗。
-- 修法（主桥/克隆桥/仓库三处同步）：
-  - `doubao_acp.py`：`queued-unsent-busy` 不再进重试循环，立刻回一句说明并结束本轮（Orca 回到 idle；等本地电脑空闲后由大脑/看门狗重发），补丁见主桥 63DF4264 / 克隆桥 A9851233。
-  - `tools/watchdog.ps1`：`Get-DirectWakePlan` 遇到 `state=working` 的 owner 返回 `why=working` 不发；派单闭环 `$need2` 增加 `-not $brainWorking`（日志记「大脑在干活(working)」）；全局 wake 跳过 working 会话。看门狗只催 idle。
-  - `dbask.py`：主/克隆同步（主 8330394F / 克隆 5D48393F）；`restore_doubao_window` 去掉 `SWP_NOZORDER` 真正 `HWND_BOTTOM` + `SWP_NOACTIVATE`；`_launch_doubao_window` 用 `SW_SHOWMINNOACTIVE` 启动提示；新窗一出现立即 `ShowWindow(...,7)` 最小化，就绪后无条件最小化；同步了独立「豆包浏览器」窗口与忙碌 toast 检测。
-  - `tools/bot_send.py`：调用 orca 子进程加 `CREATE_NO_WINDOW`，避免闪 cmd 窗口（部署与仓库 47913297）。
-- 校验：主/克隆 acp、dbask、repo 副本、bot_send 全部 `py_compile` rc=0；`watchdog.ps1` PowerShell AST 解析 0 错。旧桥进程已被 Orca cancel，下一次会话自动用新码。
