@@ -33,7 +33,8 @@ from contextlib import contextmanager, redirect_stdout
 for _p in (os.path.dirname(os.path.abspath(__file__)), os.path.dirname(os.path.dirname(os.path.abspath(__file__)))):
     if os.path.isfile(os.path.join(_p, "bridge", "orca_mail.py")) and _p not in sys.path:
         sys.path.insert(0, _p)
-from bridge.orca_mail import ORCA_DB_FILE, _LABEL_RE, _LABEL_START_RE, _MAIL_KIND, _MAIL_SUBJ_RE, _MAIL_TAG_RE, _MERGE_DETAIL_MAX, _ORCA_RUNTIME_JSON, _PUNCT, _REVIEW_FRAGS, _REVIEW_LABEL_RE, _WIN_PATH, _digest_parts, _has_review_text, _incoming_line, _label_sender, _md_path, _merge_details, _orca_agent_id, _orca_runtime_call, _out_pieces, _owner_typed, _path_dirs, _path_exists, _path_seen, _pid_alive, _qnorm, _rest_after_review, _short, _typed_by_host  # 三座桥共用（去重）
+import bridge.orca_mail as _orca_mail
+from bridge.orca_mail import HERE, ORCA_DB_FILE, PROMPT_DIR, PROMPT_KEEP, _LABEL_LEAD, _LABEL_RE, _LABEL_START_RE, _MAIL_KIND, _MAIL_SUBJ_RE, _MAIL_TAG_RE, _MERGE_DETAIL_MAX, _NOTICE_RETRY_WAIT, _NOTICE_TIMEOUT, _OK_TRUE_RE, _ORCA_MERGED_TTL, _ORCA_QUEUE_DB, _ORCA_QUEUE_STATES, _ORCA_QUEUE_WITHDRAW, _ORCA_RUNTIME_JSON, _PUNCT, _REVIEW_FRAGS, _REVIEW_LABEL_RE, _SUBJECT_TAG, _URGENT_PRE, _URGENT_TAG, _UUID_RE, _WIN_PATH, _digest_parts, _dump_prompt, _echo_sender, _has_review_text, _incoming_line, _label_sender, _load_sender_map, _mail_sender, _md_path, _merge_details, _merged_sender_name, _orca_agent_id, _orca_merged_dir, _orca_merged_done, _orca_merged_mark, _orca_merged_seen, _orca_queue_waiting, _orca_queue_withdraw, _orca_runtime_call, _orca_send_now, _orca_withdraw, _out_pieces, _owner_typed, _path_dirs, _path_exists, _path_seen, _pid_alive, _qnorm, _recorded_sender, _refresh_sender_map, _rest_after_review, _sender_map_path, _sender_name, _short, _typed_by_host, _urgent_kind  # 三座桥共用（去重）
 
 VERSION = "0.2.0"
 PROTOCOL_VERSION = 1
@@ -42,7 +43,6 @@ PROTOCOL_VERSION = 1
 # （见 stop_generation），不能让协议消息跟着被改走。
 _REAL_STDOUT = sys.stdout
 
-HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def _pick(env_name, *candidates):
@@ -220,9 +220,6 @@ class _TurnGate:
 
 
 
-_URGENT_TAG = re.compile(r"[\【\[](打断|加急)[\】\]]")
-_URGENT_PRE = re.compile(r"^(?:[ \t]*@\S+[ \t]+)*")            # 「@某某 【打断】…」
-_SUBJECT_TAG = re.compile(r"(?m)^[ \t]*Subject:[ \t]*(?:@\S+[ \t]+)*[\【\[](打断|加急)[\】\]]")
 _PRIO = {"break": 0, "owner": 0.5, "rush": 1, "": 9}     # owner = 主人直接打字发来的消息
 _MERGE_MAX = 8             # 一轮最多并进多少条排队的普通消息
 _MERGE_CHARS = 12000       # 并进一轮的消息合计字数上限
@@ -350,157 +347,29 @@ def _hold_from(text):
     return len(text)
 
 
-# ---- 12-13：把 Orca 自己扣着的排队消息并进这一轮 ------------------------------------------
-# 机器人干活时新来的消息，Orca 不送给桥，扣在它自己的排队记录里，等这一轮干完才一条一条放出来，
-# 于是一条消息占一轮；桥里原有的「排队合并」碰不到这些消息。这里在每一轮开始时只读 Orca 的排队表，
-# 把这个机器人还排着、没被主人取消的几条直接并进这一轮；之后 Orca 再把它们一条条送来时只补回执。
-# 主人在 Orca 里点过取消的，排队表里的状态会变成「已撤回」，不会并进来，所以取消是连着一起生效的。
-_ORCA_QUEUE_DB = os.environ.get(
-    "ORCA_QUEUE_DB",
-    os.path.join(os.environ.get("APPDATA", r"C:\Users\fz\AppData\Roaming"), "orca", "agent-session-domain.db"))
-_ORCA_QUEUE_STATES = ("queued", "waiting", "held", "pending")      # 还排着、没送出来的几种状态
 _ORCA_MERGED_MAX = 12                                              # 一轮最多并几条
-_ORCA_MERGED_TTL = 1800                                            # 「已并过」的记录留多久（秒）
 
 
 
 
 
 
-def _orca_merged_dir() -> str:
-    return os.path.join(os.path.dirname(LOG_FILE) or HERE, "orca-merged-done",
-                        _orca_agent_id()[:8] or "none")
-
-
-def _orca_queue_waiting(agent_id, skip_text, with_id=False):
-    """Orca 排队表里这个机器人还排着的消息：[(排队序号, 正文)]，按先后。只读；读不到就当没有。"""
-    import sqlite3
-    out, seen = [], set()
-    if not agent_id or not os.path.exists(_ORCA_QUEUE_DB):
-        return out
-    try:
-        con = sqlite3.connect("file:%s?mode=ro" % _ORCA_QUEUE_DB.replace("\\", "/"), uri=True, timeout=2)
-        try:
-            rows = con.execute(
-                "select state, position, payload_json, message_id from journal_queue_cards where session_id = ? "
-                "order by position", (agent_id,)).fetchall()
-        finally:
-            con.close()
-    except Exception as e:
-        log("读 Orca 的排队表没成功，这一轮不并排队的消息：%r" % (e,))
-        return out
-    _skip = _qnorm(skip_text)
-    for state, _pos, payload, _mid in rows:
-        if (state or "") not in _ORCA_QUEUE_STATES:
-            continue                                   # 已送出 / 已撤回 / 被退回的都不算
-        try:
-            card = json.loads(payload or "{}")
-        except Exception:
-            continue
-        if card.get("holdReason"):
-            continue                                   # Orca 因为别的原因压着没发的，不替它做主
-        text = "\n".join(str(b.get("text") or "") for b in (card.get("body") or {}).get("blocks") or []
-                         if isinstance(b, dict)).strip()
-        _t = _qnorm(text)
-        if not _t or _t in seen or (_skip and (_t == _skip or _t in _skip or _skip in _t)):
-            continue                                   # 就是本轮这一条，或者内容重复的
-        if _orca_merged_seen(text):
-            continue                                   # 前面某一轮已经并过：Orca 还没把它标成「已送出」，不再并第二次
-        seen.add(_t)
-        out.append((_pos, text, _mid or "") if with_id else (_pos, text))
-    # 带【加急】的排在最前面，其余按排队先后
-    out.sort(key=lambda x: (0 if _urgent_kind(x[1]) == "rush" else 1, x[0] or 0))
-    return out
-
-
-def _orca_merged_mark(texts):
-    """记下「这几条已经并进某一轮处理过」，之后 Orca 把它们送来时只补回执、不重复处理。"""
-    try:
-        d = _orca_merged_dir()
-        os.makedirs(d, exist_ok=True)
-        now = time.time()
-        for f in os.listdir(d):
-            p = os.path.join(d, f)
-            try:
-                if now - os.path.getmtime(p) > _ORCA_MERGED_TTL:
-                    os.remove(p)                       # 太久的记录不再用来认重复
-            except OSError:
-                pass
-        for t in texts:
-            p = os.path.join(d, hashlib.md5(_qnorm(t).encode("utf-8")).hexdigest() + ".ts")
-            try:
-                with open(p, "x", encoding="utf-8") as fh:
-                    fh.write(str(now))
-            except FileExistsError:
-                pass
-    except Exception as e:
-        log("记「已并进前面某一轮」没成功：%r" % (e,))
-
-
-def _orca_merged_seen(text) -> bool:
-    """这条是不是已经并进过某一轮（只看，不作废记录）。"""
-    p = os.path.join(_orca_merged_dir(), hashlib.md5(_qnorm(text).encode("utf-8")).hexdigest() + ".ts")
-    try:
-        return time.time() - os.path.getmtime(p) <= _ORCA_MERGED_TTL
-    except OSError:
-        return False
-
-
-_ORCA_QUEUE_WITHDRAW = os.environ.get("ORCA_QUEUE_WITHDRAW", "1") != "0"   # 设成 0 就不去掉排队里的消息
 
 
 
 
-def _orca_queue_withdraw(session_id, message_id, _call=None):
-    """让 Orca 把一条排队消息从「已排队」里去掉。只动排队记录，不影响正在跑的这一轮。
-
-    Orca 没有公开的命令可以做这件事，这里走的是它本机的内部通道，只做「删除排队消息」这一个动作，
-    用的是 Orca 自己存在本机的运行时令牌。12-13 在 Orca 1.4.302 上试通了。
-    Orca 升级后这一步如果被拒绝，只是排队里那几条照旧挂着、等这一轮干完再逐条消失，别的不受影响。
-    """
-    if not _ORCA_QUEUE_WITHDRAW or not session_id or not message_id:
-        return False
-    try:
-        fields = {"messageId": message_id}
-        # Orca 要求随请求带上「内容的校验值」：把方法和参数按固定格式排好再算 sha256
-        fingerprint = hashlib.sha256(json.dumps(
-            {"method": "agentSession.queuedMessageDelete", "sessionId": session_id, "fields": fields},
-            sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
-        result = (_call or _orca_runtime_call)("agentSession.queuedMessageDelete", {
-            "messageId": message_id,
-            "envelope": {"sessionId": session_id,
-                         "clientOperationId": "%d-%s" % (int(time.time() * 1000), uuid.uuid4().hex),
-                         "expectedRuntimeFence": None,
-                         "payloadFingerprint": fingerprint}})
-        return bool(((result or {}).get("value") or {}).get("deleted"))
-    except Exception as e:
-        log("让 Orca 把一条排队消息从「已排队」里去掉没成功（不影响这一轮）：%r" % (e,))
-        return False
 
 
-def _orca_withdraw(session_id, message_ids):
-    """并进这一轮的几条已经一并处理了，不用再挂在 Orca 的「已排队」里：让 Orca 把它们去掉。
-    放在后台做，不耽误这一轮开始干活。"""
-    message_ids = [m for m in (message_ids or []) if m]
-    if not _ORCA_QUEUE_WITHDRAW or not session_id or not message_ids:
-        return
-
-    def _run():
-        done = sum(1 for m in message_ids if _orca_queue_withdraw(session_id, m))
-        log("并进这一轮的 %d 条排队消息，已让 Orca 从「已排队」里去掉 %d 条" % (len(message_ids), done))
-
-    threading.Thread(target=_run, daemon=True).start()
 
 
-def _orca_merged_done(text) -> bool:
-    p = os.path.join(_orca_merged_dir(), hashlib.md5(_qnorm(text).encode("utf-8")).hexdigest() + ".ts")
-    try:
-        if time.time() - os.path.getmtime(p) > _ORCA_MERGED_TTL:
-            return False
-        os.remove(p)                                   # 认过一次就作废
-    except OSError:
-        return False
-    return True
+
+
+
+
+
+
+
+
 
 
 # 12-13：豆包自己的内容审核把这一轮拦下时，回答只有一句固定的话（「该内容涉嫌违反豆包使用规范…」）。
@@ -589,55 +458,8 @@ def _own_name():
     return _load_sender_map().get(me, "")
 
 
-# 通知发不出去时隔多久再试一次（秒，每次从上一次算起）。12-13 晚上 Orca 命令行发消息
-# 坏了将近一个小时，只试一次的话，发消息的机器人就一直不知道自己那条没有送达。
-_NOTICE_RETRY_WAIT = (0, 30, 90, 210, 300, 600)      # 前后加起来大约 20 分钟
-_NOTICE_TIMEOUT = 25
-_OK_TRUE_RE = re.compile(r'"ok"\s*:\s*true')
 
 
-def _orca_send_now(to, text):
-    """用本桥的会话身份给「to」发一条通知，带 --now（不在对方那里排队）。发成功返回 True，几次都失败返回 False。
-
-    12-13 踩过：用 subprocess.run(..., capture_output=True, timeout=60) 发，Orca 命令行卡住超时以后，
-    Python 在 Windows 上杀掉进程还会接着等它的输出管道；管道被 Orca 带起来的别的进程拿着，这一等就没有底。
-    结果是通知没发出去、日志里也一个字没有。所以这里自己管进程：超时就结束，不再读它的输出。
-    纯逻辑部分有测试覆盖（tools\\test_notice_send.py）。"""
-    orca = os.environ.get("ORCA_CLI_COMMAND") or os.path.join(
-        os.environ.get("LOCALAPPDATA") or "", "Programs", "orca", "resources", "bin", "orca.exe")
-    if not os.path.exists(orca):
-        log("通知没发出去：找不到 Orca 命令行 %s" % orca)
-        return False
-    env = dict(os.environ)
-    env.pop("ELECTRON_RUN_AS_NODE", None)
-    argv = [orca, "agent", "send", "orca_session_id:" + to, text, "--now", "--json"]
-    for i, wait in enumerate(_NOTICE_RETRY_WAIT):
-        if wait:
-            time.sleep(wait)
-        try:
-            p = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT,
-                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            out, _ = p.communicate(timeout=_NOTICE_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            try:
-                p.wait(timeout=5)
-            except Exception:
-                pass
-            log("通知第 %d 次没发出去：Orca 命令行 %d 秒没有回话" % (i + 1, _NOTICE_TIMEOUT))
-            continue
-        except Exception as e:
-            log("通知第 %d 次没发出去：%r" % (i + 1, e))
-            continue
-        s = (out or b"").decode("utf-8", "replace")
-        ok = p.returncode == 0 and (_OK_TRUE_RE.search(s) is not None if '"ok"' in s else True)
-        if ok:
-            if i:
-                log("通知第 %d 次发出去了" % (i + 1))
-            return True
-        log("通知第 %d 次没发出去：%s" % (i + 1, re.sub(r"\s+", " ", s)[-160:]))
-    return False
 
 
 def _notify_review_block(name, question, raw, kind="block"):
@@ -674,70 +496,6 @@ def _should_ack(kind: str, sent_by: str, raw: str) -> bool:
     return kind == "user" and not sent_by and _owner_typed(raw)
 
 
-def _urgent_kind(raw: str) -> str:
-    """这条消息有没有带「加急 / 打断」标记：返回 "break"（打断）、"rush"（加急）或 ""。
-
-    标记由发消息的一方写，两个地方认，别处写了不算：
-      - 机器人邮件：标题最前面，Subject: 【打断】xxx。回信的「Re:」不算，
-        否则对方一回「Re: 【打断】…」，自己这边就被打断了。
-      - 普通对话和群消息：单独一行最前面，或紧跟在 @某某 后面。
-    群历史里别的机器人的发言按发言人和原文逐条看，并且跳过自己发的，
-    这样大脑 @别人 时带的标记不会反过来把大脑自己打断。
-
-    纯函数，有测试覆盖（tests/test_urgent.py）。
-    """
-    found = set()
-    raw = raw or ""
-
-    def line_kind(line):
-        m = _URGENT_PRE.match(line)
-        if not m:
-            return
-        m2 = _URGENT_TAG.match(line, m.end())
-        if not m2:
-            # 「（来自：某某）【加急】…」写在同一行：跳过前面的「来自」再认标记
-            m3 = _LABEL_LEAD.match(line, m.end())
-            if m3:
-                m2 = _URGENT_TAG.match(line, m3.end())
-        if m2:
-            found.add(m2.group(1))
-
-    def mail_subject(text):
-        for m in _SUBJECT_TAG.finditer(text):
-            found.add(m.group(1))
-
-    me = ""
-    m = re.search(r'as "([^"]+)"', raw)
-    if m:
-        me = m.group(1)
-
-    def room(m):
-        try:
-            data = json.loads((m.group(1) or "").strip())
-        except Exception:
-            return ""
-        if isinstance(data, dict):
-            data = [data]
-        for it in (data if isinstance(data, list) else []):
-            if not isinstance(it, dict):
-                continue
-            au = it.get("author") or {}
-            name = au.get("name") or au.get("id") or ""
-            if me and name == me and au.get("kind") != "owner":
-                continue                     # 自己说的，不算
-            for ln in str(it.get("text") or "").split("\n"):
-                line_kind(ln.strip())
-        return ""
-
-    if "──── From:" in raw or "\nSubject:" in raw or raw.startswith("Subject:"):
-        mail_subject(raw)
-        return "break" if "打断" in found else ("rush" if "加急" in found else "")
-
-    rest = _ROOM_RE.sub(room, raw)
-    rest = re.sub(r"</?quoted_room_history>", "", rest)
-    for ln in rest.split("\n"):
-        line_kind(ln.strip())
-    return "break" if "打断" in found else ("rush" if "加急" in found else "")
 
 
 class WindowLock:
@@ -948,115 +706,19 @@ _bridge_common.set_log(lambda _m: log(_m))
 
 
 
-PROMPT_DIR = os.environ.get("BRIDGE_PROMPT_DIR") or os.path.join(HERE, "prompts")
-PROMPT_KEEP = int(os.environ.get("BRIDGE_PROMPT_KEEP", "300"))
 
 
-def _dump_prompt(params: dict) -> None:
-    try:
-        os.makedirs(PROMPT_DIR, exist_ok=True)
-        name = "%s-%s.txt" % (time.strftime("%Y%m%d-%H%M%S"), (params.get("sessionId") or "nosid")[-8:])
-        with open(os.path.join(PROMPT_DIR, name), "w", encoding="utf-8") as fh:
-            fh.write("time=%s pid=%d sessionId=%s\n"
-                     % (time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid(), params.get("sessionId")))
-            for i, b in enumerate(params.get("prompt") or []):
-                if not isinstance(b, dict):
-                    continue
-                body = b.get("text")
-                if body is None:
-                    res = b.get("resource") or {}
-                    body = res.get("text") or ("[uri] %s" % (b.get("uri") or ""))
-                fh.write("\n===== block %d type=%s chars=%d =====\n%s\n"
-                         % (i + 1, b.get("type"), len(body or ""), body or ""))
-        old = sorted(f for f in os.listdir(PROMPT_DIR) if f.endswith(".txt"))[:-PROMPT_KEEP]
-        for f in old:
-            try:
-                os.remove(os.path.join(PROMPT_DIR, f))
-            except OSError:
-                pass
-    except Exception as e:
-        log("请求原文落盘失败：%r" % (e,))
 
 SENDER_MAP_FILE = os.environ.get("DOUBAO_SENDER_MAP") or os.path.join(
     os.path.dirname(LOG_FILE) or HERE, "senders.json")
-_UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
-def _load_sender_map():
-    try:
-        with open(SENDER_MAP_FILE, encoding="utf-8") as fh:
-            data = json.load(fh)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
 
 
-def _refresh_sender_map(names):
-    """对照表里查不到这个会话编号时，向 Orca 现要一份最新的（同进程 30 秒内只试一次，见 orca_senders.refresh）。
-    拿不到新表就原样返回 names。"""
-    try:
-        p = r"D:\Tools\orca-env"
-        if p not in sys.path:
-            sys.path.insert(0, p)
-        import orca_senders
-        fresh = orca_senders.refresh(names, path=SENDER_MAP_FILE)
-        return fresh if fresh else names
-    except Exception:
-        return names
 
 
-def _mail_sender(raw, names):
-    """机器人邮件的头部写着发件人的会话编号，换成名字。"""
-    m = re.search(r"──── From:\s*(.+?)\s*────", raw or "")
-    head = (m.group(1) if m else "").strip()
-    if not head:
-        return ""
-    uid = _UUID_RE.search(head)
-    if uid:
-        sid = uid.group(0).lower()
-        name = names.get(sid)
-        if not name:
-            # 新建/改名机器人后对照表可能是旧的：当场向 Orca 现要一份（节流，失败不影响显示）
-            names = _refresh_sender_map(names) or {}
-            name = names.get(sid)
-        return name or ("机器人 " + uid.group(0)[:8])
-    return re.sub(r"\([^)]*\)", "", head).strip() or ""      # 没有编号：按原来写的名字
 
 
-def _sender_name(raw, names):
-    """这条消息是谁发来的。返回 "" 表示不用显示。
-
-    纯函数，有测试覆盖（tests/test_urgent.py）：
-      - 机器人邮件：看头部的会话编号，到对照表里换成机器人名字；
-      - 群消息：到群历史里找这一句是谁说的，主人发的写「你」；
-      - 其它（主人直接在对话里打字的）：写「你」。
-    """
-    t = raw or ""
-    if not t.strip():
-        return ""
-    if "──── From:" in t:
-        return _mail_sender(t, names)
-    if re.search(r"Original human instruction\s*\(room message", t, re.I):
-        m = _ORIG_ROOM_RE.search(t)
-        said = (t[m.end():] if m else "").strip()
-        if "──── From:" in said:
-            return _mail_sender(said, names)
-        hist = re.search(r"<quoted_room_history>(.*?)</quoted_room_history>", t, re.S)
-        try:
-            data = json.loads((hist.group(1) if hist else "").strip() or "[]")
-        except Exception:
-            data = []
-        items = [it for it in (data if isinstance(data, list) else []) if isinstance(it, dict)]
-        for it in reversed(items):
-            body = (it.get("text") or "").strip()
-            if not body or (said and body not in said and said not in body):
-                continue
-            au = it.get("author") or {}
-            if au.get("kind") == "owner":
-                return "你"
-            return au.get("name") or au.get("id") or "群成员"
-        return "群消息"
-    return "你"
 
 
 # 12-12 晚：机器人也可以用「普通对话」的方式给别的机器人发消息（orca agent send，以主人身份落进对方
@@ -1067,118 +729,19 @@ def _sender_name(raw, names):
 # 两种都没有的，照旧当作主人发来的。
 SENT_LOG_FILE = os.environ.get("ORCA_SENT_LOG") or os.path.join(
     os.path.dirname(SENDER_MAP_FILE) or HERE, "sent-by-bot.jsonl")
-_LABEL_LEAD = re.compile(r"[（(]来自[:：]\s*[^）)\n]{1,30}[）)]\s*")              # 行首的「（来自：某某）」，认标记时跳过它
 
 
 
 
 
 
-def _echo_sender(question, db_file=None, session_id=None, span=1800, now=None, names=None):
-    """这一句是哪个机器人发来的：到别的会话的回答里找发消息的回执。
-
-    12-14 实测：机器人用 Orca 自带的「给别的机器人发消息」工具发消息时，Orca 的记录里只写「这个会话
-    收到了这一句」，不写是谁发的；但发消息的那个机器人，它的回答里会带上工具给它的回执——
-    「ID: orca_session_id:<对方的会话编号>」和「消息内容：<发出去的原文>」。所以拿自己的会话编号和
-    收到的这一句，到别的会话的回答里找：都写得上的那个会话就是发件人。
-    返回发件人的名字（对照表里没有这个名字就写「机器人 加会话编号前 8 位」），找不到返回 ""。
-    只读打开数据库。纯函数，有测试覆盖（tests/test_echo_sender.py）。
-    """
-    q = re.sub(r"\s+", "", question or "")
-    if len(q) < 2:
-        return ""
-    sid = (session_id or (os.environ.get("ORCA_AGENT_SESSION_ID") or ""))
-    sid = sid.replace("orca_session_id:", "").strip().lower()
-    path = db_file or ORCA_DB_FILE
-    if not sid or not path or not os.path.exists(path):
-        return ""
-    try:
-        import sqlite3
-        con = sqlite3.connect("file:%s?mode=ro" % path.replace("\\", "/"), uri=True, timeout=1)
-        try:
-            rows = con.execute(
-                "select session_id, payload_json from journal_items where message_role='assistant' "
-                "and session_id<>? order by rowid desc limit 600", (sid,)).fetchall()
-        finally:
-            con.close()
-    except Exception:
-        return ""
-    since = (time.time() * 1000 if now is None else now) - span * 1000
-    names = names if names is not None else _load_sender_map()
-    for other, p in rows:
-        if sid not in (p or "").lower():
-            continue
-        try:
-            j = json.loads(p)
-        except Exception:
-            continue
-        if not isinstance(j, dict) or (j.get("observedAt") or 0) < since:
-            continue
-        body = j.get("body") if isinstance(j.get("body"), dict) else {}
-        text = "".join(b.get("text") or "" for b in body.get("blocks") or [] if isinstance(b, dict))
-        if len(q) < 8:
-            # 短消息要整句一样才算（「消息内容：你好」后面就得换行或结束）
-            if not re.search(r"消息内容[:：]" + re.escape(q) + r"(?:\n|$)", text):
-                continue
-        elif re.sub(r"\s+", "", text).find(q[:40]) < 0:
-            continue
-        return names.get(other) or ("机器人 " + other[:8])
-    return ""
 
 
 
 
 
-def _merged_sender_name(text):
-    """并进这一轮的排队消息没记过发件人：从原文里认名字，别让折叠块写成「未署名」。
-    邮件看头部会话编号（走对照表）；直接发的看首行「（来自：某某）」；都没有再按主人/机器人规则认。"""
-    t = text or ""
-    try:
-        names = _load_sender_map()
-        if "──── From:" in t:
-            n = _mail_sender(t, names)
-            if n:
-                return n
-        n = _label_sender(t)
-        if n:
-            return n
-        n = _sender_name(t, names)
-        if n:
-            return n
-    except Exception:
-        pass
-    return ""
 
 
-def _recorded_sender(raw):
-    """发消息的工具留的记录里有没有这一句（半小时内、发给本会话的）。纯函数，有测试覆盖。"""
-    try:
-        with open(SENT_LOG_FILE, encoding="utf-8") as fh:
-            lines = fh.readlines()[-300:]
-    except OSError:
-        return ""
-    me = (os.environ.get("ORCA_AGENT_SESSION_ID") or "").replace("orca_session_id:", "").strip().lower()
-    flat = re.sub(r"\s+", "", raw or "")
-    now = time.time()
-    found = ""
-    for line in lines:
-        try:
-            r = json.loads(line)
-        except Exception:
-            continue
-        try:
-            if now - float(r.get("t") or 0) > 1800:
-                continue
-        except (TypeError, ValueError):
-            continue
-        to = str(r.get("to") or "").replace("orca_session_id:", "").strip().lower()
-        if me and to and to != me:
-            continue
-        text = re.sub(r"\s+", "", str(r.get("text") or ""))
-        if len(text) < 8 or text not in flat:
-            continue
-        found = str(r.get("from") or "")
-    return found
 
 
 
@@ -3307,7 +2870,8 @@ def main() -> int:
     print(answer)
     return 0
 
-
+# 去重②：bridge/orca_mail.py 里共用的函数用到本桥的日志函数和路径，在这里交给它（必须在 main 之前）
+_orca_mail.configure(log=log, LOG_FILE=LOG_FILE, SENT_LOG_FILE=SENT_LOG_FILE, SENDER_MAP_FILE=SENDER_MAP_FILE, SHARED_SENDER_MAP=SENDER_MAP_FILE)
 if __name__ == "__main__":
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")

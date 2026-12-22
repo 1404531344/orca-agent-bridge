@@ -27,8 +27,17 @@ import doubao_acp as acp  # noqa: E402
 acp._run_dbmodel = lambda *a, **k: {"ok": False}      # 这个测试不碰豆包
 
 WITHDREW = []                                         # 桥让 Orca 从「已排队」里去掉的消息编号
-acp._orca_runtime_call = lambda method, params: (    # 测试不连 Orca：只记下桥想删哪几条
-    WITHDREW.append((method, params["messageId"], params["envelope"]["sessionId"])) or {"value": {"deleted": True}})
+# 2026-12-23 去重后，排队相关的函数住在共用模块 bridge/orca_mail.py 里：补丁要打在它身上；
+# 驱动里若有直接按名字调用的地方，也一起换成同一个假的。
+OM = acp._orca_mail
+
+
+def _fake_runtime_call(method, params):              # 测试不连 Orca：只记下桥想删哪几条
+    WITHDREW.append((method, params["messageId"], params["envelope"]["sessionId"]))
+    return {"value": {"deleted": True}}
+
+
+OM._orca_runtime_call = acp._orca_runtime_call = _fake_runtime_call
 
 AGENT = "11112222-3333-4444-5555-666677778888"
 T1 = "（来自：豆包）第一条：只回复甲"
@@ -84,12 +93,13 @@ def test_waiting():
 
 
 def _missing_db_returns_empty():
-    old = acp._ORCA_QUEUE_DB
-    acp._ORCA_QUEUE_DB = os.path.join(_TMP, "不存在的表.db")
+    old = OM._ORCA_QUEUE_DB
+    missing = os.path.join(_TMP, "不存在的表.db")
+    OM._ORCA_QUEUE_DB = acp._ORCA_QUEUE_DB = missing
     try:
         return acp._orca_queue_waiting(AGENT, T1) == []
     finally:
-        acp._ORCA_QUEUE_DB = old
+        OM._ORCA_QUEUE_DB = acp._ORCA_QUEUE_DB = old
 
 
 def test_round():

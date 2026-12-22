@@ -27,7 +27,8 @@ spec = importlib.util.spec_from_file_location("acp_under_test", path)
 m = importlib.util.module_from_spec(spec)
 sys.modules["acp_under_test"] = m
 spec.loader.exec_module(m)
-m._NOTICE_RETRY_WAIT = (0, 0, 0)
+om = getattr(m, "_orca_mail", m)   # 2026-12-23 去重后 _orca_send_now 住在共用模块里，补丁要打在它身上
+om._NOTICE_RETRY_WAIT = (0, 0, 0)
 bad = []
 
 
@@ -66,8 +67,8 @@ class FakePopen:
         return 0
 
 
-m.subprocess.Popen = FakePopen
-m.time.sleep = lambda s: None
+om.subprocess.Popen = FakePopen
+om.time.sleep = lambda s: None
 FakePopen.plan = ["hang", "no", "yes"]
 calls.clear()
 got = m._orca_send_now("aaaa-1", "（来自：测试）\n通知正文")

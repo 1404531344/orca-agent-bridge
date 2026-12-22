@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""千问办公、WorkBuddy 两座桥的部署：把仓库的 qw_acp.py / wb_acp.py 和 bridge/ 包拷到各自的目录。
+r"""千问办公、WorkBuddy 两座桥的部署：把仓库的 qw_acp.py / wb_acp.py 和 bridge/ 包拷到各自的目录。
 
 用法：python -X utf8 tools\deploy_other_two.py        （先备份 *.bak-deploy-时间，换行跟磁盘上现有文件一致；一致的不动）
 豆包三处不归这里管，用 tools\deploy_doubao.py。
