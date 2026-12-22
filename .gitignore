@@ -48,3 +48,4 @@ orca-merged-done/
 *.tmp
 sent-by-bot.jsonl
 qwenwork/orca_handle.json
+bridge/orca_handle.json
