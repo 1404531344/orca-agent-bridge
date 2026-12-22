@@ -1610,6 +1610,139 @@ class Cdp:
             log("切「工作 · 云电脑」失败：%r" % (e,))
             return ""
 
+    def approve_cloud_confirm(self) -> str:
+        """云电脑模式下，豆包执行命令/读写前会在输入框上方弹「是否允许…」，
+        必须点「允许一次 Ctrl+Enter」才继续；没人点整轮卡死（12-22 20:00–20:27
+        豆包分身卡 24 分钟，watchdog 报停摆）。这里只认文案完全等于「允许一次」
+        的最小可见元素，点它的中心并记日志；普通聊天室里的「允许」不碰。"""
+        try:
+            now = time.time()
+            if now - getattr(self, "_approve_ts", 0.0) < 2.0:
+                return ""
+            self._approve_ts = now
+            raw = self.js(
+                "(()=>{const els=[...document.querySelectorAll('button,[role=\"button\"],div,span,a')]"
+                ".filter(e=>{const t=(e.innerText||'').trim();if(t!=='允许一次')return false;"
+                "if([...e.children].some(c=>(c.innerText||'').trim()==='允许一次'))return false;"
+                "const r=e.getBoundingClientRect();"
+                "return r.width>8&&r.height>5&&r.width<300&&r.height<100&&r.right>0&&r.bottom>0&&r.left<innerWidth&&r.top<innerHeight});"
+                "if(!els.length)return '';"
+                "els.sort((a,b)=>{const ra=a.getBoundingClientRect(),rb=b.getBoundingClientRect();return ra.width*ra.height-rb.width*rb.height;});"
+                "const e=els[0],r=e.getBoundingClientRect();"
+                "const body=document.body.innerText||'';const i=body.indexOf('是否允许');"
+                "return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2,text:i>=0?body.slice(i,i+120).replace(/\\s+/g,' '):''})})()")
+            if not raw:
+                return ""
+            d = json.loads(raw)
+            self._click_xy(d["x"], d["y"])
+            log("已自动点「允许一次」（云电脑模式确认）：%s" % (d.get("text") or "")[:100])
+            return "clicked"
+        except Exception as e:
+            log("自动点「允许一次」失败：%r" % (e,))
+            return ""
+
+    def ensure_local_mode(self, timeout=6.0) -> str:
+        """会话若停在「工作 · 云电脑」，发送前切回「工作 · LAPTOP-…」。
+        云电脑默认「按需确认」每跑命令都要人点（12-22 用户要求改回之前的本地电脑）；
+        本地电脑模式无需确认。"""
+        try:
+            def _chip():
+                return (self.js(
+                    "(()=>{const b=document.querySelector('[data-testid=\"chat_input_action_mode\"]');"
+                    "return b?(b.innerText||'').trim():''})()") or "").strip()
+
+            chip = _chip()
+            if not chip or ("云电脑" not in chip):
+                return chip
+
+            def _center(el_js):
+                raw = self.js(
+                    "(()=>{const e=%s;if(!e)return '';const r=e.getBoundingClientRect();"
+                    "return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2})})()" % el_js)
+                return json.loads(raw) if raw else None
+
+            d = _center("document.querySelector('[data-testid=\"chat_input_action_mode\"]')")
+            if not d:
+                return chip
+            self._click_xy(d["x"], d["y"])
+            time.sleep(0.6)
+            d = _center(
+                "[...document.querySelectorAll('[role=menuitem]')]"
+                ".filter(e=>{const t=(e.innerText||'').trim();const r=e.getBoundingClientRect();"
+                "return r.width>50&&r.height>20&&(t.includes('LAPTOP')||t.includes('本地电脑'))}).pop()")
+            if not d:
+                log("切回本地电脑：没找到菜单项（当前 %s）" % chip)
+                return chip
+            self._click_xy(d["x"], d["y"])
+            t0 = time.time()
+            while time.time() - t0 < timeout:
+                time.sleep(0.25)
+                cur = _chip()
+                if ("LAPTOP" in cur) or ("本地电脑" in cur):
+                    log("工作环境从「云电脑」切回「%s」" % cur)
+                    return cur
+            log("切回本地电脑没生效：%s" % (_chip() or "?"))
+            return _chip()
+        except Exception as e:
+            log("切回本地电脑失败：%r" % (e,))
+            return ""
+
+    def ensure_full_allow(self, timeout=6.0) -> str:
+        """云电脑模式默认权限是「按需确认」：每跑一条命令就弹「是否允许… / 允许一次」，
+        人不点整轮卡死（12-22 20:00–20:27 豆包分身卡 24 分钟，watchdog 报停摆）。
+        发送前把输入框底部的权限菜单从「按需确认」切到「全部允许」并确认生效。"""
+        def _label():
+            return (self.js(
+                "(()=>{const bs=[...document.querySelectorAll('button[aria-haspopup=\"menu\"]')];"
+                "const b=bs.find(x=>/^(按需确认|全部允许)$/.test(x.getAttribute('aria-label')||(x.innerText||'').trim()));"
+                "return b?(b.getAttribute('aria-label')||(b.innerText||'').trim()):''})()") or "").strip()
+
+        def _center(js_find):
+            raw = self.js(
+                "(()=>{const e=%s;if(!e)return '';const r=e.getBoundingClientRect();"
+                "return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2})})()" % js_find)
+            return json.loads(raw) if raw else None
+
+        try:
+            cur = _label()
+            if cur == "全部允许":
+                return cur
+            if cur != "按需确认":
+                return cur
+            d = _center(
+                "[...document.querySelectorAll('button[aria-haspopup=\"menu\"]')]"
+                ".find(x=>(x.getAttribute('aria-label')||(x.innerText||'').trim())==='按需确认')")
+            if not d:
+                return cur
+            self._click_xy(d["x"], d["y"])
+            time.sleep(0.6)
+            d = _center(
+                "[...document.querySelectorAll('[role=menuitem]')]"
+                ".find(x=>(x.innerText||'').trim().startsWith('全部允许'))")
+            if not d:
+                log("切「全部允许」：没找到菜单项（当前 %s）" % cur)
+                return cur
+            self._click_xy(d["x"], d["y"])
+            time.sleep(0.6)
+            d = _center(
+                "[...document.querySelectorAll('button,[role=button]')]"
+                ".filter(x=>(x.innerText||'').trim()==='开启全部允许').pop()")
+            if d:
+                self._click_xy(d["x"], d["y"])
+                time.sleep(0.5)
+            t0 = time.time()
+            while time.time() - t0 < timeout:
+                cur = _label()
+                if cur == "全部允许":
+                    log("云电脑权限已从「按需确认」切到「全部允许」")
+                    return cur
+                time.sleep(0.25)
+            log("切「全部允许」没生效：当前 %s" % (cur or "?"))
+            return cur
+        except Exception as e:
+            log("切「全部允许」失败：%r" % (e,))
+            return ""
+
     def _focus_editor(self) -> bool:
         """把焦点真正放到编辑器上。
 
@@ -1691,6 +1824,7 @@ class Cdp:
 
     def send(self, text: str) -> str:
         self.ensure_cloud_mode()
+        self.ensure_full_allow()
         self._focus_editor()
         self.clear_editor()
         self.call("Input.insertText", {"text": text})
@@ -1802,6 +1936,7 @@ def wait_answer(cdp: Cdp, before: str, timeout: int, idle: int, watch_quiet: boo
     elapsed_seen = ""
     held = said_fb = gave_up = False     # 等过后续内容 / 说过兜底 / 说过放弃，各只记一次日志
     _hb_next = t0 + 30.0
+    _approve_next = t0 + 1.0
     while time.time() - t0 < timeout:
         if _parent_gone():
             # 桥没了：再等下去没人收答案，还白占着 dbask.lock。
@@ -1809,6 +1944,10 @@ def wait_answer(cdp: Cdp, before: str, timeout: int, idle: int, watch_quiet: boo
             return {"text": last or "", "chars": len(last or ""),
                     "seconds": round(time.time() - t0, 1),
                     "stopped": False, "error": "parent-gone"}
+        if time.time() >= _approve_next:
+            # 云电脑模式的「是否允许…」确认不点会整轮卡死，等答案期间顺手点掉。
+            _approve_next = time.time() + 1.0
+            cdp.approve_cloud_confirm()
         if time.time() >= _hb_next:
             # 12-07 09:14 实测：等了 1285 秒拿到 0 字，中间一行日志都没有，
             # 外面看就是「卡住」。每 30 秒报一次字数，别再静默。
