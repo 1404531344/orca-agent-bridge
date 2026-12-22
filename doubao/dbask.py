@@ -1588,6 +1588,16 @@ class Cdp:
             item = self.js(item_js)
             if not item:
                 log("切「工作 · 云电脑」：没找到菜单项（当前工作环境 %s）" % chip)
+                # 菜单点开了却没这项（基础套餐没有云电脑）：把菜单收掉，
+                # 否则那层浮层会挡住后面的发送键，白报 no-button。
+                try:
+                    for _t in ("keyDown", "keyUp"):
+                        self.call("Input.dispatchKeyEvent",
+                                  {"type": _t, "key": "Escape", "code": "Escape",
+                                   "windowsVirtualKeyCode": 27, "nativeVirtualKeyCode": 27})
+                        time.sleep(0.05)
+                except Exception:
+                    pass
                 return chip
             di = json.loads(item)
             self._click_xy(di["x"], di["y"])
@@ -1822,9 +1832,18 @@ class Cdp:
             time.sleep(0.2)
         return False
 
-    def send(self, text: str) -> str:
-        self.ensure_cloud_mode()
-        self.ensure_full_allow()
+    # 「请稍后再试」= 本地电脑正被同账号的另一个会话占着。豆包只允许一个会话用本地电脑，
+    # 基础套餐没有云电脑可切，只能等对面那轮结束。退避重试，别一撞就放弃。
+    BUSY_BACKOFF = (5, 15, 30)
+
+    def _busy_toast(self) -> bool:
+        try:
+            return bool(self.js("document.body.innerText.includes('请稍后再试')"))
+        except Exception:
+            return False
+
+    def _submit(self, text: str) -> str:
+        """写进输入框并按发送。返回 clicked / busy / no-button。"""
         self._focus_editor()
         self.clear_editor()
         self.call("Input.insertText", {"text": text})
@@ -1842,8 +1861,9 @@ class Cdp:
                 # 桥却当成功，于是每轮都「已发送 → 等 0 字 → 超时」。这里必须核对草稿。
                 if self._draft_gone(2.0):
                     return "clicked"
-                if self.js("document.body.innerText.includes('请稍后再试')"):
+                if self._busy_toast():
                     log("页面弹「请稍后再试」（本地电脑被其它会话占用 / 服务忙），草稿还在")
+                    return "busy"
                 log("点了发送但草稿还在，改按 Enter")
                 break
         # 「新工作任务」页面是 ProseMirror 编辑器，没有 chat_input_send_button：
@@ -1859,8 +1879,27 @@ class Cdp:
                 return "clicked"
         except Exception as e:
             log("Enter 提交失败：%r" % (e,))
-        if self.js("document.body.innerText.includes('请稍后再试')"):
+        if self._busy_toast():
             log("页面弹「请稍后再试」（本地电脑被其它会话占用 / 服务忙），本轮未发出")
+            return "busy"
+        return "no-button"
+
+    def send(self, text: str) -> str:
+        """先试云电脑：它能和别的会话同时生成，不抢本地电脑（基础套餐没有这项，
+        ensure_cloud_mode 找不到菜单项就会留在本地电脑）。留在本地电脑时，
+        「请稍后再试」按 BUSY_BACKOFF 退避重试，草稿每次重写，不再一撞就放弃。"""
+        self.ensure_cloud_mode()
+        self.ensure_full_allow()
+        for i, wait in enumerate((0,) + self.BUSY_BACKOFF):
+            if wait:
+                log("本地电脑被其它会话占着，%d 秒后第 %d/%d 次重试"
+                    % (wait, i, len(self.BUSY_BACKOFF)))
+                time.sleep(wait)
+            st = self._submit(text)
+            if st != "busy":
+                return st
+        log("重试 %d 次仍弹「请稍后再试」，本地电脑一直被别的会话占着，本轮放弃"
+            % len(self.BUSY_BACKOFF))
         return "no-button"
     def new_task(self) -> bool:
         """开一个「新工作任务」，并确认会话真的切过去了。
