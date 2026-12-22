@@ -205,8 +205,9 @@ def test_rotate_logs():
     from tempfile import mkdtemp
 
     d = mkdtemp(prefix="bridge_rot_")
-    old = acp.LOG_FILE
-    acp.LOG_FILE = os.path.join(d, "bridge.log")
+    om = acp._orca_mail                       # 12-23 去重后 rotate_logs 住在共用模块里，它读的是那边的 LOG_FILE
+    old, old_om = acp.LOG_FILE, om.LOG_FILE
+    acp.LOG_FILE = om.LOG_FILE = os.path.join(d, "bridge.log")
     try:
         for i in range(8):                      # 连续轮转 8 次
             with open(acp.LOG_FILE, "w") as fh:
@@ -214,7 +215,7 @@ def test_rotate_logs():
             acp.rotate_logs(max_bytes=100)
         names = sorted(n for n in os.listdir(d) if n.startswith("bridge.log"))
     finally:
-        acp.LOG_FILE = old
+        acp.LOG_FILE, om.LOG_FILE = old, old_om
     want = ["bridge.log.%d" % i for i in range(1, 6)]      # 最后一次轮转后当前日志是空的，被改名成 .1
     ok = names == want
     print(("  PASS  " if ok else "  FAIL  ") + "日志轮转保留 5 份" + ("" if ok else "  实际 %r" % names))
@@ -325,8 +326,8 @@ def test_sender():
         bad += 0 if ok else 1
         print(("  PASS  " if ok else "  FAIL  ") + "机器人直发（第一行写了来自谁）：写明来自那个机器人" + ("" if ok else "  实际 %r" % texts[-3:]))
         hold.clear()
-        old_log = acp.SENT_LOG_FILE
-        acp.SENT_LOG_FILE = os.path.join(os.path.dirname(acp.SENDER_MAP_FILE), "sent-by-bot.jsonl")
+        old_log, old_log_om = acp.SENT_LOG_FILE, acp._orca_mail.SENT_LOG_FILE   # 同上：_recorded_sender 读共用模块里的路径
+        acp.SENT_LOG_FILE = acp._orca_mail.SENT_LOG_FILE = os.path.join(os.path.dirname(acp.SENDER_MAP_FILE), "sent-by-bot.jsonl")
         with open(acp.SENT_LOG_FILE, "w", encoding="utf-8") as fh:
             fh.write(json.dumps({"t": time.time(), "to": "", "from": "豆包分身",
                                  "text": "#171 给你，这条是发消息的工具直接发进对话的"}, ensure_ascii=False) + "\n")
@@ -340,7 +341,7 @@ def test_sender():
         ok = any(t.startswith("（来自：豆包分身｜") for t in live_texts())
         bad += 0 if ok else 1
         print(("  PASS  " if ok else "  FAIL  ") + "机器人直发（工具留了记录）：写明来自那个机器人" + ("" if ok else "  实际 %r" % live_texts()[-3:]))
-        acp.SENT_LOG_FILE = old_log
+        acp.SENT_LOG_FILE, acp._orca_mail.SENT_LOG_FILE = old_log, old_log_om
         ok = acp._recorded_sender("#999 这一句不在记录里") == ""
         bad += 0 if ok else 1
         print(("  PASS  " if ok else "  FAIL  ") + "记录里没有的句子不乱认")

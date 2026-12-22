@@ -19,6 +19,7 @@ PY = sys.executable
 # (显示名, [参数...])，全部从仓库根目录运行
 TESTS = [
     ("bridge-store", [r"tests\test_store.py"]),
+    ("shared-module-check", [r"tools\check_shared_module.py"]),   # 12-23：共用模块不许有缺定义的名字 / 依赖所在文件的常量
     ("prompt-parse", [r"tests\test_prompt_parse.py"]),
     ("doubao-urgent", [r"doubao\tests\test_urgent.py"]),
     ("doubao-merge-details", [r"doubao\tests\test_merge_details.py"]),

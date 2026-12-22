@@ -344,21 +344,26 @@ def _label_sender(question):
 # 它们不写死，由每座桥在启动时用 configure() 交进来（在各自 *_acp.py 的 __main__ 入口前）。
 from bridge_common import _ORIG_ROOM_RE
 from bridge_common import _ROOM_RE
-log = None  # 由各桥 configure() 注入
+LOG_TAG = None  # 由各桥 configure() 注入
+HERE = None  # 值取决于所在文件：由各桥 configure() 注入，不能共用
+PROMPT_DIR = None  # 值取决于所在文件：由各桥 configure() 注入，不能共用
+PATH_FIX_ENV = None  # 由各桥 configure() 注入
+CATALOG_CACHE = None  # 由各桥 configure() 注入
+_state_lock = None  # 由各桥 configure() 注入
 LOG_FILE = None  # 由各桥 configure() 注入
 SENT_LOG_FILE = None  # 由各桥 configure() 注入
 SENDER_MAP_FILE = None  # 由各桥 configure() 注入
 SHARED_SENDER_MAP = None  # 由各桥 configure() 注入
 
 def configure(**kw):
-    """每座桥启动时调用：log=自己的日志函数，LOG_FILE / SENT_LOG_FILE / SENDER_MAP_FILE / SHARED_SENDER_MAP=自己的路径。"""
+    """每座桥启动时（常量定义完就调用）：LOG_TAG=终端日志前缀，PATH_FIX_ENV=路径修正开关的环境变量名，
+    LOG_FILE / CATALOG_CACHE / SENT_LOG_FILE / SENDER_MAP_FILE / SHARED_SENDER_MAP=自己的路径。"""
     g = globals()
     for k, v in kw.items():
-        if k not in ['log', 'LOG_FILE', 'SENT_LOG_FILE', 'SENDER_MAP_FILE', 'SHARED_SENDER_MAP']:
+        if k not in ['LOG_FILE', 'SENT_LOG_FILE', 'SENDER_MAP_FILE', 'SHARED_SENDER_MAP', 'LOG_TAG', 'PATH_FIX_ENV', 'CATALOG_CACHE', '_state_lock', 'HERE', 'PROMPT_DIR']:
             raise NameError("configure 不认识 %s" % k)
         g[k] = v
 
-HERE = os.path.dirname(os.path.abspath(__file__))
 
 _URGENT_TAG = re.compile(r"[\【\[](打断|加急)[\】\]]")
 
@@ -382,7 +387,6 @@ _NOTICE_TIMEOUT = 25
 
 _OK_TRUE_RE = re.compile(r'"ok"\s*:\s*true')
 
-PROMPT_DIR = os.environ.get("BRIDGE_PROMPT_DIR") or os.path.join(HERE, "prompts")
 
 PROMPT_KEEP = int(os.environ.get("BRIDGE_PROMPT_KEEP", "300"))
 
@@ -827,3 +831,167 @@ def _recorded_sender(raw):
             continue
         found = str(r.get("from") or "")
     return found
+
+
+# ===================== 去重③（2026-12-23）=====================
+# 下面这几个原先三份写法不同，其实是一边修了另一边没跟上：统一成修过的那一版。
+# log 的终端前缀、_fix_paths 的环境变量名按桥不同，由 configure() 注入。
+
+_PATH_TAIL = '）」』，。；：、！？)]};,.:!'
+
+_REL_PATH = r"(?<![\w.:/\\~-）」』，。；：、])[\w\-]+(?:[\\/][\w.\-]+)+"
+_ANY_PATH = re.compile("(%s)|(%s)" % (_WIN_PATH, _REL_PATH))
+
+_REL_FILE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
+
+
+def _no_state_lock(path, timeout=10.0):
+    """千问 / WorkBuddy 没有文件锁：原子写入是先写临时文件再改名，不加锁也不会写出半截文件。"""
+    import contextlib
+    return contextlib.nullcontext()
+
+def log(msg: str) -> None:
+    try:
+        sys.stderr.write("%s %s\n" % (LOG_TAG, msg))
+        sys.stderr.flush()
+    except Exception:
+        pass
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write("%s pid=%d %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid(), msg))
+    except Exception:
+        pass
+
+def rotate_logs(max_bytes=2 * 1024 * 1024, keep=5):
+    """日志轮转：超过 2MB 就改名成 *.log.1，最多留 `keep` 份旧的（.1 最新）。
+
+    放在 serve 启动时做（此刻没人握着旧句柄），bridge.log 和 shim 写的
+    exe-invocations.log 都在同一个目录，一并处理，不用去改 C# shim。
+    12-12：以前只留一份旧的。排查问题时常常要翻到上一份，所以改成留 5 份。
+    """
+    d = os.path.dirname(LOG_FILE) or HERE
+    try:
+        names = [n for n in os.listdir(d) if n.endswith(".log")]
+    except Exception:
+        return
+    for name in names:
+        p = os.path.join(d, name)
+        try:
+            if os.path.getsize(p) < max_bytes:
+                continue
+            if os.path.exists(p + ".%d" % keep):   # 最旧的那份先腾地方
+                os.remove(p + ".%d" % keep)
+            for i in range(keep - 1, 0, -1):          # .4 → .5 …… .1 → .2
+                src, dst = "%s.%d" % (p, i), "%s.%d" % (p, i + 1)
+                if os.path.exists(src):
+                    os.replace(src, dst)
+            os.replace(p, p + ".1")
+        except Exception as e:
+            log("rotate %r 失败：%r" % (name, e))
+
+def save_catalog(data):
+    try:
+        data["ts"] = time.time()
+        _write_json_atomic(CATALOG_CACHE, data, indent=1)
+    except Exception:
+        pass
+
+def _write_json_atomic(path, data, indent=None):
+    """先写同目录临时文件再 os.replace；写的过程拿同路径的跨进程锁。"""
+    with _state_lock(path, timeout=5.0):
+        d = os.path.dirname(os.path.abspath(path)) or "."
+        try:
+            os.makedirs(d, exist_ok=True)
+        except Exception:
+            pass
+        tmp = "%s.tmp-%d-%d" % (path, os.getpid(), time.time_ns())
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, indent=indent)
+                try:
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                except Exception:
+                    pass
+            last = None
+            for _i in range(10):
+                try:
+                    os.replace(tmp, path)
+                    return
+                except OSError as e:
+                    last = e
+                    time.sleep(0.05 * min(_i + 1, 4))
+            raise last or OSError("os.replace 失败")
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+
+def _dump_long_answer(sess, text):
+    """超长回答落盘，返回文件路径。"""
+    base = (sess or dict()).get("cwd") or HERE
+    d = os.path.join(base, "answers")
+    try:
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, time.strftime("%Y%m%d-%H%M%S") + ".md")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+        return p
+    except Exception as e:
+        log("落盘超长回答失败：%r" % (e,))
+        return ""
+
+def _fix_paths(text, bases=()):
+    """把一段回答文字里能找到的文件路径整理成 Orca 认得的写法。bases：不带盘符的路径可能相对的目录。"""
+    if not text or (":" not in text and "\\" not in text and "/" not in text):
+        return text
+    if os.environ.get(PATH_FIX_ENV) == "0":
+        return text
+    dirs = _path_dirs(text)
+    for b in bases:
+        if b and b.lower() not in [x.lower() for x in dirs]:
+            dirs.append(b)
+    out, pos, last = [], 0, ""
+    for m in _ANY_PATH.finditer(text):
+        whole = m.group()
+        core = whole.rstrip(_PATH_TAIL)
+        tail = whole[len(core):]
+        if m.group(1) is None:
+            # 不带盘符的路径：在这些目录下面找得到同一个文件，才写成完整路径
+            if not dirs or not _REL_FILE.search(core):
+                continue
+            hit = ""
+            for d in dirs:
+                cand = os.path.normpath(os.path.join(d, core))
+                if _path_exists(cand):
+                    hit = cand
+                    break
+            if not hit:
+                continue
+            core = hit
+        elif not _path_exists(core):
+            fixed = re.sub(r'(?<!\\)\.(?=[^\\]*\\)', r'\\.', core)
+            if fixed == core or not _path_exists(fixed):
+                continue
+            core = fixed
+        piece = text[pos:m.start()]
+        out.append(piece)
+        if piece:
+            last = piece[-1]
+        new = _md_path(core)
+        if last and not last.isspace():
+            new = " " + new
+        after = text[m.end():]
+        if tail:
+            new += " " + tail
+        elif after and not after[0].isspace():
+            new += " "
+        out.append(new)
+        last = new[-1]
+        pos = m.end()
+    if not out:
+        return text
+    out.append(text[pos:])
+    return "".join(out)

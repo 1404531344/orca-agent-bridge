@@ -34,7 +34,11 @@ for _p in (os.path.dirname(os.path.abspath(__file__)), os.path.dirname(os.path.d
     if os.path.isfile(os.path.join(_p, "bridge", "orca_mail.py")) and _p not in sys.path:
         sys.path.insert(0, _p)
 import bridge.orca_mail as _orca_mail
-from bridge.orca_mail import HERE, ORCA_DB_FILE, PROMPT_DIR, PROMPT_KEEP, _LABEL_LEAD, _LABEL_RE, _LABEL_START_RE, _MAIL_KIND, _MAIL_SUBJ_RE, _MAIL_TAG_RE, _MERGE_DETAIL_MAX, _NOTICE_RETRY_WAIT, _NOTICE_TIMEOUT, _OK_TRUE_RE, _ORCA_MERGED_TTL, _ORCA_QUEUE_DB, _ORCA_QUEUE_STATES, _ORCA_QUEUE_WITHDRAW, _ORCA_RUNTIME_JSON, _PUNCT, _REVIEW_FRAGS, _REVIEW_LABEL_RE, _SUBJECT_TAG, _URGENT_PRE, _URGENT_TAG, _UUID_RE, _WIN_PATH, _digest_parts, _dump_prompt, _echo_sender, _has_review_text, _incoming_line, _label_sender, _load_sender_map, _mail_sender, _md_path, _merge_details, _merged_sender_name, _orca_agent_id, _orca_merged_dir, _orca_merged_done, _orca_merged_mark, _orca_merged_seen, _orca_queue_waiting, _orca_queue_withdraw, _orca_runtime_call, _orca_send_now, _orca_withdraw, _out_pieces, _owner_typed, _path_dirs, _path_exists, _path_seen, _pid_alive, _qnorm, _recorded_sender, _refresh_sender_map, _rest_after_review, _sender_map_path, _sender_name, _short, _typed_by_host, _urgent_kind  # 三座桥共用（去重）
+from bridge.orca_mail import _REL_PATH, ORCA_DB_FILE, PROMPT_KEEP, _ANY_PATH, _LABEL_LEAD, _LABEL_RE, _LABEL_START_RE, _MAIL_KIND, _MAIL_SUBJ_RE, _MAIL_TAG_RE, _MERGE_DETAIL_MAX, _NOTICE_RETRY_WAIT, _NOTICE_TIMEOUT, _OK_TRUE_RE, _ORCA_MERGED_TTL, _ORCA_QUEUE_DB, _ORCA_QUEUE_STATES, _ORCA_QUEUE_WITHDRAW, _ORCA_RUNTIME_JSON, _PATH_TAIL, _PUNCT, _REL_FILE, _REVIEW_FRAGS, _REVIEW_LABEL_RE, _SUBJECT_TAG, _URGENT_PRE, _URGENT_TAG, _UUID_RE, _WIN_PATH, _digest_parts, _dump_long_answer, _dump_prompt, _echo_sender, _fix_paths, _has_review_text, _incoming_line, _label_sender, _load_sender_map, _mail_sender, _md_path, _merge_details, _merged_sender_name, _orca_agent_id, _orca_merged_dir, _orca_merged_done, _orca_merged_mark, _orca_merged_seen, _orca_queue_waiting, _orca_queue_withdraw, _orca_runtime_call, _orca_send_now, _orca_withdraw, _out_pieces, _owner_typed, _path_dirs, _path_exists, _path_seen, _pid_alive, _qnorm, _recorded_sender, _refresh_sender_map, _rest_after_review, _sender_map_path, _sender_name, _short, _typed_by_host, _urgent_kind, _write_json_atomic, configure, log, rotate_logs, save_catalog  # 三座桥共用（去重）
+
+# 下面两个的值取决于「这个文件在哪」，三座桥各不相同：各自定义，再用 configure() 交给共用模块（12-23 修正：曾被误共用）
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROMPT_DIR = os.environ.get("BRIDGE_PROMPT_DIR") or os.path.join(HERE, "prompts")
 
 VERSION = "0.2.0"
 PROTOCOL_VERSION = 1
@@ -127,19 +131,6 @@ REPLY_RULE_TEXT = (
     "不要复述历史，不要贴大段日志。")
 
 
-def _dump_long_answer(sess, text):
-    """超长回答落盘，返回文件路径。"""
-    base = sess.get("cwd") or HERE
-    d = os.path.join(base, "answers")
-    try:
-        os.makedirs(d, exist_ok=True)
-        p = os.path.join(d, time.strftime("%Y%m%d-%H%M%S") + ".md")
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(text)
-        return p
-    except Exception as e:
-        log("落盘超长回答失败：%r" % (e,))
-        return ""
 
 
 LOG_FILE = os.environ.get("DOUBAO_BRIDGE_LOG", r"D:\Tools\doubao-agent\bridge.log")
@@ -251,11 +242,7 @@ _MERGE_DETAILS = os.environ.get("DOUBAO_MERGE_DETAILS", "1") != "0"
 
 
 
-_PATH_TAIL = '）」』，。；：、！？)]};,.:!'
 # 不带盘符的路径：至少有一层目录；前一个字符不能是字母、数字、点、斜杠（网址、日期不算）
-_REL_PATH = r"(?<![\w.:/\\~-）」』，。；：、])[\w\-]+(?:[\\/][\w.\-]+)+"
-_ANY_PATH = re.compile("(%s)|(%s)" % (_WIN_PATH, _REL_PATH))
-_REL_FILE = re.compile(r"\.[A-Za-z0-9]{1,8}$")      # 最后一部分要像文件名（带扩展名）
 
 
 
@@ -264,58 +251,6 @@ _REL_FILE = re.compile(r"\.[A-Za-z0-9]{1,8}$")      # 最后一部分要像文�
 
 
 
-def _fix_paths(text, bases=()):
-    """把一段回答文字里能找到的文件路径整理成 Orca 认得的写法。bases：不带盘符的路径可能相对的目录。"""
-    if not text or (":" not in text and "\\" not in text and "/" not in text):
-        return text
-    if os.environ.get("DOUBAO_PATH_FIX") == "0":
-        return text
-    dirs = _path_dirs(text)
-    for b in bases:
-        if b and b.lower() not in [x.lower() for x in dirs]:
-            dirs.append(b)
-    out, pos, last = [], 0, ""
-    for m in _ANY_PATH.finditer(text):
-        whole = m.group()
-        core = whole.rstrip(_PATH_TAIL)
-        tail = whole[len(core):]
-        if m.group(1) is None:
-            # 不带盘符的路径：在这些目录下面找得到同一个文件，才写成完整路径
-            if not dirs or not _REL_FILE.search(core):
-                continue
-            hit = ""
-            for d in dirs:
-                cand = os.path.normpath(os.path.join(d, core))
-                if _path_exists(cand):
-                    hit = cand
-                    break
-            if not hit:
-                continue
-            core = hit
-        elif not _path_exists(core):
-            fixed = re.sub(r'(?<!\\)\.(?=[^\\]*\\)', r'\\.', core)
-            if fixed == core or not _path_exists(fixed):
-                continue
-            core = fixed
-        piece = text[pos:m.start()]
-        out.append(piece)
-        if piece:
-            last = piece[-1]
-        new = _md_path(core)
-        if last and not last.isspace():
-            new = " " + new
-        after = text[m.end():]
-        if tail:
-            new += " " + tail
-        elif after and not after[0].isspace():
-            new += " "
-        out.append(new)
-        last = new[-1]
-        pos = m.end()
-    if not out:
-        return text
-    out.append(text[pos:])
-    return "".join(out)
 
 
 
@@ -601,38 +536,6 @@ def _state_lock(path, timeout=10.0):
                 pass
 
 
-def _write_json_atomic(path, data, indent=None):
-    """先写同目录临时文件再 os.replace；写的过程拿同路径的跨进程锁。"""
-    with _state_lock(path, timeout=5.0):
-        d = os.path.dirname(os.path.abspath(path)) or "."
-        try:
-            os.makedirs(d, exist_ok=True)
-        except Exception:
-            pass
-        tmp = "%s.tmp-%d-%d" % (path, os.getpid(), time.time_ns())
-        try:
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, ensure_ascii=False, indent=indent)
-                try:
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                except Exception:
-                    pass
-            last = None
-            for _i in range(10):
-                try:
-                    os.replace(tmp, path)
-                    return
-                except OSError as e:
-                    last = e
-                    time.sleep(0.05 * min(_i + 1, 4))
-            raise last or OSError("os.replace 失败")
-        finally:
-            if os.path.exists(tmp):
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
 
 
 # 会话 → 豆包会话 id 的映射。桥是「每轮一个进程」，内存里的东西留不住，
@@ -916,6 +819,12 @@ DBMODEL = _pick("DOUBAO_DBMODEL", os.path.join(HERE, "dbmodel.py"),
                 os.path.join(os.path.dirname(DBASK), "dbmodel.py"),
                 r"D:\Tools\db\v2\dbmodel.py")
 CATALOG_CACHE = os.path.join(HERE, "models.json")
+
+# 去重②③：bridge/orca_mail.py 里的共用函数用到本桥的前缀、环境变量名和路径，常量定义完就交给它
+_orca_mail.configure(HERE=HERE, PROMPT_DIR=PROMPT_DIR, LOG_TAG='[doubao-acp]', PATH_FIX_ENV='DOUBAO_PATH_FIX', LOG_FILE=LOG_FILE, CATALOG_CACHE=CATALOG_CACHE, 
+                     SENT_LOG_FILE=SENT_LOG_FILE, SENDER_MAP_FILE=SENDER_MAP_FILE, SHARED_SENDER_MAP=SENDER_MAP_FILE, 
+                     _state_lock=_state_lock)
+
 CATALOG_TTL = 6 * 3600
 
 # 兜底清单（dbmodel.py 读不到豆包浮层时用），保证 Orca 里模型下拉始终有内容
@@ -1104,12 +1013,6 @@ def load_catalog(force=False, quick=False):
     return data
 
 
-def save_catalog(data):
-    try:
-        data["ts"] = time.time()
-        _write_json_atomic(CATALOG_CACHE, data, indent=1)
-    except Exception:
-        pass
 
 
 def persist_current(data):
@@ -1173,45 +1076,8 @@ def load_choice():
 
 
 
-def log(msg: str) -> None:
-    try:
-        sys.stderr.write("[doubao-acp] %s\n" % msg)
-        sys.stderr.flush()
-    except Exception:
-        pass
-    try:
-        with open(LOG_FILE, "a", encoding="utf-8") as fh:
-            fh.write("%s pid=%d %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid(), msg))
-    except Exception:
-        pass
 
 
-def rotate_logs(max_bytes=2 * 1024 * 1024, keep=5):
-    """日志轮转：超过 2MB 就改名成 *.log.1，最多留 `keep` 份旧的（.1 最新）。
-
-    放在 serve 启动时做（此刻没人握着旧句柄），bridge.log 和 shim 写的
-    exe-invocations.log 都在同一个目录，一并处理，不用去改 C# shim。
-    12-12：以前只留一份旧的。排查问题时常常要翻到上一份，所以改成留 5 份。
-    """
-    d = os.path.dirname(LOG_FILE) or HERE
-    try:
-        names = [n for n in os.listdir(d) if n.endswith(".log")]
-    except Exception:
-        return
-    for name in names:
-        p = os.path.join(d, name)
-        try:
-            if os.path.getsize(p) < max_bytes:
-                continue
-            if os.path.exists(p + ".%d" % keep):   # 最旧的那份先腾地方
-                os.remove(p + ".%d" % keep)
-            for i in range(keep - 1, 0, -1):          # .4 → .5 …… .1 → .2
-                src, dst = "%s.%d" % (p, i), "%s.%d" % (p, i + 1)
-                if os.path.exists(src):
-                    os.replace(src, dst)
-            os.replace(p, p + ".1")
-        except Exception as e:
-            log("rotate %r 失败：%r" % (name, e))
 
 
 SETTINGS_NAME = "DOUBAO.local.md"
@@ -2870,8 +2736,6 @@ def main() -> int:
     print(answer)
     return 0
 
-# 去重②：bridge/orca_mail.py 里共用的函数用到本桥的日志函数和路径，在这里交给它（必须在 main 之前）
-_orca_mail.configure(log=log, LOG_FILE=LOG_FILE, SENT_LOG_FILE=SENT_LOG_FILE, SENDER_MAP_FILE=SENDER_MAP_FILE, SHARED_SENDER_MAP=SENDER_MAP_FILE)
 if __name__ == "__main__":
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")

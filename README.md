@@ -170,7 +170,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 - 以后怎么改：这一簇里的函数**只改 `bridge/orca_mail.py`**，三座桥同时生效；只属于某一座桥的逻辑加在那一座桥里，不要加回去。
 - 部署：`tools/deploy_doubao.py` 现在会把 `bridge\` 整个包随桥一起拷到部署目录（和桥平级，桥按脚本所在目录找它）；千问（`D:\Tools\qw-office`）、WorkBuddy（`D:\Tools\wb-agent`）用 `python -X utf8 tools\deploy_other_two.py` 部署（同样先备份、把 `bridge\` 包一起拷）；改了 `bridge\` 里的文件，两个脚本都要跑。
 - 测试：`python -X utf8 tools\run_tests.py` 22 项 ALL PASS（三座桥都真正导入新模块）；部署后三处豆包的排队测试 ALL PASS。
-- 还没做：剩下 10 个函数三份写法不同（5 个三份各改各的：`_fix_paths / live_current / load_catalog / log / main`；5 个豆包和另外两份不同：`_cwd_key / _dump_long_answer / _hold_from / rotate_logs / save_catalog`），要逐个看差异是不是应用本身的区别——是就保留并在函数头注明，不是就统一。见 `docs/DESIGN.md` 第 0¾ 步。
+- 当时还没做（第三步已处理）：剩下 10 个函数三份写法不同（5 个三份各改各的：`_fix_paths / live_current / load_catalog / log / main`；5 个豆包和另外两份不同：`_cwd_key / _dump_long_answer / _hold_from / rotate_logs / save_catalog`），要逐个看差异是不是应用本身的区别——是就保留并在函数头注明，不是就统一。见 `docs/DESIGN.md` 第 0¾ 步。
 
 #### 去重第二步：剩下 18 个函数也只留一份（日志函数和路径改成注入）
 
@@ -178,6 +178,17 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 - 改了：这 17 个加 `_sender_map_path` 共 18 个函数、15 个常量，追加到 `bridge/orca_mail.py`；三份驱动各再删约 438 行。各桥不同的东西不写死，由 `bridge/orca_mail.configure(log=…, LOG_FILE=…, SENT_LOG_FILE=…, SENDER_MAP_FILE=…, SHARED_SENDER_MAP=…)` 在各自的 `__main__` 入口前交进去。四个小函数统一成等价的版本（`_urgent_kind`、`_sender_name` 取豆包版；`_load_sender_map`、`_refresh_sender_map` 取千问版，豆包把自己的路径当共享兜底注入，行为不变）。
 - 测试注意：给桥打补丁的测试（`tools/test_notice_send.py`、`doubao/tests/test_orca_queue.py`）要把 `subprocess / time / _orca_runtime_call / _ORCA_QUEUE_DB` 等补丁打到 `acp._orca_mail` 上，因为用到它们的函数现在住在共用模块里；否则测试会去连真的 Orca 或读真的排队表。
 - 结果：两步合计三份驱动各删约 720 行重复（共约 2200 行），`bridge/orca_mail.py` 一个文件管 35 个共用函数。`run_tests` 22 项 ALL PASS；五处部署后用机器人实测，Orca 以新代码拉起桥进程，12 秒跑完无报错。
+
+#### 去重第三步：5 个「一边修了另一边没跟上」的统一，5 个应用本身不同的保留
+
+- 统一的：`log`（只有终端前缀不同，前缀用 `configure(LOG_TAG=…)` 注入）、`rotate_logs`（豆包版留 5 份旧日志，千问 / WorkBuddy 原先只留 1 份 → 统一留 5 份）、`save_catalog`（豆包用原子写入 `_write_json_atomic`，另两份是普通写入 → 统一原子写入；豆包的文件锁 `_state_lock` 注入，另两座给空实现）、`_dump_long_answer`（千问版多空值保护）、`_fix_paths`（只有环境变量名不同，用 `configure(PATH_FIX_ENV=…)` 注入）。
+- 保留并注明的：`load_catalog`（豆包有推理强度档位和快速模式，千问读菜单，WorkBuddy 走自己的模块）、`live_current`、`main`（入口参数不同）是应用本身的区别；`_cwd_key`、`_hold_from` 只差一两行，但改了会让千问 / WorkBuddy 的机器人丢一次「上次的会话」或改变停手判断，不值得冒险。
+- 踩坑（已修正）：第二步曾把 `HERE`、`PROMPT_DIR` 当成「文字相同的常量」共用，它们的值其实取决于文件在哪，导致主豆包桥约 20 分钟内把状态文件写进了 `bridge\` 子文件夹。正确位置的文件未受影响，错位文件挪到 `D:\Tools\doubao-agent\bridge\_misplaced-20261223`。详见 `docs/PITFALLS.md` 第 50 条。
+- 防再犯：新增 `tools/check_shared_module.py` 并加进 `run_tests.py`（第 23 项）——共用模块里不许有缺定义的名字，不许有依赖所在文件的常量（这类只能用 `configure()` 注入）。
+- 测试注意：给桥打补丁的测试（`doubao/tests/test_urgent.py` 里的 `LOG_FILE`、`SENT_LOG_FILE`）同样要打到 `acp._orca_mail` 上。
+- 结果：三步合计 `bridge/orca_mail.py` 管 41 个共用函数 + 常量；`run_tests` 23 项 ALL PASS；五处部署后机器人实测通过，状态文件写回正确位置。
+
+**去重到此为止。** 三份驱动里剩下的都是各应用自己的逻辑，再往下是真正的重新设计：按 `docs/DESIGN.md` 第 1 步，把散在十几个 JSON 里的状态收成一份、窗口归属改成登记制。
 
 </details>
 
