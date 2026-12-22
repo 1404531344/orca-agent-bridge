@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -101,6 +102,44 @@ def main():
     ok("--dry 邮件模式打 mode/to/from-session",
        rc == 0 and "mode: mail / handoff / 【执行】测试" in out and "to: bot:豆包test" in out
        and "from-session: 22222222-2222-2222-2222-222222222222" in out)
+
+    # 11. 12-22：邮件模式被 consumer_fenced 拒绝时自动回退直发；别的错不回退
+    def _run_case(mail_err, mail_rc=1):
+        calls = []
+
+        def fake_run(argv, **kw):
+            calls.append(argv)
+            if any("orca_send.py" in str(x) for x in argv):
+                return SimpleNamespace(returncode=mail_rc, stdout=b"",
+                                       stderr=mail_err.encode("utf-8"))
+            return SimpleNamespace(returncode=0, stdout=b'{"ok":true}', stderr=b"")
+
+        orig_run = bot_send.subprocess.run
+        bot_send.subprocess.run = fake_run
+        so, se = io.StringIO(), io.StringIO()
+        old_out, old_err = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = so, se
+        try:
+            rc = bot_send.main(["bot:豆包test", "--from", "豆包", "--subject", "【执行】测试",
+                                "--text", "x", "--json"])
+        finally:
+            sys.stdout, sys.stderr = old_out, old_err
+            bot_send.subprocess.run = orig_run
+        return rc, calls, so.getvalue(), se.getvalue()
+
+    rc, calls, out, err = _run_case('{"error":"consumer_fenced"}')
+    sends = [c for c in calls if any("orca_send.py" in str(x) for x in c)
+             or c[1:3] == ["agent", "send"]]
+    direct = sends[1] if len(sends) == 2 else []
+    ok("邮件模式 consumer_fenced 自动回退直发",
+       rc == 0 and len(sends) == 2 and direct[:3] == [bot_send.ORCA, "agent", "send"]
+       and direct[3] == "orca_session_id:11111111-1111-1111-1111-111111111111"
+       and "（来自：豆包）\nx" in direct[4] and "--json" in direct)
+    ok("回退时提示原因", "consumer_fenced" in err and "回退直发" in err)
+    rc2, calls2, out2, err2 = _run_case('{"error":"some_other_failure"}', mail_rc=2)
+    sends2 = [c for c in calls2 if any("orca_send.py" in str(x) for x in c)
+              or c[1:3] == ["agent", "send"]]
+    ok("非 fence 错误不触发回退", rc2 == 2 and len(sends2) == 1 and "some_other_failure" in err2)
     print("ALL PASS" if not FAILS else "FAILED %d" % len(FAILS))
     return 0 if not FAILS else 1
 

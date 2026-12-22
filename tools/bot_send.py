@@ -195,10 +195,41 @@ def _mail_to(a, target):
     return ("bot:" + name) if name else target
 
 
+_MAIL_FENCE_ERR = ("consumer_fenced", "no_active_sender_terminal",
+                   "session_caller_chat_not_declarable")
+
+
+def _send_direct(target, final, now=False, as_json=False):
+    """直发消息（orca agent send）；邮件模式被拒时也走这里兜底。"""
+    argv2 = [ORCA, "agent", "send", target, final]
+    if now:
+        argv2.append("--now")
+    if as_json:
+        argv2.append("--json")
+    env = dict(os.environ)
+    env.pop("ELECTRON_RUN_AS_NODE", None)
+    try:
+        r = subprocess.run(argv2, env=env, capture_output=True, timeout=90, creationflags=NO_WIN)
+    except Exception as e:
+        sys.stderr.write("[bot_send] 调 orca 失败：%r\n" % (e,))
+        return 1
+    out = (r.stdout or b"").decode("utf-8", "replace")
+    err = (r.stderr or b"").decode("utf-8", "replace")
+    out = "\n".join(l for l in out.splitlines() if "crashpad" not in l).strip()
+    err = "\n".join(l for l in err.splitlines() if "crashpad" not in l).strip()
+    if out:
+        print(out)
+    if err:
+        sys.stderr.write(err + "\n")
+    return r.returncode
+
+
 def _send_mail(a, target, final, sender):
     """12-17：--subject 邮件模式——走 orca_send.py（Orca agent mail = orchestration send）。
     界面上就能看到「某某 Re: 【执行】…」的接单卡片，跟 12-16 之前 queue_dispatch 派单一个样式。
-    署名、暂停检查、发信记录都照旧（在这之前已经做过了）。"""
+    署名、暂停检查、发信记录都照旧（在这之前已经做过了）。
+    12-22：发件方（如豆包大脑）空闲时桥进程不常驻，Orca 会判 consumer_fenced；
+    此时自动回退直发消息，避免派单变成“没有效果”。"""
     script = os.path.join(HERE, "orca_send.py")
     if not os.path.isfile(script):
         sys.stderr.write("[bot_send] 找不到 orca_send.py（%s），邮件模式发不了\n" % script)
@@ -227,6 +258,16 @@ def _send_mail(a, target, final, sender):
         err = (r.stderr or b"").decode("utf-8", "replace")
         out = "\n".join(l for l in out.splitlines() if "crashpad" not in l).strip()
         err = "\n".join(l for l in err.splitlines() if "crashpad" not in l).strip()
+        if r.returncode == 0:
+            if out:
+                print(out)
+            if err:
+                sys.stderr.write(err + "\n")
+            return 0
+        low = (out + "\n" + err).lower()
+        if any(k in low for k in _MAIL_FENCE_ERR):
+            sys.stderr.write("[bot_send] 邮件模式被拒（发件会话当前没有活跃桥，consumer_fenced），自动回退直发消息\n")
+            return _send_direct(target, final, now=(a.now or is_urgent(final)), as_json=a.json)
         if out:
             print(out)
         if err:

@@ -219,6 +219,15 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 - 改后指纹：`doubao/dbmodel.py` `3E74E9591A3BA097481509B4D4A25B59` / 18,930 B / 469 行；`doubao/tests/test_state_hygiene.py` `A18C3A5F5423C443685C53F1E069C520` / 8,069 B / 213 行。
 - 部署：`D:\Tools\db\v2\dbmodel.py` 已复制为同哈希 `3E74E959…`；改前备份在 `D:\Repos\_bridge_rollback_20261222\perf_20261222-1422\`（含仓库三文件与部署副本）。`dbask.py` 每轮新起、导入的 `dbmodel` 即时生效，无需重启桥。
 
+#### 派单邮件模式被拒时自动回退直发（12-22）
+
+- 现象：豆包大脑在 Orca 里空闲（`state=done`）时桥进程不常驻，`bot_send.py --subject` 走 `orca_send.py` 会被 Orca 判 `consumer_fenced`（发件会话没有活跃桥），此前只打印报错、消息没有送出；12-22 14:27 队列重发因此临时改成手动无 `--subject` 直发。
+- 已改（`tools/bot_send.py`）：`_send_mail` 捕获 `orca_send.py` 输出，遇到 `consumer_fenced` / `no_active_sender_terminal` / `session_caller_chat_not_declarable` 时提示原因并自动回退 `_send_direct`（`orca agent send`，保留 `（来自：…）` 署名、`--json`，带【打断】/【加急】仍自动 `--now`）；其它错误照旧原样报错，不回退。`tools/test_bot_send.py` 新增 3 条离线断言（fence 回退直发、提示原因、非 fence 不回退）。
+- 测试：`python -X utf8 tools\test_bot_send.py` 22 项 ALL PASS；`py_compile` rc=0。已同步部署 `D:\Tools\orca-env\bot_send.py`（同哈希）。
+- 改前指纹：`tools/bot_send.py` `47913297F6AD1D59BA54FD073D9194AA` / 14,176 B；`tools/test_bot_send.py` `F9587B6900F3251ED6795F841803647F` / 5,456 B。
+- 改后指纹：`tools/bot_send.py` `56D4472199A7962D04AA0ADB1BAEABDC`；`tools/test_bot_send.py` `33DE26983B7BC83F537D3FEA72B8BED4`。
+- 备份：`D:\Repos\_bridge_rollback_20261222\mail_fallback_20261222-1438\`（含仓库与 `orca-env` 改前副本）。
+
 </details>
 
 ### 2026-12-21
