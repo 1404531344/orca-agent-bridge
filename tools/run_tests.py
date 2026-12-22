@@ -31,6 +31,7 @@ TESTS = [
     ("doubao-timeout-retry", [r"doubao\tests\test_timeout_retry.py"]),
     ("doubao-ask-tail", [r"doubao\tests\test_ask_tail.py"]),
     ("doubao-state-hygiene", [r"doubao\tests\test_state_hygiene.py"]),
+    ("doubao-state-store-mode", [r"doubao\tests\test_state_store_mode.py"]),   # 12-23 重新设计第 1 步：统一存储开关
     ("bot-send", [r"tools\test_bot_send.py"]),
     ("who-sent", [r"tools\test_who_sent.py"]),
     ("merge-owner", [r"tools\test_merge_owner.py"]),

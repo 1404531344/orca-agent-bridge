@@ -39,6 +39,7 @@ KEEP_BACKUPS = 2
 MARK_DBASK = r'r"D:\Tools\db\v2\dbask.py")'
 MARK_CDP = '"http://127.0.0.1:9222")'
 MARK_PORT = '"DOUBAO_CDP_PORT", "9222"))'
+MARK_STATE = 'STATE_STORE_MODE = ""'       # 统一存储开关：仓库里默认关闭，只给分身 3 打开
 
 INSTANCES = [
     {"name": "主豆包", "port": 9222, "dir": r"D:\Tools\db\v2",
@@ -48,7 +49,9 @@ INSTANCES = [
      "dbask": r"D:\Tools\doubao-clones\豆包分身2\bridge\dbask.py"},
     {"name": "分身3", "port": 9229, "dir": r"D:\Tools\doubao-clones\豆包分身3\bridge",
      "bridge": r"D:\Tools\doubao-clones\豆包分身3\bridge\doubao_acp.py",
-     "dbask": r"D:\Tools\doubao-clones\豆包分身3\bridge\dbask.py"},
+     "dbask": r"D:\Tools\doubao-clones\豆包分身3\bridge\dbask.py",
+     # 2026-12-23 重新设计第 1 步：只在分身 3 上试「会话映射改用统一存储」，主豆包和分身 2 不动
+     "state_store": True},
 ]
 
 
@@ -70,6 +73,8 @@ def render(inst):
     bridge = _swap(bridge, MARK_DBASK, 'r"%s")' % inst["dbask"], "取字脚本路径")
     dbask = _swap(dbask, MARK_CDP, '"http://127.0.0.1:%d")' % inst["port"], "调试端口")
     dbask = _swap(dbask, MARK_PORT, '"DOUBAO_CDP_PORT", "%d"))' % inst["port"], "调试端口（端口值）")
+    if inst.get("state_store"):
+        bridge = _swap(bridge, MARK_STATE, 'STATE_STORE_MODE = "bridge-state.db"', "统一存储开关")
     common = _read(SRC_COMMON).decode("utf-8").replace("\r\n", "\n")
     out = {}
     for name, text in (("bridge", bridge), ("dbask", dbask), ("common", common)):

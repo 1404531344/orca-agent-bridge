@@ -190,6 +190,15 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 
 **去重到此为止。** 三份驱动里剩下的都是各应用自己的逻辑，再往下是真正的重新设计：按 `docs/DESIGN.md` 第 1 步，把散在十几个 JSON 里的状态收成一份、窗口归属改成登记制。
 
+#### 重新设计第 1 步（试运行）：会话映射改用统一存储，只在分身 3 打开
+
+- 改了：豆包桥里只动 4 个函数（`_load_chat_map / _save_chat_map / _load_bot_chats / _save_bot_chats`），开关 `STATE_STORE_MODE` 打开时读写走 `bridge/store.py`（SQLite），第一次用到时自动把旧的 `chat_sessions.json` / `bot_chats.json` 迁进数据库，之后不再改写 JSON。其余代码、锁的用法都没变。
+- 开关：仓库里默认关闭。`tools/deploy_doubao.py` 只给**分身 3**打开（部署时把 `STATE_STORE_MODE = ""` 换成 `"bridge-state.db"`），主豆包和分身 2 仍用 JSON，行为不变。临时试也可以用环境变量 `DOUBAO_STATE_STORE=<数据库路径>`。
+- 怎么看它在不在用：分身 3 跑过一轮后，`D:\Tools\doubao-clones\豆包分身3\bridge\` 下应出现 `bridge-state.db`，`chat_sessions.json` / `bot_chats.json` 的修改时间不再变。
+- 回退：把 `deploy_doubao.py` 里分身 3 的 `"state_store": True` 去掉重新部署即回到 JSON。试运行期间写进数据库的新记录，用 `python bridge\store.py <库> get bot_chats bot_chats.json`（`get chat_map chat_sessions.json` 同理）导出成 JSON 放回桥的目录。
+- 测试：新增 `doubao/tests/test_state_store_mode.py`（9 条：开关关着走 JSON、打开后迁移、只写数据库、关掉回到 JSON），`run_tests` 24 项 ALL PASS。
+- 下一步：试运行没问题就把主豆包也切过去，再接管窗口登记（`bridge_window.json`）并去掉文件锁。
+
 </details>
 
 ### 2026-12-22

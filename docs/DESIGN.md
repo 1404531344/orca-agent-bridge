@@ -72,7 +72,7 @@ bridge/
 | 0 | **地基**：`bridge/store.py` + 测试（已落地，CI 跑 `tests\test_store.py`） | 已在仓库里，尚未接入任何桥 | — |
 | 0½ | **去重①**：三份驱动里一字不差、连常量也一字不差的 17 个函数 + 13 个常量 → `bridge/orca_mail.py`（已落地，五处部署） | 已上线；`tools/deploy_doubao.py` 会把 `bridge\` 包随桥部署 | 把各目录的 `*_acp.py.bak-deploy-*` 换回 || 0⅔ | **去重②**：剩余一字不差的 13 个函数 + 4 个等价小函数 + `_sender_map_path` → `bridge/orca_mail.py`；各桥的 `log` 和路径用 `configure()` 注入（已落地，五处部署） | 已上线 | 同上 |
 | 0¾ | **去重③**：5 个「一边修了另一边没跟上」的函数统一（`log / rotate_logs / save_catalog / _dump_long_answer / _fix_paths`，前缀、环境变量名、文件锁用 `configure()` 注入）；5 个应用本身不同的保留并注明（`load_catalog / live_current / main / _cwd_key / _hold_from`）。**去重到此完成。**（已落地，五处部署；`tools/check_shared_module.py` 守住共用模块） | 已上线 | 同上 |
-| 1 | 豆包线：hub 骨架，接管「会话 ↔ 聊天」映射和窗口登记；页面操作暂由旧 `dbask.py` 执行 | 先在豆包分身 3 上试运行一周 | Orca 里把分身 3 的智能体切回旧桥 |
+| 1 | 豆包线：hub 骨架，接管「会话 ↔ 聊天」映射和窗口登记；页面操作暂由旧 `dbask.py` 执行 | **会话映射已接入**（12-23）：`STATE_STORE_MODE` 开关，只在分身 3 打开试运行；窗口登记和去锁待做 | Orca 里把分身 3 的智能体切回旧桥；或去掉部署脚本里的 `state_store` 重新部署 |
 | 2 | 豆包线：`apps/doubao/contract.py`，`dbask.py` 里 49 处 `querySelector` 改读契约；`bridge doctor --dom` | 同上 | 同上 |
 | 3 | 豆包线：`TurnRunner` 替换 `busy / finished_marker / looks_done`；事件流水接入 | 同上 | 同上 |
 | 4 | 主豆包切到新 hub | 观察 3 天 | 切回 |

@@ -270,3 +270,39 @@ class Store:
             except Exception:
                 d["data"] = {}
         return d
+
+
+def _cli(argv):
+    """命令行看库 / 回退导出：
+        python bridge\\store.py <库文件> keys                   有哪些键、最后更新时间
+        python bridge\\store.py <库文件> get <键> [输出.json]    看一个键；给了文件名就写成 JSON
+        python bridge\\store.py <库文件> events [条数]           最近的事件流水
+    试运行期间要退回 JSON 时：get bot_chats bot_chats.json、get chat_map chat_sessions.json 放回桥的目录即可。"""
+    if len(argv) < 2 or argv[1] not in ("keys", "get", "events"):
+        print(__doc__.strip().splitlines()[0] if __doc__ else "bridge/store.py")
+        print(_cli.__doc__)
+        return 2
+    st = Store(argv[0])
+    if argv[1] == "keys":
+        for k, upd in st._db.execute("SELECT key, updated FROM kv ORDER BY key").fetchall():
+            print("%-24s 最后更新 %s" % (k, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(upd or 0))))
+    elif argv[1] == "get":
+        if len(argv) < 3:
+            print("要指定键名"); return 2
+        text = json.dumps(st.get_json(argv[2]), ensure_ascii=False, indent=1)
+        if len(argv) > 3:
+            with open(argv[3], "w", encoding="utf-8") as f:
+                f.write(text)
+            print("已写到 " + argv[3])
+        else:
+            print(text)
+    else:
+        limit = int(argv[2]) if len(argv) > 2 else 30
+        for e in st.events(limit=limit):
+            print("%s  %-18s %s %s" % (time.strftime("%H:%M:%S", time.localtime(e["ts"])), e["kind"], e["chat_id"], e["data"]))
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(_cli(sys.argv[1:]))

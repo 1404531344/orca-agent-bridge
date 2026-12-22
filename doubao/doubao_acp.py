@@ -543,8 +543,33 @@ def _state_lock(path, timeout=10.0):
 # 显示的是用户最后点开的那条 —— 不钉住就会把话发进别的对话里）。
 SESSION_MAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chat_sessions.json")
 
+# ---- 重新设计第 1 步（2026-12-23）：会话映射改用统一存储 bridge/store.py（SQLite）----
+# 默认关闭（空串）：仍读写 chat_sessions.json / bot_chats.json，主豆包行为不变。
+# 部署脚本只给「分身 3」打开：把下面这行换成 STATE_STORE_MODE = "bridge-state.db"（相对本文件所在目录）。
+# 临时试也可以用环境变量 DOUBAO_STATE_STORE=<路径>。第一次用到时自动把旧 JSON 迁进数据库，之后不再改写 JSON。
+# 只动 _load_chat_map / _save_chat_map / _load_bot_chats / _save_bot_chats 这四个函数，其余代码不变。
+STATE_STORE_MODE = ""
+_STORE = None
+
+
+def _state_store():
+    """统一存储开着就返回 bridge.store.Store；没开返回 None（仍走原来的 JSON 文件）。"""
+    global _STORE
+    if _STORE is None:
+        mode = STATE_STORE_MODE or os.environ.get("DOUBAO_STATE_STORE", "")
+        if mode:
+            import bridge.store as _bs
+            path = mode if os.path.isabs(mode) else os.path.join(HERE, mode)
+            _STORE = _bs.Store(path, app="doubao")
+            log("会话映射改用统一存储：%s" % path)
+    return _STORE
+
 
 def _load_chat_map() -> dict:
+    st = _state_store()
+    if st is not None:
+        st.migrate_json(SESSION_MAP, "chat_map")       # 第一次：把旧的 chat_sessions.json 迁进数据库
+        return st.get_json("chat_map", {}) or {}
     try:
         with open(SESSION_MAP, encoding="utf-8") as f:
             return json.load(f) or {}
@@ -561,7 +586,11 @@ def _save_chat_map(sid: str, chat_id: str) -> None:
         if m.get(sid) != chat_id:
             m[sid] = chat_id
             try:
-                _write_json_atomic(SESSION_MAP, m, indent=1)
+                st = _state_store()
+                if st is not None:
+                    st.put_json("chat_map", m)
+                else:
+                    _write_json_atomic(SESSION_MAP, m, indent=1)
             except Exception as e:
                 log("保存会话映射失败：%r" % (e,))
 
@@ -724,6 +753,10 @@ def _why_no_answer(err: str) -> str:
 
 
 def _load_bot_chats() -> dict:
+    st = _state_store()
+    if st is not None:
+        st.migrate_json(BOT_CHATS, "bot_chats")         # 第一次：把旧的 bot_chats.json 迁进数据库
+        return st.get_json("bot_chats", {}) or {}
     try:
         with open(BOT_CHATS, encoding="utf-8") as f:
             return json.load(f) or {}
@@ -733,7 +766,11 @@ def _load_bot_chats() -> dict:
 
 def _save_bot_chats(m: dict) -> None:
     try:
-        _write_json_atomic(BOT_CHATS, m, indent=1)
+        st = _state_store()
+        if st is not None:
+            st.put_json("bot_chats", m)
+        else:
+            _write_json_atomic(BOT_CHATS, m, indent=1)
     except Exception as e:
         log("保存 bot 会话表失败：%r" % (e,))
 
