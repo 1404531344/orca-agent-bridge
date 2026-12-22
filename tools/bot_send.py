@@ -35,6 +35,7 @@ try:
 except Exception:  # 允许在别处单独复制运行
     orca_senders = None
 
+NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 ORCA = (orca_senders.find_orca() if orca_senders else
         os.path.join(os.environ.get("LOCALAPPDATA") or "", "Programs", "orca",
                      "resources", "bin", "orca.exe"))
@@ -218,7 +219,7 @@ def _send_mail(a, target, final, sender):
         env = dict(os.environ)
         env.pop("ELECTRON_RUN_AS_NODE", None)
         try:
-            r = subprocess.run(argv2, env=env, capture_output=True, timeout=150)
+            r = subprocess.run(argv2, env=env, capture_output=True, timeout=150, creationflags=NO_WIN)
         except Exception as e:
             sys.stderr.write("[bot_send] 调 orca_send 失败：%r\n" % (e,))
             return 1
@@ -323,7 +324,7 @@ def main(argv=None):
     env = dict(os.environ)
     env.pop("ELECTRON_RUN_AS_NODE", None)
     try:
-        r = subprocess.run(argv2, env=env, capture_output=True, timeout=90)
+        r = subprocess.run(argv2, env=env, capture_output=True, timeout=90, creationflags=NO_WIN)
     except Exception as e:
         sys.stderr.write("[bot_send] 调 orca 失败：%r\n" % (e,))
         return 1

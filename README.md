@@ -533,3 +533,14 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 新增踩坑记录：`PITFALLS.md` **第 33–60 条**。
 
 </details>
+
+
+## 2026-12-22 桥接修复：忙碌不装 working / 看门狗不打扰 / 窗口全程后台
+
+- 现象（12-22）：豆包本地电脑被另一个会话占用时点发送会弹「请稍后再试」；旧桥把 `queued-unsent-busy` 当等待超时，在 ACP 里每 60 秒无限重试，Orca 一直显示 working 而豆包本体早停了；看门狗在会话 working 时仍发催促并排队重试；豆包浏览器窗口还原时 `SetWindowPos` 带了 `SWP_NOZORDER`，压底失效会弹到前台；bot_send 起 orca 子进程可能闪黑窗。
+- 修法（主桥/克隆桥/仓库三处同步）：
+  - `doubao_acp.py`：`queued-unsent-busy` 不再进重试循环，立刻回一句说明并结束本轮（Orca 回到 idle；等本地电脑空闲后由大脑/看门狗重发），补丁见主桥 63DF4264 / 克隆桥 A9851233。
+  - `tools/watchdog.ps1`：`Get-DirectWakePlan` 遇到 `state=working` 的 owner 返回 `why=working` 不发；派单闭环 `$need2` 增加 `-not $brainWorking`（日志记「大脑在干活(working)」）；全局 wake 跳过 working 会话。看门狗只催 idle。
+  - `dbask.py`：主/克隆同步（主 8330394F / 克隆 5D48393F）；`restore_doubao_window` 去掉 `SWP_NOZORDER` 真正 `HWND_BOTTOM` + `SWP_NOACTIVATE`；`_launch_doubao_window` 用 `SW_SHOWMINNOACTIVE` 启动提示；新窗一出现立即 `ShowWindow(...,7)` 最小化，就绪后无条件最小化；同步了独立「豆包浏览器」窗口与忙碌 toast 检测。
+  - `tools/bot_send.py`：调用 orca 子进程加 `CREATE_NO_WINDOW`，避免闪 cmd 窗口（部署与仓库 47913297）。
+- 校验：主/克隆 acp、dbask、repo 副本、bot_send 全部 `py_compile` rc=0；`watchdog.ps1` PowerShell AST 解析 0 错。旧桥进程已被 Orca cancel，下一次会话自动用新码。

@@ -127,6 +127,8 @@ function Get-DirectWakePlan {
             if ($PausedTitles -contains $t) { $plan += [pscustomobject]@{ num = $r.num; title = $t; sid = ''; why = 'paused'; key = '' }; continue }
             $grp = @($Agents | Where-Object { $_.title -eq $t })
             if ($grp.Count -eq 0) { $plan += [pscustomobject]@{ num = $r.num; title = $t; sid = ''; why = 'no-agent'; key = '' }; continue }
+            # 12-22：对方正在 working 就别再叫（避免把催促排到它当前任务后面、造成连发/重复）
+            if (@($grp | Where-Object { $_.state -eq 'working' }).Count -gt 0) { $plan += [pscustomobject]@{ num = $r.num; title = $t; sid = ''; why = 'working'; key = '' }; continue }
             $live = @($grp | Where-Object { $_.orcaSessionId -notlike 'bot-group-member-*' } | Sort-Object updatedAt -Descending)
             if ($live.Count -eq 0) { $plan += [pscustomobject]@{ num = $r.num; title = $t; sid = ''; why = 'no-session'; key = '' }; continue }
             $key = '直呼#' + $r.num + '@' + $t
@@ -558,6 +560,7 @@ if ($orca) {
             }
             $dispActive = @($dispRows | Where-Object { -not $landed.ContainsKey($_.num) })
             $busyW = @($all | Where-Object { $_.title -ne '豆包' -and $_.state -eq 'working' }).Count
+            $brainWorking = @($all | Where-Object { $_.title -eq '豆包' -and $_.state -eq 'working' }).Count -gt 0
             # #209：光看 state=working 不够——被消息唤醒进 working 但一分钟真机动作都没有，等于没人动
             # （05:03 分身2 进 working、server.log 恒 04:38:30，05:07 却判「在场1 不叫」）。
             # 产出窗口 = max(cave2\server.log, reports\*.md（排除看门狗自产物）, dispatch.log)。
@@ -599,8 +602,8 @@ if ($orca) {
                     }
                 }
             } catch { }
-            $need2 = (($dispActive.Count -gt 0) -and (-not $lockBusy) -and ((($busyW -eq 0) -or ($prodAge -gt 15))) -and $dAge -gt 8 -and $cool2)
-            $why2 = if ($dispActive.Count -eq 0) { '已落地' } elseif ($lockBusy) { ('持锁干活({0})' -f ($lockHolders -join '+')) } elseif ($busyW -eq 0) { '在场0' } elseif ($prodAge -gt 15) { ('在场{0}但无产出{1}m' -f $busyW, $prodAge) } else { ('在场{0}有产出{1}m' -f $busyW, $prodAge) }
+            $need2 = (($dispActive.Count -gt 0) -and (-not $brainWorking) -and (-not $lockBusy) -and ((($busyW -eq 0) -or ($prodAge -gt 15))) -and $dAge -gt 8 -and $cool2)
+            $why2 = if ($dispActive.Count -eq 0) { '已落地' } elseif ($brainWorking) { '大脑在干活(working)' } elseif ($lockBusy) { ('持锁干活({0})' -f ($lockHolders -join '+')) } elseif ($busyW -eq 0) { '在场0' } elseif ($prodAge -gt 15) { ('在场{0}但无产出{1}m' -f $busyW, $prodAge) } else { ('在场{0}有产出{1}m' -f $busyW, $prodAge) }
             $perbotLog += ('派单闭环 已派#{0} log{1}m {2} -> {3}' -f $dNums, $dAge, $why2, $(if ($need2 -and -not $blockActive) { '叫大脑' } elseif ($need2) { 'BLOCKED 标记在位，不叫' } else { '不叫' }))
             if ($need2 -and $blockActive) { L ('  ' + $blockNote) }
             if ($need2 -and -not $DryRun -and -not $blockActive) {
@@ -728,6 +731,7 @@ if ($orca) {
     if (Test-Path -LiteralPath $queueFile) { $queueHasTodo = [bool](Select-String -LiteralPath $queueFile -Pattern '\|\s*待领' -Quiet) }
     foreach ($t in $targets) {
         $sid = $t.orcaSessionId
+        if ($t.state -eq 'working') { L ('  skip ' + [string]$t.title + ' ' + $sid.Substring(0, 8) + '：working 中，不打扰'); continue }
         $isBrain = ($t.agent -eq 'doubao')
         if ($isBrain -and -not $queueHasTodo) { L ('  skip 大脑 ' + $sid.Substring(0, 8) + '：队列无待领，不叫'); continue }
         $msg = $wakeText

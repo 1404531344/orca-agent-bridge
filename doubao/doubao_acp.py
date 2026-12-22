@@ -1440,6 +1440,8 @@ def _why_no_answer(err: str) -> str:
     是草稿挡着、窗口被挡住、还是会话被切走——重发一百次也是同一个结果。
     """
     e = err or ""
+    if "queued-unsent-busy" in e:
+        return "豆包本地电脑正被另一个会话占用（请稍后再试），这一条没送进去；先结束本轮（不占着「工作中」），等本地电脑空闲后请重发"
     if "queued-unsent" in e:
         return "豆包正在处理另一个任务，这一条已排在它后面，但等了很久还没轮到；稍后在这里重发一次"
     if "草稿" in e:
@@ -3262,8 +3264,11 @@ class AcpServer:
         _tries = 0
         _retry_cap = int(os.environ.get("DOUBAO_TIMEOUT_RETRIES", "0") or "0")
         _retry_notified = False
+        # 12-22：本地电脑被另一个会话占用（queued-unsent-busy）时不在桥里无限重试——
+        # 那会让 Orca 一直显示 working 而豆包本体其实早停了；立刻结束本轮，等空闲后重发。
         while ((not answer or not str(answer).strip()) and (not sent) and err
                and _is_wait_timeout(err) and err != "cancelled"
+               and "queued-unsent-busy" not in (err or "")
                and (_retry_cap <= 0 or _tries < _retry_cap)
                and not sess["cancelled"].is_set()):
             _tries += 1
@@ -3275,7 +3280,10 @@ class AcpServer:
                 log("上次没送进去（%s），%d 秒后第 %d 次重发原文" % ((err or "")[:80], _rw, _tries))
             if not _retry_notified:
                 _retry_notified = True
-                self.send_chunk(sid, "\n\n（等豆包回话超时了，豆包可能还在跑上一个任务；先不放弃，每隔 %d 秒自动再看一次，直到它答完或这一轮被取消…）\n" % _rw)
+                if "queued-unsent-busy" in (err or ""):
+                    self.send_chunk(sid, "\n\n（豆包本地电脑正被另一个会话占用（请稍后再试），这条还没送进去；先不放弃，每隔 %d 秒自动重试，占用结束后会发出…）\n" % _rw)
+                else:
+                    self.send_chunk(sid, "\n\n（等豆包回话超时了，豆包可能还在跑上一个任务；先不放弃，每隔 %d 秒自动再看一次，直到它答完或这一轮被取消…）\n" % _rw)
             _t_end = time.time() + _rw
             while time.time() < _t_end and not sess["cancelled"].is_set():
                 time.sleep(0.5)
