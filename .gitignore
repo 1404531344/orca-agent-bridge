@@ -45,6 +45,7 @@ doubao/bridge_window.json
 *.stop
 bridge_windows/
 session-registry.db*
+bridge-state.db*
 locks/
 orca-merged-done/
 *.tmp

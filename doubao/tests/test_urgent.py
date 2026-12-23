@@ -7,13 +7,13 @@ import os
 import sys
 import threading
 import time
-from tempfile import gettempdir
+from tempfile import gettempdir, mkdtemp
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HERE)
 
 # 测试不碰正式的日志和锁：都指到临时目录去
-_TMP = os.path.join(gettempdir(), "doubao_bridge_test")
+_TMP = mkdtemp(prefix="doubao_bridge_test_")  # 每次全新目录，不复用旧 senders.json
 os.makedirs(_TMP, exist_ok=True)
 os.environ["DOUBAO_BRIDGE_LOG"] = os.path.join(_TMP, "bridge.log")
 os.environ["DOUBAO_WINDOW_LOCK"] = os.path.join(_TMP, "window.lock")
@@ -228,8 +228,9 @@ def test_sender():
     from tempfile import mkdtemp
 
     names = {"d0f76820-f0c5-4c60-b10e-2e8c6803650c": "豆包分身"}
-    old = acp.SENDER_MAP_FILE
-    acp.SENDER_MAP_FILE = os.path.join(mkdtemp(prefix="bridge_sender_"), "senders.json")
+    _om = acp._orca_mail  # 查名字函数读的是共用模块里的全局变量，两边必须一起改
+    old = (acp.SENDER_MAP_FILE, _om.SENDER_MAP_FILE, _om.SHARED_SENDER_MAP)
+    acp.SENDER_MAP_FILE = _om.SENDER_MAP_FILE = _om.SHARED_SENDER_MAP = os.path.join(mkdtemp(prefix="bridge_sender_"), "senders.json")
     with open(acp.SENDER_MAP_FILE, "w", encoding="utf-8") as fh:
         json.dump(names, fh)
     bad = 0
@@ -346,7 +347,7 @@ def test_sender():
         bad += 0 if ok else 1
         print(("  PASS  " if ok else "  FAIL  ") + "记录里没有的句子不乱认")
     finally:
-        acp.SENDER_MAP_FILE = old
+        acp.SENDER_MAP_FILE, _om.SENDER_MAP_FILE, _om.SHARED_SENDER_MAP = old
     for name, q, want in (("来自前面带加急也认出发件人", "【加急】（来自：豆包）把日志再查一遍", "豆包"),
                           ("来自后面接正文也认出发件人", "（来自：豆包）把日志再查一遍", "豆包"),
                           ("不是来自的括号不乱认", "（来自火星的消息）看看", "")):

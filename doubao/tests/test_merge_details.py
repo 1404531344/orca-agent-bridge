@@ -6,13 +6,13 @@
 """
 import os
 import sys
-from tempfile import gettempdir
+from tempfile import gettempdir, mkdtemp
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HERE)
 
 # 测试不碰正式的日志和锁：都指到临时目录去
-_TMP = os.path.join(gettempdir(), "doubao_bridge_test")
+_TMP = mkdtemp(prefix="doubao_bridge_test_")  # 每次全新目录，不复用旧 senders.json
 os.makedirs(_TMP, exist_ok=True)
 os.environ["DOUBAO_BRIDGE_LOG"] = os.path.join(_TMP, "bridge.log")
 os.environ["DOUBAO_WINDOW_LOCK"] = os.path.join(_TMP, "window.lock")
@@ -100,11 +100,12 @@ ok("开关默认是开着的", acp._MERGE_DETAILS is True)
 
 # 并进这一轮的排队消息没记过发件人时从原文里认名字（12-15：Orca 的自动催办通知曾被写成「来自：未署名」）
 import json  # noqa: E402
-_saved_map = acp.SENDER_MAP_FILE
+_om = acp._orca_mail  # _merged_sender_name 读共用模块里的全局变量，必须一起改
+_saved_map = (acp.SENDER_MAP_FILE, _om.SENDER_MAP_FILE, _om.SHARED_SENDER_MAP)
 _tmp_map = os.path.join(_TMP, "senders_merged_test.json")
 with open(_tmp_map, "w", encoding="utf-8") as _fh:
     json.dump({"d0f76820-f0c5-4c60-b10e-2e8c6803650c": "豆包分身"}, _fh, ensure_ascii=False)
-acp.SENDER_MAP_FILE = _tmp_map
+acp.SENDER_MAP_FILE = _om.SENDER_MAP_FILE = _om.SHARED_SENDER_MAP = _tmp_map
 try:
     ok("排队并入的邮件：按会话编号查到名字，不写「未署名」",
        acp._merged_sender_name(MAIL) == "豆包分身", acp._merged_sender_name(MAIL))
@@ -114,6 +115,6 @@ try:
     ok("排队并入的主人消息：写「你」", acp._merged_sender_name("继续") == "你",
        acp._merged_sender_name("继续"))
 finally:
-    acp.SENDER_MAP_FILE = _saved_map
+    acp.SENDER_MAP_FILE, _om.SENDER_MAP_FILE, _om.SHARED_SENDER_MAP = _saved_map
 print("ALL PASS" if not bad else "有 %d 项没过" % len(bad))
 sys.exit(1 if bad else 0)

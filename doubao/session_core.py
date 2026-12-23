@@ -32,6 +32,7 @@ import hashlib
 import os
 import re
 import sqlite3
+import threading
 import time
 
 _SAFE_RE = re.compile(r"[^A-Za-z0-9_-]")
@@ -193,9 +194,54 @@ def _db_path() -> str:
     return os.path.join(bridge_home(), "session-registry.db")
 
 
+_SCHEMA_LOCK = threading.Lock()
+_SCHEMA_READY = set()
+
+
+def _init_schema(con, key):
+    """每进程每个库路径只初始化一次表结构（以前每次查询都跑 5 条建表 DDL，高频调用白抢写锁）。"""
+    with _SCHEMA_LOCK:
+        if key in _SCHEMA_READY:
+            return
+        try:
+            con.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.DatabaseError:
+            pass
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS sessions ("
+            " sid TEXT PRIMARY KEY,"
+            " chat_id TEXT NOT NULL DEFAULT '',"
+            " bot_name TEXT NOT NULL DEFAULT '',"
+            " bot_key TEXT NOT NULL DEFAULT '',"
+            " cwd TEXT NOT NULL DEFAULT '',"
+            " perm TEXT NOT NULL DEFAULT '',"
+            " updated REAL NOT NULL)")
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS chat_owner ("
+            " chat_id TEXT PRIMARY KEY,"
+            " sid TEXT NOT NULL,"
+            " ts REAL NOT NULL)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_chat_owner_sid ON chat_owner(sid)")
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS events ("
+            " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " ts REAL NOT NULL,"
+            " kind TEXT NOT NULL,"
+            " sid TEXT NOT NULL,"
+            " chat_id TEXT NOT NULL,"
+            " detail TEXT NOT NULL)")
+        try:
+            # 事件流水只保留 14 天，避免长期运行越积越多
+            con.execute("DELETE FROM events WHERE ts < ?", (time.time() - 14 * 86400,))
+        except Exception:
+            pass
+        _SCHEMA_READY.add(key)
+
+
 def _conn():
     path = _db_path()
-    d = os.path.dirname(os.path.abspath(path))
+    key = os.path.abspath(path)
+    d = os.path.dirname(key)
     try:
         os.makedirs(d, exist_ok=True)
     except OSError:
@@ -203,33 +249,7 @@ def _conn():
     con = sqlite3.connect(path, timeout=20, isolation_level=None)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA busy_timeout=20000")
-    try:
-        con.execute("PRAGMA journal_mode=WAL")
-    except sqlite3.DatabaseError:
-        pass
-    con.execute(
-        "CREATE TABLE IF NOT EXISTS sessions ("
-        " sid TEXT PRIMARY KEY,"
-        " chat_id TEXT NOT NULL DEFAULT '',"
-        " bot_name TEXT NOT NULL DEFAULT '',"
-        " bot_key TEXT NOT NULL DEFAULT '',"
-        " cwd TEXT NOT NULL DEFAULT '',"
-        " perm TEXT NOT NULL DEFAULT '',"
-        " updated REAL NOT NULL)")
-    con.execute(
-        "CREATE TABLE IF NOT EXISTS chat_owner ("
-        " chat_id TEXT PRIMARY KEY,"
-        " sid TEXT NOT NULL,"
-        " ts REAL NOT NULL)")
-    con.execute("CREATE INDEX IF NOT EXISTS idx_chat_owner_sid ON chat_owner(sid)")
-    con.execute(
-        "CREATE TABLE IF NOT EXISTS events ("
-        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
-        " ts REAL NOT NULL,"
-        " kind TEXT NOT NULL,"
-        " sid TEXT NOT NULL,"
-        " chat_id TEXT NOT NULL,"
-        " detail TEXT NOT NULL)")
+    _init_schema(con, key)
     return con
 
 
@@ -361,6 +381,30 @@ def bind_meta(sid, bot_name=None, bot_key=None, cwd=None, perm=None) -> dict:
             " VALUES(?,?,?,?,?,?,?)",
             (s, d["chat_id"], d["bot_name"], d["bot_key"], d["cwd"], d["perm"], now))
         return d
+    finally:
+        con.close()
+
+
+def close_session(sid) -> None:
+    """关闭会话连接（session/close）：只清 sessions 当前绑定行，保留 chat_owner 独占归属。
+
+    避免只是关一次会话连接，聊天归属就被别的会话抢走、原会话回来 load 时被迫另开新聊天丢上下文；
+    只有显式 session/delete（clear_session）才真正释放聊天归属。
+    """
+    s = norm_sid(sid)
+    if not s:
+        return
+    con = _conn()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("DELETE FROM sessions WHERE sid=?", (s,))
+        _log_event(con, "close-session", s, "", "")
+        con.execute("COMMIT")
+    except Exception:
+        try:
+            con.execute("ROLLBACK")
+        except Exception:
+            pass
     finally:
         con.close()
 

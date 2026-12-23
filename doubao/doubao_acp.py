@@ -1872,13 +1872,17 @@ class AcpServer:
             self.refresh_async(sid)
             return
         if method in ("session/delete", "session/close"):
-            # 只是忘掉这个会话在桥里的记录，不动应用里的对话
+            # 只是忘掉这个会话在桥里的连接，不动应用里的对话。
+            # session/close 保留聊天独占归属防被别的会话抢走；session/delete 才彻底释放归属。
             _dsid = params.get("sessionId")
             with self.lock:
                 self.sessions.pop(_dsid, None)
             if _sreg is not None and _dsid:
                 try:
-                    _sreg.clear_session(_dsid)
+                    if method == "session/delete":
+                        _sreg.clear_session(_dsid)
+                    else:
+                        _sreg.close_session(_dsid)
                 except Exception:
                     pass
             self.reply(rid, {})

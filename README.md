@@ -158,6 +158,33 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 <details>
 <summary>点开看：这一天一共改了什么</summary>
 
+#### 从头全链路体检与收口：修复 GitHub CI 连红根因、session/close 保留聊天归属、git 锁垃圾与旧仓库误用
+
+- **GitHub Actions CI 连红的真正根因已修复（本机假绿、云端真红）**：
+  - 现象：`7b71444`～`7d131fe` 连续多次提交，GitHub Actions `Offline tests` 均失败在 `doubao-urgent` 与 `doubao-merge-details`，导致后面的 `PowerShell syntax check` 和 `install.ps1 dry run` 一直被跳过；而同一批代码在本机跑全绿。
+  - 根因（两层叠加）：
+    1. 查发件人名字/折叠块的函数在共用模块 `bridge/orca_mail.py` 里，它在 `configure()` 时把 `SENDER_MAP_FILE` 存进 `orca_mail` 模块自己的全局变量。测试事后只改了 `doubao_acp.SENDER_MAP_FILE`，没同步改 `bridge.orca_mail` 的 `SENDER_MAP_FILE` / `SHARED_SENDER_MAP`，共用模块根本读不到测试给的临时对照表。
+    2. 两条测试默认日志目录写死复用 `%TEMP%\doubao_bridge_test`，而查询未命中时 `_refresh_sender_map()` 会去调本机真实 `D:\Tools\orca-env\orca_senders` 并把 Orca 真实对照表写进 `%TEMP%\doubao_bridge_test\senders.json`。于是本机一旦有过一次这样的残留，之后每次都「沾旧文件的光」通过；GitHub 干净 runner 没有这份残留文件，查名字返回兜底「机器人 D0F76820」，断言立刻失败。
+  - 修复：两条测试改为同步设置/恢复 `acp` 与 `acp._orca_mail` 两边的 `SENDER_MAP_FILE` 和 `SHARED_SENDER_MAP`，日志/临时目录每次用 `tempfile.mkdtemp` 全新目录；`bridge/orca_mail.py` 的 `_refresh_sender_map` 新增环境开关 **`BRIDGE_DISABLE_SENDER_REFRESH=1`**（开启时不连 Orca 现拉对照表，纯读本地表），`tools/run_tests.py` 对所有离线测试子进程统一注入 `BRIDGE_DISABLE_SENDER_REFRESH=1` 和干净临时 `DOUBAO_SENDER_MAP`。从此**离线测试绝不读写真实 Orca 对照表、不受本机任何残留文件影响**（已在删掉本机旧 `%TEMP%\doubao_bridge_test` 且不设任何环境变量的条件下逐条跑通 `ALL PASS`）。
+  - `tools/run_tests.py` 失败摘要修复：以前把 `stdout + stderr` 拼接后只打印最后 25 行，测试打印到 stdout 的 `FAIL` 断言常被 `stderr` 日志顶掉看不到；现在失败时先输出所有含 `FAIL / Traceback / Error` 的行，再附 stdout 末尾 8 行，以后 CI 一红直接看到失败断言。
+- **`session/close` 不再释放聊天独占归属（与 `session/delete` 分清）**：
+  - 旧行为：桥把 `session/close` 和 `session/delete` 放在同一个分支一起调 `clear_session`——只是关一次会话连接，`chat_owner` 聊天归属就被释放，别的会话可以认领走这条豆包聊天；等原会话重新 `session/load` 时只能被迫另开新聊天、丢失对话上下文。
+  - 新行为：`session_core.py` 新增 `close_session(sid)`（只删 `sessions` 当前绑定行，**保留 `chat_owner` 归属行**）。`session/close` 调用 `close_session`：会话连接和内存记录释放（关闭窗口也不再占着 `session_chat` 免清理名额），但这条聊天仍归原 `sid` 独占、别的会话 `claim_chat` 依旧被拒；原 `sid` 重新 `session/load` 可按 `cwd` / `.doubao_chat_id` 找回自己的聊天。只有显式 `session/delete` 调 `clear_session` 才彻底释放归属。已补 `test_session_core.py` 纯库断言与 ACP `session/close` / `session/load` / `session/delete` 路由断言。
+- **`session_core.py` 性能与自维护优化**：
+  - `_conn()` 原先每次查询（`session_chat` / `chat_owner` / `get_session`）或写入都要执行 3 条 `CREATE TABLE IF NOT EXISTS` + `CREATE INDEX` + `PRAGMA journal_mode=WAL`，高频窗口回收/状态检查白白争抢数据库写锁；改为**每进程每个库绝对路径只初始化一次表结构**（`_SCHEMA_LOCK` 线程锁保护 `_SCHEMA_READY` 集合），保留每次连接的 `busy_timeout=20s` 与 WAL。
+  - 建库初始化时顺手清理 `events` 表里 **14 天以前**的事件流水，避免 `session-registry.db` 长年累月只增不减。
+- **本机 `.git` 锁垃圾清理与纪律**：
+  - 本机 `.git` 内历史上积攒的几十个改名锁文件（`HEAD.lock`、`.lock.stale-*`、`.lock.removed-*` 留在 `.git/refs/` 目录下）曾导致 `git fsck` 报 `badRefContent` / `invalid sha1 pointer`，并残留 `HEAD.lock` / `AUTO_MERGE.lock` 卡住 git。本次已全部移出 `.git`，隔离留档到仓库外的 `D:\Backups\git-lock-quarantine-20261223-091057`（移动不删除），清理后 `git fsck` **0 error**、`git fetch` 正常。
+  - 纪律：以后处理 git 锁残留，确认没有 `git.exe` 在跑后**直接移到 `.git` 之外的备份目录**，绝不能在 `.git/refs` 里面改名留着（改了名也是非法 ref 文件）。
+  - `.gitignore` 补 `bridge-state.db*`（`session-registry.db*`、`*.lock` 原有忽略保持不变）。
+- **本次上线前新备份（SHA256/回退隔离全部验证，旧备份也一并做过完整性核对）**：
+  - 主豆包上线前备份：`D:\Backups\doubao-bridge\backup-20261223-091408\rollback.cmd`（43 文件）
+  - 分身 2 上线前备份：`D:\Backups\doubao-bridge\backup-分身2-20261223-091409\rollback.cmd`（30 文件）
+  - 分身 3 上线前备份：`D:\Backups\doubao-bridge\backup-分身3-20261223-091409\rollback.cmd`（16 文件）
+  - 此前四份备份（`backup-20261223-081407`、`082836`、`backup-分身2-20261223-084527`、`backup-分身3-20261223-085323`）逐个核对了备份文件 SHA256 与 `manifest` 一致、备份体 0 缺失、`restore.py` 均可编译、`rollback.cmd` 均在，且主豆包回退清单只包含 `D:\Tools\doubao-agent` 与 `D:\Tools\db\v2`，不会跨桥误伤分身。
+  - 三桥已完成本次代码部署，`deploy_doubao.py --check` 全部 23 项一致；当前无遗留常驻桥/取字进程，Orca 下次拉起即用新版。
+- **GitHub 旧公开仓库 `orca-agent-bridge-v2` 防误用处理**：该仓库公开可见、停留在 12-22 旧代码。当前本机 git token 权限为 `gist, repo, workflow`（不含彻底删除仓库所需的 `delete_repo` 权限），因此已通过 GitHub API 将其 **README 改为醒目的「已废弃，请去 https://github.com/1404531344/orca-agent-bridge」指路页**，并把整个仓库设为 **Archived（只读归档，有醒目横幅，可随时取消归档）**。若主人想把它彻底删掉，只需在网页打开 `orca-agent-bridge-v2` → `Settings` → 最底部 `Danger Zone` → `Delete this repository` 点一次即可（不影响主仓库）。
+
 #### 三座豆包桥全部统一最新版 + 修复「按 GitHub 步骤安装」和「用智能体增加建分身」链路
 
 - **当前三座豆包桥全部为最新重设计版**：主豆包（`D:\Tools\doubao-agent` + `D:\Tools\db\v2`）、分身 2（`D:\Tools\doubao-clones\豆包分身2\bridge`）、分身 3（`D:\Tools\doubao-clones\豆包分身3\bridge`）均已部署同一版并发内核，`python -X utf8 tools\deploy_doubao.py --check`（不带 `--only`，一次查三座桥）全部 23 项输出「一致」、末尾「各处都和仓库源码一致」。

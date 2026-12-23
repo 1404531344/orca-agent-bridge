@@ -86,6 +86,16 @@ bridge/
 而常驻 hub 涉及 ACP 进程模型、轮次状态机、工具链全部改读 `bridge status`。先把「抢聊天、抢窗口、锁删不掉、权限切不动」
 四个根因收进一个可独立部署、可一键回退的模块，改动面最小、收益立现（主豆包先行真机实测通过后，同一版代码已同步部署到分身 2 与分身 3 桥，三座桥 `deploy_doubao.py --check` 全一致；分身 3 早间的 `bridge-state.db` 试运行开关已关闭，`state_store` 全为 `False`）：
 
+**会话生命周期与独占归属规则（12-23 体检后收口）**：
+- `session/close` → `session_core.close_session(sid)`：只清 `sessions` 表的当前连接绑定与桥内存里的会话记录，**保留 `chat_owner`**；这样被关闭会话的窗口锁释放后可被正常回收，但聊天 `chat_id` 不会被别的 `sid` 认领走，原 `sid` 重新 `session/load` 仍能从 `cwd` / `.doubao_chat_id` 找回原聊天。
+- `session/delete` → `session_core.clear_session(sid)`：同时删除 `sessions` 与 `chat_owner` 名下归属行，是唯一释放聊天独占归属的入口。
+- `session_core._conn()` 的表结构初始化（`WAL` + `CREATE TABLE/INDEX`）按 `os.path.abspath(db_path)` 每进程只做一次（`_SCHEMA_LOCK` 保护），避免高频只读查询反复执行 DDL 抢写锁；建库时清理 14 天前的 `events` 事件流水。
+
+**离线测试对 Orca 的零接触纪律（12-23 CI 假绿教训）**：
+- 查发件人名字的函数在共用模块 `bridge/orca_mail.py` 内，读的是 `orca_mail` 模块自己的 `SENDER_MAP_FILE` / `SHARED_SENDER_MAP` 全局变量；单测改对照表路径时**必须同时改 `acp.SENDER_MAP_FILE` 与 `acp._orca_mail.SENDER_MAP_FILE` / `SHARED_SENDER_MAP`**（`LOG_FILE`、`SENT_LOG_FILE` 同理），不能只改桥模块里的同名变量。
+- `_refresh_sender_map` 支持 `BRIDGE_DISABLE_SENDER_REFRESH=1` 直接返回原 `names`，`tools/run_tests.py` 已对所有测试子进程强制注入该开关与干净临时 `DOUBAO_SENDER_MAP`；测试临时目录一律用 `tempfile.mkdtemp`，禁止复用固定 `%TEMP%` 子目录以免旧 `senders.json` 残留造成假绿。
+- `tools/run_tests.py` 失败摘要先列 `FAIL` 断言行再列 stdout 尾部，不再被 stderr 日志淹没。
+
 **安装与新建分身的依赖完整性硬约束（12-23 补齐）**：以后给豆包桥新增「必须随桥部署的模块或子包」，必须同时改三处，否则会在某条路径漏装：
 1. `install.ps1` 的 `$layout`（全新安装落地到 `doubao-agent` 与 `db\v2`）；
 2. `tools/deploy_doubao.py` 的 `INSTANCES` / 部署逻辑（已有三座桥原地升级）；

@@ -535,7 +535,10 @@ def _load_sender_map():
 
 def _refresh_sender_map(names):
     """对照表里查不到这个会话编号时，向 Orca 现要一份最新的（同进程 30 秒内只试一次，见 orca_senders.refresh）。
-    拿不到新表就原样返回 names。"""
+    拿不到新表就原样返回 names。
+    BRIDGE_DISABLE_SENDER_REFRESH=1 时不连 Orca 现拉（离线测试与纯本地排查用，不碰外部 Orca 目录）。"""
+    if os.environ.get("BRIDGE_DISABLE_SENDER_REFRESH") == "1":
+        return names
     try:
         p = r"D:\Tools\orca-env"
         if p not in sys.path:

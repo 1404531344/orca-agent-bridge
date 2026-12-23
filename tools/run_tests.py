@@ -9,8 +9,10 @@ CI 里也跑这一个脚本（见 .github/workflows/tests.yml）。
 """
 import argparse
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -54,6 +56,10 @@ def main():
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
+    # 离线测试隔离：禁止测试去 D:\Tools\orca-env 拉真实 Orca 对照表写文件，默认对照表也指到干净的临时空路径
+    _test_tmp = tempfile.mkdtemp(prefix="bridge_run_tests_")
+    env["BRIDGE_DISABLE_SENDER_REFRESH"] = "1"
+    env["DOUBAO_SENDER_MAP"] = os.path.join(_test_tmp, "senders.json")
     failed = []
     passed = 0
     t_all = time.time()
@@ -79,9 +85,17 @@ def main():
     print("-" * 70)
     print("共 %d 项：PASS %d / FAIL %d，用时 %.1fs" % (passed + len(failed), passed, len(failed), time.time() - t_all))
     for name, r in failed:
-        print("\n===== %s 输出末尾 =====" % name)
-        out = ((r.stdout or "") + "\n" + (r.stderr or "")).splitlines()
-        print("\n".join(out[-25:]))
+        print("\n===== %s 失败摘要 =====" % name)
+        out = (r.stdout or "").splitlines() + (r.stderr or "").splitlines()
+        # 先把失败断言打出来（以前 stdout+stderr 拼一起取末尾，FAIL 行常被 stderr 日志顶掉看不到）
+        bad_lines = [l for l in out if ("FAIL" in l or "Traceback" in l or "Error" in l or "AssertionError" in l)]
+        for l in bad_lines[-25:]:
+            print(l)
+        tail = (r.stdout or "").splitlines()[-8:]
+        if tail:
+            print("--- stdout 末尾 ---")
+            print("\n".join(tail))
+    shutil.rmtree(_test_tmp, ignore_errors=True)
     return 1 if failed else 0
 
 

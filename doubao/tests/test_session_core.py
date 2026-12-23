@@ -54,6 +54,13 @@ ok("同一 sid 换绑新聊天后 session_chat 指向新聊天，且旧聊天归
    sc.session_chat("sid-A") == "1002" and sc.claim_chat("sid-B", "1001")[0] is False)
 sc.clear_session("sid-A")
 ok("clear_session 只释放该 sid 名下归属", sc.chat_owner("1002") == "" and sc.chat_owner("1001") == "")
+sc.claim_chat("sid-close", "1005", cwd=r"C:\Users\fz\.orca\bots\test")
+sc.close_session("sid-close")
+ok("close_session（session/close）只清 sessions 绑定、保留 chat_owner 归属，别的 sid 仍抢不走",
+   sc.session_chat("sid-close") == "" and sc.chat_owner("1005") == "sid-close"
+   and sc.claim_chat("sid-B", "1005")[0] is False)
+ok("原 sid 再认领能找回自己的 1005", sc.claim_chat("sid-close", "1005")[0] is True and sc.session_chat("sid-close") == "1005")
+sc.clear_session("sid-close")
 
 
 # ---------------------------------------------------------------- 2. OsMutex 跨进程互斥 + 强杀自动释放
@@ -176,6 +183,26 @@ ok("原归属 sid 重启后再次 session/load 仍恢复自己的 2001",
 rpc("session/load", {"sessionId": "doubao-botB-1", "cwd": botB_cwd, "_meta": {"systemPrompt": "设定"}})
 ok("bot B（豆包2）在各自 cwd 恢复自己的聊天 2002，与 bot A 完全分开",
    srv.sessions["doubao-botB-1"]["chat_id"] == "2002" and acp._sreg.chat_owner("2002") == "doubao-botB-1")
+
+# session/close 路由：保留 chat_owner（别的会话抢不走、原 sid 可找回），session/delete 路由才释放
+botC_cwd = os.path.join(bot_root, "bots", "close-c")
+os.makedirs(botC_cwd, exist_ok=True)
+io.open(os.path.join(botC_cwd, ".doubao_chat_id"), "w", encoding="utf-8").write("2003")
+rpc("session/load", {"sessionId": "doubao-close-1", "cwd": botC_cwd, "_meta": {"systemPrompt": "设定"}})
+ok("前置：doubao-close-1 认领独立聊天 2003", acp._sreg.chat_owner("2003") == "doubao-close-1")
+rpc("session/close", {"sessionId": "doubao-close-1"})
+ok("ACP session/close：内存会话清掉、session_chat 清空，但 chat_owner 仍归原 sid",
+   "doubao-close-1" not in srv.sessions and acp._sreg.session_chat("doubao-close-1") == ""
+   and acp._sreg.chat_owner("2003") == "doubao-close-1")
+rpc("session/load", {"sessionId": "doubao-close-2", "cwd": botC_cwd, "_meta": {"systemPrompt": "设定"}})
+ok("ACP session/close 后别的会话 load 同一目录：抢不走 2003（chat_id=None 另开）",
+   acp._sreg.chat_owner("2003") == "doubao-close-1" and srv.sessions["doubao-close-2"]["chat_id"] is None)
+rpc("session/load", {"sessionId": "doubao-close-1", "cwd": botC_cwd, "_meta": {"systemPrompt": "设定"}})
+ok("ACP session/close 的原会话重新 load：找回自己的 2003（不丢上下文）",
+   srv.sessions["doubao-close-1"]["chat_id"] == "2003")
+rpc("session/delete", {"sessionId": "doubao-close-1"})
+ok("ACP session/delete：彻底释放 chat_owner 归属",
+   acp._sreg.chat_owner("2003") == "" and acp._sreg.session_chat("doubao-close-1") == "")
 
 
 # ---------------------------------------------------------------- 4. _run_prompt_turn 冲突自动重发 + perm 透传
