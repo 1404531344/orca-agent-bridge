@@ -158,9 +158,29 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 <details>
 <summary>点开看：这一天一共改了什么</summary>
 
+#### 三座豆包桥全部统一最新版 + 修复「按 GitHub 步骤安装」和「用智能体增加建分身」链路
+
+- **当前三座豆包桥全部为最新重设计版**：主豆包（`D:\Tools\doubao-agent` + `D:\Tools\db\v2`）、分身 2（`D:\Tools\doubao-clones\豆包分身2\bridge`）、分身 3（`D:\Tools\doubao-clones\豆包分身3\bridge`）均已部署同一版并发内核，`python -X utf8 tools\deploy_doubao.py --check`（不带 `--only`，一次查三座桥）全部 23 项输出「一致」、末尾「各处都和仓库源码一致」。
+  - 分身 3 早间「统一存储（`bridge-state.db`）」试运行开关已一并关闭：`tools/deploy_doubao.py` 里三座桥 `state_store` 全为 `False`（`STATE_STORE_MODE = ""`），三座桥统一走 `session_core.py`（各桥自己目录下的 `session-registry.db`）+ Win32 `OsMutex`。分身 3 原有的 `bridge-state.db` 文件保留未删、不再读写。
+  - 分身 3 部署前确认没有正在运行的桥/取字进程，Orca 下次给它调起会话时直接加载新版；若日后手动常驻了旧桥进程，重启该桥进程即可（`dbask.py` 和 `session_core.py` 每轮新起，部署完即生效）。Orca 里垫片对应关系：主豆包 = `%APPDATA%\npm\doubao.exe`，分身 2 = `doubao4.exe`，分身 3 = `doubao2.exe`（名字容易看错，以各 `.exe.txt` 里写的 `doubao_acp.py` 路径为准）。
+- **直接回答「按 GitHub 步骤用那个智能体增加软件建出来的桥，是最新还是之前的」**：
+  - **在本次修复之前：建出来的是旧的，甚至会缺文件**——① 桌面「orca智能体增加」调的是 `D:\Tools\orca\clone_doubao.py`，它一直停留在早期版本（`BRIDGE_FILES` 里连 `bridge_common.py` 都没有，也没有 `session_core.py` 和 `bridge/` 子包），而 `install.ps1` 的文件清单 `$layout` 里根本没有 `orca\clone_doubao.py`，所以跑安装也永远不会更新它；② `install.ps1` 自己也漏拷 `session_core.py`（漏拷不报错、静默丢掉会话独占保护）和 `bridge/` 包（`doubao_acp.py` 硬依赖 `bridge/orca_mail.py`，全新电脑装完会直接 `ModuleNotFoundError`）。
+  - **在本次修复之后（现在）：两条路出来的都是最新重设计版**——
+    1. **用桌面「orca智能体增加」建分身**：已把最新版 `orca/clone_doubao.py` 同步覆盖到 `D:\Tools\orca\clone_doubao.py`（原文件先备份到 `D:\Backups\doubao-bridge\clone_doubao.py.bak-before-newcore-20261223-085231`），下次打开「orca智能体增加」点「创建豆包分身…」立即生效，无需再跑安装。新建分身的 `bridge` 目录会完整拷入最新 `doubao_acp.py`、`dbask.py`、`bridge_common.py`、`session_core.py`、`dbmodel.py` 和整个 `bridge/` 包；自动把 `dbask.py` 默认调试端口改成分身自己的独立端口（不再连主豆包 9222）、把 `doubao_acp.py` 的 `DBASK` 指向分身自己的 `dbask.py`；会话归属库 `session-registry.db` 也是每个分身各自一份。脚本新增硬校验：源目录缺 `session_core.py` / `bridge_common.py` / `bridge/orca_mail.py` 会直接报错中止，**不再建出跑不起来的残缺桥**。
+    2. **从 GitHub 下载仓库按 README 双击 `install.cmd`（`install.ps1`）全新安装**：`$layout` 已补齐 `doubao\session_core.py`（落到 `doubao-agent\` 和 `db\v2\`）、`bridge\__init__.py` / `orca_mail.py` / `store.py`（落到 `doubao-agent\bridge\` 和 `db\v2\bridge\`）、`bridge_common.py`（落到 `doubao-agent\` 和 `db\v2\`）、`orca\clone_doubao.py`（落到 `orca\clone_doubao.py`）。装完后桌面生成的 `orca智能体增加.lnk` 指向新部署的 `agent_adder.py` + 新版 `clone_doubao.py`，点「创建豆包分身…」建出来的也是最新版。
+  - 注意：只有「本仓库 `install.cmd` 安装出来的桥」和「`orca智能体增加` 建出来的分身桥」受这条保证；如果手动改了桥路径或用别的脚本拷过旧代码，以 `python -X utf8 tools\deploy_doubao.py --check` 为准。
+- **新增防漏拷回归测试 `tests/test_clone_bundle.py`**（已加入 `tools/run_tests.py`，共 26 项）：① 静态核对 `install.ps1` `$layout` 包含全部必需文件且每个源文件在仓库真实存在；② 在 `%TEMP%` 模拟安装目录与仓库根目录两种来源，真实调用 `clone_doubao.create_clone` 建测试分身，核对依赖齐全、默认 CDP 端口已改成分身端口、子进程 `import bridge_common / bridge.orca_mail / session_core / dbmodel` 全部成功。测试结束自动清理临时目录，不碰真实桌面、`clones.json` 与 `npm` 垫片。
+- **备份与回退工具 `tools/backup_doubao.py` 升级**：`--target 主豆包|分身2|分身3|all`（不传 `--target` 默认仍为 `主豆包`，兼容旧用法；`--target all` 把三座桥各备成独立目录，互不混在一个备份里）。每个备份目录的 `manifest.json` 记录本目标专属的 `extra_new_files`，回退脚本 `restore.py` **只隔离本目标目录下的新增文件，绝不动其他桥**。`list` 可列出全部备份目录。
+- **各桥上线前的外部完整备份与一键回退位置（全部长期保留，已核验无跨桥污染）**：
+  - 主豆包（重设计前旧版）：`D:\Backups\doubao-bridge\backup-20261223-081407\rollback.cmd`
+  - 主豆包（重设计稳定版，可回退到稳定新版）：`D:\Backups\doubao-bridge\backup-20261223-082836\rollback.cmd`
+  - 分身 2（本次升级前旧版，30 文件）：`D:\Backups\doubao-bridge\backup-分身2-20261223-084527\rollback.cmd`
+  - 分身 3（本次升级前旧版，16 文件；`manifest.target="分身3"`，`extra_new_files` 只含 `豆包分身3\bridge` 下的 `session_core.py` 和 `session-registry.db*`）：`D:\Backups\doubao-bridge\backup-分身3-20261223-085323\rollback.cmd`
+  - 双击对应目录里的 `rollback.cmd`，或执行 `python -X utf8 tools\backup_doubao.py restore <备份目录>` 即可只回退那一座桥；新增文件的隔离目录也放在对应桥的目录下。日常给三座桥一起留档用 `python -X utf8 tools\backup_doubao.py backup --target all`。
+
 #### 豆包并发内核重设计落地：会话独占聊天 + 内核互斥锁 + 纯 JS 权限切换（主豆包已上线）
 
-- **解决的现象**：在 Orca 里建两个同样用豆包桥（`agent: "doubao"`）的机器人一起跑，出现互相抢会话、答非所问、卡在 `working`、弹「请稍后再试」、权限切不动、窗口被别的会话收掉。本次直接拿真机器人 `bot:豆包test` 和 `bot:豆包2` 两轮并发实测通过，未使用分身做测试（分身 2/3 代码未改动）。
+- **解决的现象**：在 Orca 里建两个同样用豆包桥（`agent: "doubao"`）的机器人一起跑，出现互相抢会话、答非所问、卡在 `working`、弹「请稍后再试」、权限切不动、窗口被别的会话收掉。本次直接拿真机器人 `bot:豆包test` 和 `bot:豆包2` 两轮并发实测通过，未使用分身代替测试（并发实测跑在真机器人上；随后分身 2、分身 3 的桥也全部同步部署了同一版代码，三座桥 `--check` 全一致）。
 - **查实的根因**：
   1. **聊天归属不独占**：`session/new` 会按 `name`（如 `name:豆包test`）从 `bot_chats.json` 复用已有聊天并跳过设定注入，线上 `chat_sessions.json` 里曾有 8 个旧会话编号指向同一个豆包聊天。两个 Orca 会话指向同一条豆包聊天后，窗口锁却按各自会话编号算（互不互斥），互相读走对方答案。
   2. **文件锁不可靠**：`with_lock` 靠 `O_EXCL` 建 `.lock` 文件 + 删除释放，D 盘删除静默失败时留下 `.lock.removed-*.bak`（线上已积 85 个），还会被 `_sweep_dead_windows` 反复改名套娃；靠 PID 判活又会撞上 Windows 复用 PID，白等 10 分钟后按退出码 3 放弃。
@@ -173,7 +193,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 - **桥端 `doubao_acp.py`**：
   - `session/new` 不再按 `name` 抢用其他会话的聊天；`session/load` 恢复顺序为 ① `session_core` 里本 `sid` 已绑定的聊天 → ② 非临时 `cwd`（排除 `acp-tool-free`、Temp 等临时目录）对应的 `bot_chats` / `.doubao_chat_id` → ③ 旧 `chat_sessions.json`，全部经过 `chat_owner` 独占检查；钉住的聊天若已被别的会话认领，直接改开新独占聊天（`--new`）。
   - 收到 `dbask` 报 `chat-owner-conflict` 时自动改开新聊天重发一次；`run_dbask_stream` 四处调用全部把 `perm` 透传给 `dbask`（默认 `fullAccess` → 「全部允许」，显式 `ask`/`ask_risky` → 「按需确认」）。
-  - 主豆包保持 `STATE_STORE_MODE = ""`（不开 `bridge-state.db`），分身 3 原有的 `STATE_STORE_MODE` 试运行不受本次影响，两套开关互不干扰。
+  - 三座豆包桥（主豆包 / 分身 2 / 分身 3）统一保持 `STATE_STORE_MODE = ""`（不开 `bridge-state.db`），全部走 `session_core.py` 会话独占归属库。
 - **取字端 `dbask.py`**：
   - `with_lock` 改为基于 `OsMutex("win-mutex-<win_key>")` 的窗口互斥（保留 600 秒上限、父桥退出即放弃、每 30 秒打一次等锁日志），不再创建 `.lock` 文件；`_ask` 外层再按 `chat-<want_chat>`（未指定聊天时 `chat-win-<win_key>`）拿 `OsMutex`，新建/切到聊天后检查 `claim_chat` 返回值并按需补 `chat-<cur_chat>` 锁；发现目标聊天已属其他 `sid` 时输出 `final` 事件 `error="chat-owner-conflict"` 并退出码 5 返回。
   - `_sweep_dead_windows`：只处理 `.json` 登记文件（不再碰 `.removed-*.bak`，套娃改名终止）；是否在用改由 `_win_in_use` 探测对应 `OsMutex` 判断（不看残留 `.lock` 文件）；**凡 `win_key` 在 `session_core` 里已有聊天绑定（`session_chat(key)` 非空）的其他会话窗口一律跳过不收**。
@@ -231,6 +251,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 
 - 改了：豆包桥里只动 4 个函数（`_load_chat_map / _save_chat_map / _load_bot_chats / _save_bot_chats`），开关 `STATE_STORE_MODE` 打开时读写走 `bridge/store.py`（SQLite），第一次用到时自动把旧的 `chat_sessions.json` / `bot_chats.json` 迁进数据库，之后不再改写 JSON。其余代码、锁的用法都没变。
 - 开关：仓库里默认关闭。`tools/deploy_doubao.py` 只给**分身 3**打开（部署时把 `STATE_STORE_MODE = ""` 换成 `"bridge-state.db"`），主豆包和分身 2 仍用 JSON，行为不变。临时试也可以用环境变量 `DOUBAO_STATE_STORE=<数据库路径>`。
+- **【已于 12-23 上午停用本试运行】**：主人拍板三座桥全部统一最新并发版后，`deploy_doubao.py` 里分身 3 的 `state_store` 已改回 `False`（三座桥全为 `False`，统一走 `session_core.py`），下列第 1 步记录仅作历史留档，不要再按它把分身 3 改回 `True`。
 - 怎么看它在不在用：分身 3 跑过一轮后，`D:\Tools\doubao-clones\豆包分身3\bridge\` 下应出现 `bridge-state.db`，`chat_sessions.json` / `bot_chats.json` 的修改时间不再变。
 - 回退：把 `deploy_doubao.py` 里分身 3 的 `"state_store": True` 去掉重新部署即回到 JSON。试运行期间写进数据库的新记录，用 `python bridge\store.py <库> get bot_chats bot_chats.json`（`get chat_map chat_sessions.json` 同理）导出成 JSON 放回桥的目录。
 - 测试：新增 `doubao/tests/test_state_store_mode.py`（9 条：开关关着走 JSON、打开后迁移、只写数据库、关掉回到 JSON），`run_tests` 24 项 ALL PASS。

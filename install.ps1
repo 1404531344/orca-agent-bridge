@@ -222,10 +222,19 @@ Step '部署桥脚本'
 $layout = @(
     @{ src = 'doubao\doubao_acp.py';        dst = 'doubao-agent\doubao_acp.py' }
     @{ src = 'bridge_common.py';            dst = 'doubao-agent\bridge_common.py' }
+    @{ src = 'doubao\session_core.py';      dst = 'doubao-agent\session_core.py' }
+    @{ src = 'bridge\__init__.py';          dst = 'doubao-agent\bridge\__init__.py' }
+    @{ src = 'bridge\orca_mail.py';         dst = 'doubao-agent\bridge\orca_mail.py' }
+    @{ src = 'bridge\store.py';             dst = 'doubao-agent\bridge\store.py' }
     @{ src = 'doubao\test_acp.py';          dst = 'doubao-agent\test_acp.py' }
     @{ src = 'doubao\doubao_shim.cs';       dst = 'doubao-agent\doubao_shim.cs' }
     @{ src = 'doubao\dbask.py';             dst = 'db\v2\dbask.py' }
     @{ src = 'doubao\dbmodel.py';           dst = 'db\v2\dbmodel.py' }
+    @{ src = 'doubao\session_core.py';      dst = 'db\v2\session_core.py' }
+    @{ src = 'bridge_common.py';            dst = 'db\v2\bridge_common.py' }
+    @{ src = 'bridge\__init__.py';          dst = 'db\v2\bridge\__init__.py' }
+    @{ src = 'bridge\orca_mail.py';         dst = 'db\v2\bridge\orca_mail.py' }
+    @{ src = 'bridge\store.py';             dst = 'db\v2\bridge\store.py' }
     @{ src = 'doubao\dom.json';             dst = 'db\v2\dom.json' }
     @{ src = 'doubao\setmode.ps1';          dst = 'db\v2\setmode.ps1' }
     @{ src = 'doubao\doubao_icon_datauri.txt'; dst = 'doubao-agent\doubao_icon_datauri.txt' }
@@ -256,6 +265,7 @@ $layout = @(
     @{ src = 'orca\restart-orca.ps1';       dst = 'orca\restart-orca.ps1' }
     # 桌面工具「orca智能体增加」用到的脚本：扫描、加入、卸载、备份与复原
     @{ src = 'orca\agent_adder.py';         dst = 'orca\agent_adder.py' }
+    @{ src = 'orca\clone_doubao.py';        dst = 'orca\clone_doubao.py' }
     @{ src = 'orca\v14290\add_agent.py';           dst = 'orca\add_agent.py' }
     @{ src = 'orca\v14290\inject_agent.py';        dst = 'orca\inject_agent.py' }
     @{ src = 'orca\backups.py';             dst = 'orca\backups.py' }

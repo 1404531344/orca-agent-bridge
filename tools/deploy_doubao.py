@@ -55,7 +55,7 @@ INSTANCES = [
     {"name": "分身3", "port": 9229, "dir": r"D:\Tools\doubao-clones\豆包分身3\bridge",
      "bridge": r"D:\Tools\doubao-clones\豆包分身3\bridge\doubao_acp.py",
      "dbask": r"D:\Tools\doubao-clones\豆包分身3\bridge\dbask.py",
-     "state_store": True},
+     "state_store": False},
 ]
 
 

@@ -2,7 +2,7 @@
 r"""backup_doubao.py — 豆包桥上线前的完整外部备份与一键回退（独立于 .bak-deploy-* 文件级备份）。
 
 用法：
-  python tools\backup_doubao.py backup            # 建一份完整外部备份（默认目录 D:\Backups\doubao-bridge\backup-<时间戳>）
+  python tools\backup_doubao.py backup [--target 主豆包|分身2|分身3|all]   # 建完整外部备份（默认只备主豆包；分身备份目录名为 backup-分身2-<时间戳>）
   python tools\backup_doubao.py list              # 列出已有备份
   python tools\backup_doubao.py restore <备份目录>  # 回退到某次备份（也可直接跑备份目录里的 rollback.cmd）
 
@@ -24,29 +24,21 @@ import time
 
 DEFAULT_ROOT = r"D:\Backups\doubao-bridge"
 
-# 主豆包（默认只备份/回退主豆包，分身2/3 不在本次重做范围内）
-CODE_FILES = [
-    r"D:\Tools\doubao-agent\doubao_acp.py",
-    r"D:\Tools\doubao-agent\bridge_common.py",
-    r"D:\Tools\doubao-agent\bridge_state_store.py",
-    r"D:\Tools\db\v2\dbask.py",
-    r"D:\Tools\db\v2\bridge_common.py",
-    r"D:\Tools\db\v2\bridge_state_store.py",
-]
-STATE_GLOBS_DIRS = [
-    # (目录, 后缀过滤集合 或 None 表示该目录下的 json/状态文件全收)
-    (r"D:\Tools\doubao-agent", {".json"}),
-    (r"D:\Tools\db\v2\bridge_windows", {".json"}),
-    (r"D:\Tools\doubao-agent\bridge_windows", {".json"}),
-]
-STATE_SINGLE_FILES = [
-    r"D:\Tools\db\v2\bridge_window.json",
-    r"D:\Tools\doubao-agent\bridge_window.json",
-]
-PKG_DIRS = [
-    r"D:\Tools\doubao-agent\bridge",
-    r"D:\Tools\db\v2\bridge",
-]
+# 在用豆包桥目标：bridge_dir 放 doubao_acp.py 与桥侧状态，dbask_dir 放 dbask.py
+TARGETS = {
+    "主豆包": {
+        "bridge_dir": r"D:\Tools\doubao-agent",
+        "dbask_dir": r"D:\Tools\db\v2",
+    },
+    "分身2": {
+        "bridge_dir": r"D:\Tools\doubao-clones\豆包分身2\bridge",
+        "dbask_dir": r"D:\Tools\doubao-clones\豆包分身2\bridge",
+    },
+    "分身3": {
+        "bridge_dir": r"D:\Tools\doubao-clones\豆包分身3\bridge",
+        "dbask_dir": r"D:\Tools\doubao-clones\豆包分身3\bridge",
+    },
+}
 
 
 def _rel_key(abs_path: str) -> str:
@@ -55,28 +47,44 @@ def _rel_key(abs_path: str) -> str:
     return os.path.join(drive + "_", rest.lstrip("\\/"))
 
 
-def collect_files():
+def extra_new_files_for(target):
+    cfg = TARGETS[target]
+    dirs = []
+    for d in (cfg["bridge_dir"], cfg["dbask_dir"]):
+        if d not in dirs:
+            dirs.append(d)
+    out = []
+    for d in dirs:
+        out.append(os.path.join(d, "session_core.py"))
+        for suffix in ("", "-wal", "-shm"):
+            out.append(os.path.join(d, "session-registry.db" + suffix))
+    return out
+
+
+def collect_files(target="主豆包"):
+    cfg = TARGETS[target]
+    bdir, ddir = cfg["bridge_dir"], cfg["dbask_dir"]
     paths = []
-    for p in CODE_FILES + STATE_SINGLE_FILES:
-        if os.path.isfile(p) and p not in paths:
-            paths.append(p)
-    for d, exts in STATE_GLOBS_DIRS:
+    for d in (bdir, ddir):
+        for fn in ("doubao_acp.py", "dbask.py", "bridge_common.py", "bridge_state_store.py"):
+            fp = os.path.join(d, fn)
+            if os.path.isfile(fp) and fp not in paths:
+                paths.append(fp)
+        for sub in ("bridge_windows", "bridge"):
+            sd = os.path.join(d, sub)
+            if os.path.isdir(sd):
+                for fn in sorted(os.listdir(sd)):
+                    fp = os.path.join(sd, fn)
+                    if not os.path.isfile(fp) or ".bak" in fn.lower():
+                        continue
+                    if (sub == "bridge_windows" and fn.endswith(".json")) or (sub == "bridge" and fn.endswith(".py")):
+                        if fp not in paths:
+                            paths.append(fp)
         if os.path.isdir(d):
             for fn in sorted(os.listdir(d)):
                 fp = os.path.join(d, fn)
-                if os.path.isfile(fp) and (exts is None or os.path.splitext(fn)[1].lower() in exts):
-                    # 不备份 .bak-* 之类历史备份，减小体积
-                    if ".bak" in fn.lower():
-                        continue
-                    if fp not in paths:
-                        paths.append(fp)
-    for d in PKG_DIRS:
-        if os.path.isdir(d):
-            for fn in sorted(os.listdir(d)):
-                if fn.endswith(".py"):
-                    fp = os.path.join(d, fn)
-                    if os.path.isfile(fp) and fp not in paths:
-                        paths.append(fp)
+                if os.path.isfile(fp) and fn.endswith(".json") and ".bak" not in fn.lower() and fp not in paths:
+                    paths.append(fp)
     return paths
 
 
@@ -103,13 +111,12 @@ def main():
             restored += 1
         except Exception as e:
             failed.append((dst, repr(e)))
-    # 备份之后才新增的文件：移到隔离目录（不依赖 D 盘删除）
-    for extra in (r"D:\Tools\doubao-agent\session_core.py",
-                  r"D:\Tools\db\v2\session_core.py",
-                  r"D:\Tools\doubao-agent\session-registry.db",
-                  r"D:\Tools\doubao-agent\session-registry.db-wal",
-                  r"D:\Tools\doubao-agent\session-registry.db-shm",
-                  r"D:\Tools\db\v2\session-registry.db"):
+    # 备份之后才新增的文件：移到隔离目录（不依赖 D 盘删除；清单来自 manifest，只动本目标的文件）
+    extras = man.get("extra_new_files")
+    if extras is None:
+        extras = [r"D:\Tools\doubao-agent\session_core.py", r"D:\Tools\db\v2\session_core.py",
+                  r"D:\Tools\doubao-agent\session-registry.db", r"D:\Tools\db\v2\session-registry.db"]
+    for extra in extras:
         if os.path.isfile(extra):
             try:
                 os.makedirs(qdir, exist_ok=True)
@@ -127,12 +134,15 @@ if __name__ == "__main__":
 '''
 
 
-def do_backup(root=DEFAULT_ROOT):
+def do_backup(root=DEFAULT_ROOT, target="主豆包"):
+    if target not in TARGETS:
+        raise SystemExit("未知目标 %r，可选：%s / all" % (target, "、".join(TARGETS)))
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    bdir = os.path.join(root, "backup-" + stamp)
+    folder = ("backup-" + stamp) if target == "主豆包" else ("backup-%s-%s" % (target, stamp))
+    bdir = os.path.join(root, folder)
     os.makedirs(bdir, exist_ok=True)
     files_meta = []
-    for p in collect_files():
+    for p in collect_files(target):
         rel = _rel_key(p)
         dst = os.path.join(bdir, "files", rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -145,9 +155,10 @@ def do_backup(root=DEFAULT_ROOT):
             "size": len(data),
             "sha256": hashlib.sha256(data).hexdigest(),
         })
-    # 清理旧备份目录里同名桥代码的残留 session_core（若之前被误拷进备份），manifest 如实记录
     manifest = {
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "target": target,
+        "extra_new_files": extra_new_files_for(target),
         "files": files_meta,
     }
     with open(os.path.join(bdir, "manifest.json"), "w", encoding="utf-8") as fh:
@@ -156,17 +167,30 @@ def do_backup(root=DEFAULT_ROOT):
         fh.write(RESTORE_PY)
     with open(os.path.join(bdir, "rollback.cmd"), "w", encoding="gbk") as fh:
         fh.write('@echo off\r\nchcp 65001 >nul\r\n"C:\\Users\\fz\\AppData\\Local\\Programs\\Python\\Python312\\python.exe" -X utf8 "%~dp0restore.py"\r\npause\r\n')
-    with open(os.path.join(root, "latest.txt"), "w", encoding="utf-8") as fh:
+    latest_name = "latest.txt" if target == "主豆包" else ("latest-%s.txt" % target)
+    with open(os.path.join(root, latest_name), "w", encoding="utf-8") as fh:
         fh.write(bdir + "\n")
-    print("备份完成：%s（%d 个文件）" % (bdir, len(files_meta)))
+    print("备份完成[%s]：%s（%d 个文件）" % (target, bdir, len(files_meta)))
     print("一键回退：运行 %s" % os.path.join(bdir, "rollback.cmd"))
     return bdir
 
 
+def _parse_target(argv):
+    if "--target" in argv:
+        i = argv.index("--target")
+        if i + 1 >= len(argv):
+            raise SystemExit("--target 后面要跟 主豆包 / 分身2 / 分身3 / all")
+        return argv[i + 1]
+    return "主豆包"
+
+
 def main(argv):
-    cmd = argv[1] if len(argv) > 1 else "backup"
+    cmd = argv[1] if len(argv) > 1 and not argv[1].startswith("--") else "backup"
     if cmd == "backup":
-        do_backup()
+        t = _parse_target(argv)
+        targets = list(TARGETS) if t.lower() == "all" else [t]
+        for one in targets:
+            do_backup(target=one)
         return 0
     if cmd == "list":
         if os.path.isdir(DEFAULT_ROOT):

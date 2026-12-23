@@ -21,7 +21,8 @@ import sys
 import time
 
 BRIDGE_FILES = ("dbask.py", "dom.json", "keywords.json",
-                "labels.json", "replace.json", "mode.txt", "bridge_common.py")
+                "labels.json", "replace.json", "mode.txt",
+                "bridge_common.py", "session_core.py", "dbmodel.py")
 
 
 def _deploy_root() -> str:
@@ -369,14 +370,33 @@ def create_clone(target: str, name: str = "", do_bridge: bool = True, log=print,
         # 和 install.ps1 部署出来的位置一致：豆包桥本体在 doubao-agent\，取字脚本的配套文件在 db\v2\
         root = _deploy_root()
         acp_src = _find_file("doubao_acp.py", os.path.join(root, "doubao-agent"),
-                             os.path.join(root, "db", "v2"))
-        src_dirs = (os.path.join(root, "db", "v2"), os.path.join(root, "doubao-agent"))
+                             os.path.join(root, "db", "v2"),
+                             os.path.join(root, "doubao"))
+        # 同时兼容「部署目录（D:\Tools）」和「GitHub 仓库根目录」两种运行来源：
+        # 桥本体 doubao_acp.py 和 session_core.py 在仓库 doubao/ 下，bridge_common.py 在仓库根。
+        src_dirs = (os.path.join(root, "db", "v2"), os.path.join(root, "doubao-agent"),
+                    os.path.join(root, "doubao"), root)
         for fn in BRIDGE_FILES:
             src = _find_file(fn, *src_dirs)
             if src:
                 shutil.copy2(src, os.path.join(bridge_dir, fn))
         if acp_src:
             shutil.copy2(acp_src, os.path.join(bridge_dir, "doubao_acp.py"))
+        # doubao_acp.py 硬依赖 bridge/ 包（bridge/orca_mail.py），必须连同子包一起拷到桥旁边
+        for _sd in src_dirs:
+            _pkg_src = os.path.join(_sd, "bridge")
+            if os.path.isfile(os.path.join(_pkg_src, "orca_mail.py")):
+                _pkg_dst = os.path.join(bridge_dir, "bridge")
+                os.makedirs(_pkg_dst, exist_ok=True)
+                for _fn in sorted(os.listdir(_pkg_src)):
+                    if _fn.endswith(".py"):
+                        shutil.copy2(os.path.join(_pkg_src, _fn), os.path.join(_pkg_dst, _fn))
+                break
+        for _need in ("session_core.py", "bridge_common.py"):
+            if not os.path.isfile(os.path.join(bridge_dir, _need)):
+                raise RuntimeError("分身桥缺依赖文件 %s（源目录里没找到），已停止，不建跑不起来的桥" % _need)
+        if not os.path.isfile(os.path.join(bridge_dir, "bridge", "orca_mail.py")):
+            raise RuntimeError("分身桥缺 bridge/orca_mail.py 共用包，已停止，不建跑不起来的桥")
         dbask = os.path.join(bridge_dir, "dbask.py")
         if os.path.exists(dbask):
             patch(dbask, [

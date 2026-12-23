@@ -72,7 +72,7 @@ bridge/
 | 0 | **地基**：`bridge/store.py` + 测试（已落地，CI 跑 `tests\test_store.py`） | 已在仓库里，尚未接入任何桥 | — |
 | 0½ | **去重①**：三份驱动里一字不差、连常量也一字不差的 17 个函数 + 13 个常量 → `bridge/orca_mail.py`（已落地，五处部署） | 已上线；`tools/deploy_doubao.py` 会把 `bridge\` 包随桥部署 | 把各目录的 `*_acp.py.bak-deploy-*` 换回 || 0⅔ | **去重②**：剩余一字不差的 13 个函数 + 4 个等价小函数 + `_sender_map_path` → `bridge/orca_mail.py`；各桥的 `log` 和路径用 `configure()` 注入（已落地，五处部署） | 已上线 | 同上 |
 | 0¾ | **去重③**：5 个「一边修了另一边没跟上」的函数统一（`log / rotate_logs / save_catalog / _dump_long_answer / _fix_paths`，前缀、环境变量名、文件锁用 `configure()` 注入）；5 个应用本身不同的保留并注明（`load_catalog / live_current / main / _cwd_key / _hold_from`）。**去重到此完成。**（已落地，五处部署；`tools/check_shared_module.py` 守住共用模块） | 已上线 | 同上 |
-| 1 | 豆包线：hub 骨架，接管「会话 ↔ 聊天」映射和窗口登记；页面操作暂由旧 `dbask.py` 执行 | **主豆包并发内核已上线**（12-23）：独立模块 `doubao/session_core.py`（SQLite `session-registry.db` 的 `chat_owner` 独占认领 + Win32 `OsMutex`），桥端独占恢复/冲突自愈，取字端按窗口与按聊天互斥、窗口回收保护活跃会话；分身 3 的 `STATE_STORE_MODE` 试运行开关保持原样、互不影响 | 外部完整备份一键回退：`D:\Backups\doubao-bridge\backup-20261223-081407\rollback.cmd`（退回重设计前旧版）或 `D:\Backups\doubao-bridge\backup-20261223-082836\rollback.cmd`（退回重设计稳定版），也可 `python tools\backup_doubao.py restore <目录>` |
+| 1 | 豆包线：hub 骨架，接管「会话 ↔ 聊天」映射和窗口登记；页面操作暂由旧 `dbask.py` 执行 | **三座豆包桥并发内核已全部上线**（12-23）：主豆包 / 分身 2 / 分身 3 统一 `doubao/session_core.py`（各自目录下 SQLite `session-registry.db` 的 `chat_owner` 独占认领 + Win32 `OsMutex`），三座桥 `STATE_STORE_MODE` 全为 `""`；`install.ps1` 与 `orca/clone_doubao.py` 已补齐 `session_core.py`、`bridge/` 包、`bridge_common.py` 等依赖，全新安装和「创建豆包分身…」产出的都是新版 | 外部完整备份一键回退：`D:\Backups\doubao-bridge\backup-20261223-081407\rollback.cmd`（退回重设计前旧版）或 `D:\Backups\doubao-bridge\backup-20261223-082836\rollback.cmd`（退回重设计稳定版），也可 `python tools\backup_doubao.py restore <目录>` |
 | 2 | 豆包线：`apps/doubao/contract.py`，`dbask.py` 里 49 处 `querySelector` 改读契约；`bridge doctor --dom` | 同上 | 同上 |
 | 3 | 豆包线：`TurnRunner` 替换 `busy / finished_marker / looks_done`；事件流水接入 | 同上 | 同上 |
 | 4 | 主豆包切到新 hub | 观察 3 天 | 切回 |
@@ -80,11 +80,17 @@ bridge/
 | 6 | 千问办公、WorkBuddy 接入同一 hub（它们各只有一个窗口，比豆包简单） | 逐个应用切换 | 切回 |
 | 7 | 部署与文档：`install.cmd`、README 瘦身到 200 行内、CHANGELOG 独立 | — | — |
 
-## 12-23 已落地的豆包并发内核（主豆包，真机器人实测通过）
+## 12-23 已落地的豆包并发内核（主豆包 + 分身 2 + 分身 3 全部上线，真机器人实测通过）
 
 为什么不直接等常驻 hub 做完再修并发：用户两个用同一豆包桥的机器人（`bot:豆包test`、`bot:豆包2`）当场就要一起跑，
 而常驻 hub 涉及 ACP 进程模型、轮次状态机、工具链全部改读 `bridge status`。先把「抢聊天、抢窗口、锁删不掉、权限切不动」
-四个根因收进一个可独立部署、可一键回退的模块，改动面最小、收益立现：
+四个根因收进一个可独立部署、可一键回退的模块，改动面最小、收益立现（主豆包先行真机实测通过后，同一版代码已同步部署到分身 2 与分身 3 桥，三座桥 `deploy_doubao.py --check` 全一致；分身 3 早间的 `bridge-state.db` 试运行开关已关闭，`state_store` 全为 `False`）：
+
+**安装与新建分身的依赖完整性硬约束（12-23 补齐）**：以后给豆包桥新增「必须随桥部署的模块或子包」，必须同时改三处，否则会在某条路径漏装：
+1. `install.ps1` 的 `$layout`（全新安装落地到 `doubao-agent` 与 `db\v2`）；
+2. `tools/deploy_doubao.py` 的 `INSTANCES` / 部署逻辑（已有三座桥原地升级）；
+3. `orca/clone_doubao.py` 的 `BRIDGE_FILES` 或子包拷贝逻辑（桌面「orca智能体增加」→ `agent_adder.py` → 同目录 `clone_doubao.py` 新建分身；部署根目录下 `orca/clone_doubao.py` 也由 `install.ps1` 同步更新）。
+防回归测试：`tests/test_clone_bundle.py`（`tools/run_tests.py` 的 `clone-bundle` 项）会在临时目录模拟安装布局并真实调用 `create_clone`，验证新建分身依赖齐全、端口隔离正确、可正常 import 全部桥依赖。
 
 1. **归属层（`chat_owner`）与互斥层（`OsMutex`）分离**：
    - 归属是长期的「这条豆包聊天归哪个桥 `sessionId`」——落 SQLite，`claim_chat` 原子先抢先得、永不改主；`session/load` 只恢复本 `sid` 的绑定或无人认领的非临时 `cwd` 聊天，冲突时桥自动 `--new` 开新聊天重发。
