@@ -4,7 +4,7 @@
 2026-12-22 稳定性加固的守护测试：
   - 共享 JSON 用「锁 + 临时文件 + os.replace」写：并发不丢键、不留半截文件；
   - dbmodel 选页：已登记专用窗口 > 真实会话页 > 空白页，只选已有页面；
-  - dbask.with_lock：死进程的锁自动清掉；陈旧锁删不掉时不再原地空转，试满 10 次返回 3。
+  - dbask.with_lock：改用内核命名互斥体，旧残留死 pid / 陈旧锁文件不再阻塞，也不产生 .removed 垃圾。
 """
 import json
 import os
@@ -109,7 +109,7 @@ def main():
         finally:
             acp.BOT_CHATS = old_bot
 
-        # 5) dbask.with_lock：死 pid 锁自动清掉
+        # 5) dbask.with_lock：内核命名互斥体（OsMutex）——不受 D 盘残留锁文件影响、零改名垃圾
         old_dir = dbask.DIR
         dbask.DIR = tmp
         try:
@@ -126,22 +126,16 @@ def main():
                 return 0
 
             rc = job(object())
-            ok("with_lock：死进程的锁被清掉并正常执行", rc == 0 and called == [1], (rc, called))
+            ok("with_lock：旧残留死 pid 锁文件不再阻塞执行", rc == 0 and called == [1], (rc, called))
+            baks = [n for n in os.listdir(tmp) if ".removed-" in n]
+            ok("with_lock：不产生 .removed-*.bak 改名垃圾", baks == [], baks)
 
-            # 陈旧锁 + 删不掉：不能原地空转，试满 10 次按等待超时返回 3
+            # 旧陈旧锁文件（时间戳很老）也不影响：OsMutex 不看文件时间戳
             with open(lockp, "w") as f:
                 f.write("12345")
             os.utime(lockp, (1, 1))
-            old_alive, old_drop, old_sleep = dbask._pid_alive, dbask._drop_file, dbask.time.sleep
-            dbask._pid_alive = lambda pid: True
-            dbask._drop_file = lambda path: False
-            dbask.time.sleep = lambda s: None
-            calls = []
-            try:
-                rc2 = job(object())
-            finally:
-                dbask._pid_alive, dbask._drop_file, dbask.time.sleep = old_alive, old_drop, old_sleep
-            ok("with_lock：陈旧锁删不掉时有限退出（返回 3）", rc2 == 3 and calls == [], (rc2, calls))
+            rc2 = job(object())
+            ok("with_lock：旧陈旧锁文件不影响新一轮执行", rc2 == 0 and called == [1, 1], (rc2, called))
         finally:
             dbask.DIR = old_dir
 

@@ -7,6 +7,7 @@
 
 用法：
   python tools\\deploy_doubao.py            部署到下面列出的每个豆包（内容没变的不动）
+  python tools\deploy_doubao.py --only 主豆包   只部署名字或端口匹配的实例（如只部署主豆包，不碰分身2/3）
   python tools\\deploy_doubao.py --check    只核对：各处的文件和「仓库源码 + 这个豆包的路径端口」是否一致
   python tools\\deploy_doubao.py --list     列出部署位置
 
@@ -30,6 +31,7 @@ import time
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_BRIDGE = os.path.join(REPO, "doubao", "doubao_acp.py")
 SRC_DBASK = os.path.join(REPO, "doubao", "dbask.py")
+SRC_SREG = os.path.join(REPO, "doubao", "session_core.py")
 SRC_COMMON = os.path.join(REPO, "bridge_common.py")
 SRC_PKG = os.path.join(REPO, "bridge")
 TEST = os.path.join(REPO, "tools", "test_merge_owner.py")
@@ -39,18 +41,20 @@ KEEP_BACKUPS = 2
 MARK_DBASK = r'r"D:\Tools\db\v2\dbask.py")'
 MARK_CDP = '"http://127.0.0.1:9222")'
 MARK_PORT = '"DOUBAO_CDP_PORT", "9222"))'
-MARK_STATE = 'STATE_STORE_MODE = ""'       # 统一存储开关：仓库里默认关闭，只给分身 3 打开
+MARK_STATE = 'STATE_STORE_MODE = ""'       # 统一存储开关：仓库里默认关闭，部署时按实例打开
 
 INSTANCES = [
+    # 2026-12-23 重做双会话并发：会话独占由 session_core.py（SQLite + Win32 OsMutex）负责，
+    # 主豆包 STATE_STORE_MODE 保持 ""（不开 bridge-state.db，回退只需还原 py 文件）。
     {"name": "主豆包", "port": 9222, "dir": r"D:\Tools\db\v2",
-     "bridge": r"D:\Tools\doubao-agent\doubao_acp.py", "dbask": r"D:\Tools\db\v2\dbask.py"},
+     "bridge": r"D:\Tools\doubao-agent\doubao_acp.py", "dbask": r"D:\Tools\db\v2\dbask.py",
+     "state_store": False},
     {"name": "分身2", "port": 9228, "dir": r"D:\Tools\doubao-clones\豆包分身2\bridge",
      "bridge": r"D:\Tools\doubao-clones\豆包分身2\bridge\doubao_acp.py",
      "dbask": r"D:\Tools\doubao-clones\豆包分身2\bridge\dbask.py"},
     {"name": "分身3", "port": 9229, "dir": r"D:\Tools\doubao-clones\豆包分身3\bridge",
      "bridge": r"D:\Tools\doubao-clones\豆包分身3\bridge\doubao_acp.py",
      "dbask": r"D:\Tools\doubao-clones\豆包分身3\bridge\dbask.py",
-     # 2026-12-23 重新设计第 1 步：只在分身 3 上试「会话映射改用统一存储」，主豆包和分身 2 不动
      "state_store": True},
 ]
 
@@ -82,6 +86,45 @@ def render(inst):
         crlf = os.path.exists(path) and b"\r\n" in _read(path)
         out[name] = text.replace("\n", "\r\n") if crlf else text
     return out
+
+
+def deploy_sreg(inst, check_only, stamp, failed, changed):
+    """把 session_core.py 同步放到 doubao_acp.py 旁边和 dbask.py 旁边（同一目录只放一次）。"""
+    dirs = []
+    for p in (os.path.dirname(inst["bridge"]), os.path.dirname(inst["dbask"]), inst.get("dir") or ""):
+        if p and p not in dirs:
+            dirs.append(p)
+    raw = _read(SRC_SREG).decode("utf-8").replace("\r\n", "\n")
+    for d in dirs:
+        path = os.path.join(d, "session_core.py")
+        have = _read(path) if os.path.exists(path) else None
+        text = raw.replace("\n", "\r\n") if (have is not None and b"\r\n" in have) else raw
+        want = text.encode("utf-8")
+        label = "%s 的 session_core.py（%s）" % (inst["name"], d)
+        if have == want:
+            print("一致    " + label)
+            continue
+        if check_only:
+            print("不一致  " + label)
+            failed.append(label)
+            continue
+        bak = None
+        if have is not None:
+            bak = "%s.bak-deploy-%s" % (path, stamp)
+            shutil.copy2(path, bak)
+        os.makedirs(d, exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(want)
+        try:
+            py_compile.compile(path, doraise=True)
+        except Exception as e:
+            if bak:
+                shutil.copy2(bak, path)
+            failed.append(label)
+            print("没部署  %s：语法错误已换回（%r）" % (label, e))
+            continue
+        changed[path] = inst["name"]
+        print("已更新  %s（%s）" % (label, ("备份 " + os.path.basename(bak)) if bak else "新文件，无备份"))
 
 
 def prune_backups(path):
@@ -177,9 +220,19 @@ def main(argv):
         for inst in INSTANCES:
             print("%s（端口 %d）\n  桥   %s\n  取字 %s" % (inst["name"], inst["port"], inst["bridge"], inst["dbask"]))
         return 0
+    only = ""
+    if "--only" in argv:
+        _i = argv.index("--only")
+        if _i + 1 >= len(argv):
+            print("--only 后面要跟实例名或端口（如 --only 主豆包 或 --only 9222）")
+            return 2
+        only = argv[_i + 1]
     stamp = time.strftime("%Y%m%d-%H%M%S")
     changed, failed = {}, []
     for inst in INSTANCES:
+        if only and only.lower() not in (inst["name"].lower() + " " + str(inst["port"])):
+            print("跳过    %s（--only %s）" % (inst["name"], only))
+            continue
         want = render(inst)
         for kind in ("bridge", "dbask", "common"):
             if kind == "common":
@@ -216,6 +269,7 @@ def main(argv):
             changed[path] = inst["name"]
             print("已更新  %s（%s）" % (label, ("备份 " + os.path.basename(bak)) if bak else "新文件，无备份"))
         deploy_pkg(inst, check_only, stamp, failed, changed)
+        deploy_sreg(inst, check_only, stamp, failed, changed)
     if check_only:
         print("\n" + ("有 %d 处和仓库源码不一致" % len(failed) if failed else "各处都和仓库源码一致"))
         return 1 if failed else 0

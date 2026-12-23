@@ -39,6 +39,15 @@ from bridge.orca_mail import _REL_PATH, ORCA_DB_FILE, PROMPT_KEEP, _ANY_PATH, _L
 # 下面两个的值取决于「这个文件在哪」，三座桥各不相同：各自定义，再用 configure() 交给共用模块（12-23 修正：曾被误共用）
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROMPT_DIR = os.environ.get("BRIDGE_PROMPT_DIR") or os.path.join(HERE, "prompts")
+# 2026-12-23 多会话并发重新设计：会话↔聊天独占绑定与跨进程互斥底座。
+# 找不到该模块时降级为 None，退回旧的 JSON 逻辑，不让桥起不来。
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+try:
+    import session_core as _sreg
+except Exception as _sreg_err:
+    _sreg = None
+    print("session_core 未加载：%r" % (_sreg_err,), file=sys.stderr)
 
 VERSION = "0.2.0"
 PROTOCOL_VERSION = 1
@@ -775,24 +784,41 @@ def _save_bot_chats(m: dict) -> None:
         log("保存 bot 会话表失败：%r" % (e,))
 
 
-def _chat_claimed_by_other(cid, cwd=None):
-    """12-20 会话隔离：这条豆包会话是否已被别的 bot 目录占用。
-    同一个豆包客户端里几个 bot 共用窗口时，绝不允许两条会话绑同一个 chat_id。"""
+def _chat_claimed_by_other(cid, cwd=None, sid=None):
+    """这条豆包聊天是不是已经归「别的会话」用了。
+
+    2026-12-23 重写：只以 SQLite 独占归属库（session_core.chat_owner）为准——历史
+    `bot_chats.json` / `chat_sessions.json` 里存在多条记录指向同一聊天（实测 8 个 sid 共用一个
+    chat_id），若拿旧表当占用判据，会让 bot 连自己原来的聊天都被判成「被别人占用」而开新对话。
+    现在改为「SQLite 里谁先原子认领归谁」，同一个 sid 自己再绑自己的聊天不算占用。
+    """
+    cid = str(cid or "").strip()
     if not cid:
         return ""
-    try:
-        m = _load_bot_chats()
-    except Exception:
-        return ""
-    mine = _cwd_key(cwd) if cwd else ""
-    for k, rec in m.items():
-        if not k.startswith("cwd:") or k == mine:
-            continue
-        if "\\acp-tool-free\\" in k or "\\temp\\" in k:
-            continue
-        if ((rec or {}).get("chat_id") or "") == str(cid):
-            return k
+    ns = _sreg.norm_sid(sid) if (_sreg is not None and sid) else ""
+    if _sreg is not None:
+        try:
+            owner = _sreg.chat_owner(cid)
+            return ("session:" + owner) if (owner and owner != ns) else ""
+        except Exception:
+            pass
     return ""
+
+
+def _bind_chat_for_session(sid, cid, bot_name=None, cwd=None, perm=None):
+    """给 sid 独占绑定一条豆包聊天；被别的 sid 占用则返回 False。"""
+    cid = str(cid or "").strip()
+    if not cid or not sid:
+        return False
+    if _sreg is not None:
+        try:
+            ok, _owner = _sreg.claim_chat(sid, cid, bot_name=bot_name, cwd=cwd, perm=perm)
+            if not ok:
+                log("!! 会话隔离：豆包聊天 %s 已归会话 %s 独占，拒绝绑给 %s" % (cid, _owner, sid))
+                return False
+        except Exception as e:
+            log("统一绑定库写入异常（不阻断）：%r" % (e,))
+    return True
 
 
 def _read_bot_chat_id(cwd: str):
@@ -828,7 +854,11 @@ def _bump_bot_chat(key, chat_id, cwd="") -> None:
                 rec["turns"] = int(rec.get("turns") or 0) + 1
                 rec["ts"] = ts
                 m[key] = rec
-        if cwd:
+        _eph_cwd = bool(cwd) and (
+            "\\acp-tool-free\\" in str(cwd).lower().replace("/", "\\")
+            or "\\temp\\" in str(cwd).lower().replace("/", "\\")
+            or (_sreg is not None and _sreg.is_ephemeral_cwd(cwd)))
+        if cwd and not _eph_cwd:
             ck = _cwd_key(cwd)
             crec = m.get(ck) or {}
             if crec.get("chat_id") != chat_id:
@@ -884,11 +914,13 @@ def _utf8_env():
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
-    # 12-07 09:36 实测：桥被杀掉时，子进程 dbask 变成孤儿，还握着 dbask.lock，
-    # 之后每一轮新提问都要白等 10 分钟才放弃。把父进程 pid 告诉 dbask，
-    # 父进程一死它就自己收手并释放锁（见 dbask.py 的 _parent_gone）。
+    # 父进程一退出，dbask 子进程立刻收手（_parent_gone 已在 wait/send 循环里检查）
     env["DBASK_DIE_WITH_PARENT"] = "1"
     env["DBASK_PARENT_PID"] = str(os.getpid())
+    # 2026-12-23：dbask.py 在主豆包放在 D:\Tools\db\v2，和桥目录不同。
+    # 统一告诉它状态根目录（锁、登记库都在桥目录下），两边的会话键/归属库才指同一个文件。
+    env["DOUBAO_BRIDGE_HOME"] = HERE
+    env["DOUBAO_SESSION_DB"] = os.path.join(HERE, "session-registry.db")
     return env
 
 
@@ -1328,13 +1360,14 @@ def run_dbask(question: str, new_task: bool, on_chunk=None, cancel_flag=None):
 
 def run_dbask_stream(question: str, new_task: bool, want_model=None, want_effort=None,
                      on_event=None, cancel_flag=None, chat_id=None, win_key=None,
-                     attach_only=False):
+                     attach_only=False, perm=None):
     """调 dbask --stream：边收事件边回调，返回 (ok, answer, error)。
 
     跟 run_dbask 的区别只有一个但很要命：不再等整段答案生成完才拿到文本，
     豆包每吐几个字就有一条 progress，桥立刻转给 Orca。
 
     win_key：Orca 的会话编号。取字脚本按它给这个会话单独开一个豆包窗口、单独排队。
+    perm：权限模式（fullAccess / default 等），传给 dbask 决定切「全部允许」还是「按需确认」。
     """
     if not os.path.exists(PYTHON):
         PY = "python"
@@ -1356,6 +1389,8 @@ def run_dbask_stream(question: str, new_task: bool, want_model=None, want_effort
         args += ["--chat-id", str(chat_id)]
     if win_key:
         args += ["--win-key", _safe_key(win_key)]
+    if perm:
+        args += ["--perm", str(perm)]
     log("ask(stream): %s%s%s" % (question[:80], " (new task)" if new_task else "",
                                  " (attach-only 只等不重发)" if attach_only else ""))
     t0 = time.time()
@@ -1369,7 +1404,7 @@ def run_dbask_stream(question: str, new_task: bool, want_model=None, want_effort
         return False, "", "启动 dbask 失败：%r" % (e,)
     log("spawned in %.2fs" % (time.time() - t0))
 
-    final = {"answer": "", "ok": False}
+    final = {"answer": "", "ok": False, "error": ""}
     err_tail = []
 
     def read_out():
@@ -1384,6 +1419,7 @@ def run_dbask_stream(question: str, new_task: bool, want_model=None, want_effort
             if ev.get("type") == "final":
                 final["answer"] = ev.get("answer") or ""
                 final["ok"] = bool(ev.get("ok"))
+                final["error"] = str(ev.get("error") or "")
             if on_event is not None:
                 try:
                     on_event(ev)
@@ -1427,7 +1463,9 @@ def run_dbask_stream(question: str, new_task: bool, want_model=None, want_effort
     if final["answer"]:
         return final["ok"] or True, final["answer"], ""
     tail = "".join(err_tail)[:400]
-    return False, "", "豆包没返回答案（dbask 退出码 %s）：%s" % (proc.returncode, tail.strip())
+    # 机器可读错误码（如 chat-owner-conflict / chat-switch-failed）放在最前，保留「退出码 N」字样兼容超时判断
+    code_part = ("退出码 %s %s" % (proc.returncode, final["error"])).strip()
+    return False, "", "豆包没返回答案（%s）：%s" % (code_part, tail.strip())
 
 
 # ---------------------------------------------------------------- ACP 服务
@@ -1615,58 +1653,37 @@ class AcpServer:
         })
 
     def stop_generation(self, chat_id=None, win_key=None):
-        """同步按停豆包桌面版里正在跑的那一轮。
+        """同步按停豆包桌面版里这个会话正在跑的那一轮。
 
-        Orca 点暂停/停止时会发 session/cancel，但豆包自己不会停 —— 早先桥只是
-        结束等待，桌面版还在那儿接着生成。**必须同步做**：Orca 发完 cancel 常常
-        一秒内就断开 stdin，桥跟着退出，后台线程根本来不及跑。
-
-        win_key：哪个会话要停。每个会话各有各的豆包窗口和停止标记，只停它那一个。
+        2026-12-23 重写：不再把 dbask import 进桥进程。
+        旧写法有两个害处：
+          1. import 进来的 dbask 全局 `WIN_KEY` 是空串，`_stop_flag()` 查的是共用停止标记、
+             `_own_hwnd()` 查的是共用窗口登记，根本认不到这个会话自己的窗口；
+          2. `click_stop` 会调 `goto_chat` 把窗口导航走——如果窗口或 chat_id 是别的会话的，
+             就把别人正在跑的生成按停了。
+        现在一律起独立的 `dbask --stop --win-key <sid>` 子进程：只连这个会话自己的窗口，
+        只在本会话窗口显示的就是这条聊天时才点停止（dbask 那边也加了按停守卫）。
         """
-        # ① 先写停止标记（毫秒级）：正在跑的 dbask 会自己轮询到并点停止
-        _write_stop_flag(win_key)
+        if win_key:
+            _write_stop_flag(win_key)
+        # chat_id 只能是数字串（豆包会话号）；历史上曾有调用方把 Orca sid 当 chat_id 传进来
+        clean_chat = str(chat_id).strip() if chat_id and str(chat_id).strip().isdigit() else ""
         py = PYTHON if os.path.exists(PYTHON) else "python"
-        # ② 直接连这个会话的窗口点一下（只找已经开着的窗口，不为按停新开）。
-        #    先切回这条会话，否则点的是「当前显示的那个对话」，不是正在生成的那个。
+        cmd = [py, DBASK, "--stop"]
+        if win_key:
+            cmd += ["--win-key", _safe_key(win_key)]
+        if clean_chat:
+            cmd += ["--chat-id", clean_chat]
         try:
-            d = os.path.dirname(os.path.abspath(DBASK))
-            if d not in sys.path:
-                sys.path.insert(0, d)
-            import dbask as _db
-            _db.STREAM = True
-            c = None
-            try:
-                c = _db.Cdp(key=_safe_key(win_key) or None, create=False)
-                # dbask 的 emit() 会往 stdout 写内部事件（{"type":"stopped",...}），
-                # 那不是 ACP 消息，混进协议流会让宿主读到无法识别的行。改道到 stderr。
-                with redirect_stdout(sys.stderr):
-                    v = _db.click_stop(c, chat_id=chat_id)
-                log("已请求豆包停止生成（直接连接）：%r" % (v,))
-                return True
-            finally:
-                if c is not None:
-                    try:
-                        c.ws.close()
-                    except Exception:
-                        pass
-        except Exception as e:
-            log("直接按停没成功（%r），退回起进程" % (e,))
-        # ③ 兜底：起一个 dbask --stop（不抢锁，也不新开窗口）
-        try:
-            cmd = [py, DBASK, "--stop"]
-            if chat_id:
-                cmd += ["--chat-id", str(chat_id)]
-            if win_key:
-                cmd += ["--win-key", _safe_key(win_key)]
-            r = subprocess.run(cmd, env=_utf8_env(),
-                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.DEVNULL, timeout=10,
-                               creationflags=NO_WIN,
+            r = subprocess.run(cmd, env=_utf8_env(), stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               timeout=15, creationflags=NO_WIN,
                                text=True, encoding="utf-8", errors="replace")
-            log("已请求豆包停止生成：%r" % ((r.stdout or "").strip()[-40:],))
-            return True
+            log("已请求豆包子进程按停（win_key=%s, chat=%s）：rc=%s" % (
+                _safe_key(win_key), clean_chat or "?", r.returncode))
+            return r.returncode == 0
         except Exception as e:
-            log("停止豆包生成失败：%r" % (e,))
+            log("按停子进程失败：%r" % (e,))
             return False
 
     def refresh_async(self, sid):
@@ -1782,46 +1799,61 @@ class AcpServer:
             sys_prompt = meta_system_prompt(meta)
             cwd = params.get("cwd") or os.getcwd()
             settings_file = write_settings_file(cwd, sys_prompt) if sys_prompt else None
-            _new_chat = _load_chat_map().get(sid)
-            _new_owner = _chat_claimed_by_other(_new_chat, cwd) if _new_chat else ""
-            if _new_owner:
-                log("!! 会话隔离：%s 已被 %s 占用，新会话 %s 不接管" % (_new_chat, _new_owner, sid))
-                _new_chat = None
+            # 2026-12-23：session/new 一律建立全新的、属于这个 sid 独占的豆包对话，
+            # 不再按 name:/提示词哈希去 bot_chats.json 复用别的会话正在用的聊天（那是串会话的根源）。
+            _perm = self.mode or "fullAccess"
             with self.lock:
                 self.sessions[sid] = {
                     "cwd": cwd,
                     "first": True,
                     "system_prompt": sys_prompt,
                     "settings_file": settings_file,
-                    "chat_id": _new_chat,
+                    "chat_id": None,
+                    "perm": _perm,
                     "cancelled": threading.Event(),
                 }
-            log("session/new -> %s (cwd=%s, systemPrompt=%d chars, 落盘=%s)"
+            if _sreg is not None:
+                try:
+                    _sreg.bind_meta(sid, cwd=cwd, perm=_perm)
+                except Exception:
+                    pass
+            log("session/new -> %s (cwd=%s, systemPrompt=%d chars, 落盘=%s, 独占新会话)"
                 % (sid, cwd, len(sys_prompt), settings_file or "无"))
             # 先拿缓存立刻回，模型下拉秒出；真实值在后台读到了再推
             self.reply(rid, {"sessionId": sid, "configOptions": self.config_options(quick=True)})
             self.refresh_async(sid)
             return
         if method == "session/load":
-            # Orca 会用已保存的 sessionId 重新打开会话；豆包侧无法真正恢复上下文，
-            # 这里按同一 sessionId 接管。能认出是哪个 bot 时直接回到它上次那条
-            # 豆包会话，不要新开任务（新开就等于把之前的对话全忘了）。
+            # Orca 会用已保存的 sessionId 重新打开会话。
+            # 2026-12-23 独占口径：只能恢复「本来就属于这个 sid」的豆包聊天；
+            # 如果旧映射指向的聊天已被别的 sid 认领，宁可另开新对话，绝不两个会话挤进同一条聊天。
             sid = params.get("sessionId") or ("doubao-%s" % uuid.uuid4().hex[:16])
             meta = params.get("_meta") or {}
             sys_prompt = meta_system_prompt(meta)
             cwd = params.get("cwd") or os.getcwd()
             settings_file = write_settings_file(cwd, sys_prompt) if sys_prompt else None
-            _old_chat = _load_chat_map().get(sid)
-            if not _old_chat and not sys_prompt:
-                # 没带设定（Orca 重开旧会话时常见）：按 bot 目录找回上次的会话
+            _eph = bool(_sreg is not None and _sreg.is_ephemeral_cwd(cwd))
+            _old_chat = (_sreg.session_chat(sid) if _sreg is not None else "") or ""
+            if not _old_chat and not _eph:
+                # 非临时 bot 目录：bot 自己的 cwd 绑定优先于历史混杂的 chat_sessions.json（去掉 not sys_prompt 限制）
                 _old_chat = ((_load_bot_chats().get(_cwd_key(cwd)) or {}).get("chat_id")
-                             or _read_bot_chat_id(cwd))
+                             or _read_bot_chat_id(cwd) or "")
                 if _old_chat:
-                    log("session/load 没带设定，按目录找回豆包会话 %s" % _old_chat)
-            _other_owner = _chat_claimed_by_other(_old_chat, cwd) if _old_chat else ""
-            if _other_owner:
-                log("!! 会话隔离：%s 已被 %s 占用，%s 不接管（当作新会话）" % (_old_chat, _other_owner, sid))
+                    log("session/load 按 bot 目录找回豆包会话 %s（待独占校验）" % _old_chat)
+            if not _old_chat:
+                _old_chat = _load_chat_map().get(sid) or ""
+            _other_owner = _chat_claimed_by_other(_old_chat, cwd, sid=sid) if _old_chat else ""
+            if _old_chat and (_other_owner or not _bind_chat_for_session(sid, _old_chat, cwd=cwd)):
+                log("!! 会话隔离：%s 已被 %s 占用，%s 另开新对话（不接管别人的聊天）"
+                    % (_old_chat, _other_owner or "另一会话", sid))
                 _old_chat = None
+            _perm = self.mode or "fullAccess"
+            if _sreg is not None:
+                try:
+                    _sreg.bind_meta(sid, cwd=cwd, perm=_perm)
+                    _perm = (_sreg.get_session(sid).get("perm") or _perm)
+                except Exception:
+                    pass
             with self.lock:
                 self.sessions[sid] = {
                     "cwd": cwd,
@@ -1829,10 +1861,11 @@ class AcpServer:
                     "system_prompt": sys_prompt,
                     "settings_file": settings_file,
                     "chat_id": _old_chat,
+                    "perm": _perm,
                     "cancelled": threading.Event(),
                 }
-            log("session/load -> %s (systemPrompt=%d chars, 落盘=%s, 复用=%s)"
-                % (sid, len(sys_prompt), settings_file or "无", _old_chat or "无"))
+            log("session/load -> %s (systemPrompt=%d chars, 落盘=%s, 恢复独占会话=%s)"
+                % (sid, len(sys_prompt), settings_file or "无", _old_chat or "无（新开）"))
             # 12-14：打开已有机器人的对话也一样，先用上一次读到的清单回答，后台再重读。
             # 实测缓存过期时现读要 23 秒，Orca 在这段时间里不把消息送给桥。
             self.reply(rid, {"configOptions": self.config_options(quick=True)})
@@ -1840,8 +1873,14 @@ class AcpServer:
             return
         if method in ("session/delete", "session/close"):
             # 只是忘掉这个会话在桥里的记录，不动应用里的对话
+            _dsid = params.get("sessionId")
             with self.lock:
-                self.sessions.pop(params.get("sessionId"), None)
+                self.sessions.pop(_dsid, None)
+            if _sreg is not None and _dsid:
+                try:
+                    _sreg.clear_session(_dsid)
+                except Exception:
+                    pass
             self.reply(rid, {})
             return
         if method in ("session/set_mode", "session/set_session_mode"):
@@ -1866,6 +1905,16 @@ class AcpServer:
                 # 一律接受并回显，否则 Orca 报 Permission mode could not be confirmed
                 if isinstance(value, str) and value:
                     self.mode = value
+                    _msid = params.get("sessionId")
+                    with self.lock:
+                        _msess = self.sessions.get(_msid)
+                        if _msess is not None:
+                            _msess["perm"] = value
+                    if _sreg is not None and _msid:
+                        try:
+                            _sreg.bind_meta(_msid, perm=value)
+                        except Exception:
+                            pass
                 self.reply(rid, {"configOptions": self.config_options()})
                 return
             if cfg_id in ("model", "effort"):
@@ -2023,42 +2072,39 @@ class AcpServer:
         first = sess["first"] and _kind != "tidy"     # 整理记忆不涉及设定注入
         sess["first"] = False
         sys_prompt = (sess.get("system_prompt") or "").strip()
-        if first and not sys_prompt and sess.get("chat_id"):
-            # 没有设定可注入，但已经记住了这个 bot 的豆包会话：接着用，别新建。
-            first = False
-            log("这轮没有设定可注入，沿用已记住的豆包会话 %s" % sess["chat_id"])
+        # 2026-12-23 独占绑定：
+        # - 同一个 sid 已经有自己的 chat_id 且没被别的 sid 抢走 -> 接着用（不重复注入）；
+        # - 没有自己的 chat_id（新 session/new，或 session/load 恢复时发现被别的 sid 占了）-> 新开一条。
+        # 绝不再按 name:机器人名 去 bot_chats.json 复用别人的聊天（同名机器人/探测会话就是这么串到一起的）。
+        sess.setdefault("perm", self.mode or "fullAccess")
+        if sys_prompt:
+            _namek = _bot_name_key(sys_prompt)
+            sess["_bot_key"] = _namek or _bot_key(sys_prompt)
+            if _sreg is not None:
+                try:
+                    _sreg.bind_meta(sid, bot_name=_namek or "", bot_key=_bot_key(sys_prompt), cwd=sess.get("cwd") or "")
+                except Exception:
+                    pass
+        if sess.get("chat_id"):
+            _cur_cid = str(sess["chat_id"])
+            if _chat_claimed_by_other(_cur_cid, sess.get("cwd"), sid=sid):
+                log("!! 会话隔离：%s 当前记的聊天 %s 已被别的会话认领，本轮改为另开新对话"
+                    % (sid, _cur_cid))
+                sess["chat_id"] = ""
+                first = True
+            else:
+                # 这个 sid 已经有绑定的聊天：续用，不重复注入设定（除非是首轮还没送进去）
+                if first and sess.get("_injected"):
+                    first = False
+                    log("沿用本 sid 已绑定的豆包会话 %s（设定已注入过）" % _cur_cid)
         if not first and not sess.get("chat_id"):
-            # 12-20 会话隔离：没有钉住的会话绝不能去认领「窗口当前显示的对话」，
-            # 那可能是别的 bot 的会话（分身和分身2 就是这样串的）。强制新开一条。
+            # 会话隔离：没有钉住的会话绝不能去认领「窗口当前显示的对话」，
+            # 那可能是别的 bot 的会话。强制新开一条。
             first = True
-            log("!! 会话未钉住：强制新开豆包对话，不认领当前窗口的会话")
+            log("会话未绑定独占聊天：强制新开豆包对话，不认领当前窗口的会话")
             if not sys_prompt and sess.get("_sys_prompt_full"):
                 sys_prompt = sess["_sys_prompt_full"]
                 sess["system_prompt"] = sys_prompt
-        if first and sys_prompt:
-            _namek = _bot_name_key(sys_prompt)
-            _key = _namek or _bot_key(sys_prompt)
-            sess["_bot_key"] = _key
-            _rec = _load_bot_chats().get(_key) or {}
-            if _namek and not (_rec or {}).get("chat_id"):
-                # 迁移：老记录是按设定哈希存的，认到名字后继承过来，避免重建 bot 就换新对话
-                _oldk = _bot_key(sys_prompt)
-                if _oldk != _key:
-                    _oldrec = _load_bot_chats().get(_oldk) or {}
-                    if _oldrec.get("chat_id"):
-                        _rec = _oldrec
-                        with _state_lock(BOT_CHATS):
-                            _all = _load_bot_chats()
-                            _all[_key] = dict(_oldrec)
-                            _save_bot_chats(_all)
-                        log("会话记录迁移 %s -> %s" % (_oldk, _key))
-            _cid = _rec.get("chat_id")
-            if _cid and int(_rec.get("turns") or 0) < BOT_CHAT_MAX_TURNS:
-                reuse_chat = _cid
-                sess["chat_id"] = _cid
-                first = False          # 不新建任务、也不重发设定
-                log("设定未变（%s），复用豆包会话 %s（第 %d 轮），跳过注入"
-                    % (_key, _cid, int(_rec.get("turns") or 0) + 1))
         if first and sys_prompt:
             # Orca 的 system prompt 里有一大段 `## Tools`（gh / linear / slack / orca CLI 用法）。
             # 豆包跑在浏览器里，既没有 shell 也发不出 orca 命令，这段对它是纯噪声：
@@ -2469,15 +2515,19 @@ class AcpServer:
                     push(int(ev.get("round") or 0), ev.get("text") or "",
                          final=(t == "round_end"))
                 elif t == "chat":
-                    cid = ev.get("chat_id")
+                    cid = str(ev.get("chat_id") or "").strip()
                     if cid:
-                        _owner = _chat_claimed_by_other(cid, sess.get("cwd"))
-                        if _owner:
-                            log("!! 会话隔离：拒绝把 %s 钉给 %s（已被 %s 占用）" % (cid, sess.get("cwd") or "?", _owner))
+                        _owner = _chat_claimed_by_other(cid, sess.get("cwd"), sid=sid)
+                        if _owner or not _bind_chat_for_session(
+                                sid, cid, bot_name=sess.get("bot_name") or "",
+                                cwd=sess.get("cwd"), perm=sess.get("perm")):
+                            log("!! 会话隔离：拒绝把豆包聊天 %s 钉给 %s（已被 %s 占用）"
+                                % (cid, sid, _owner or "别的会话"))
+                            sess["chat_id"] = ""
                         else:
                             sess["chat_id"] = cid
                             _save_chat_map(sid, cid)
-                            log("钉住豆包会话：%s" % cid)
+                            log("钉住豆包会话：%s -> %s" % (sid, cid))
                 elif t == "model":
                     self.on_model_event(sid, ev.get("model"), ev.get("effort"),
                                         ev.get("switched"))
@@ -2489,11 +2539,14 @@ class AcpServer:
                 log("on_event failed: %r" % (e,))
 
         pin_chat = None if first else sess.get("chat_id")
+        if pin_chat and not _bind_chat_for_session(sid, str(pin_chat), cwd=sess.get("cwd")):
+            log("!! 钉住的聊天 %s 属于别的会话，本轮改为新建独占聊天" % pin_chat)
+            sess["chat_id"] = ""
+            pin_chat = None
+            first = True
         if not first and not pin_chat:
-            # 没有钉住会话（任务模式的 URL 里可能解析不到 id）：不硬拒，
-            # 交给 dbask 认领「当前显示的会话」并把 chat 事件带回来。
-            # 真正的防线在 dbask：发送前核对会话、切走就切回、点不上就放弃。
-            log("本轮还没有钉住的豆包会话，交给 dbask 认领当前会话")
+            log("本轮还没有钉住的豆包会话，新建独立对话")
+            first = True
         want_model = (self.intended.get("model")
                       if (time.time() - float(getattr(self, "model_ack_at", 0) or 0)) <= 10
                       else None)
@@ -2516,9 +2569,20 @@ class AcpServer:
             question, new_task=first,
             want_model=want_model,
             want_effort=want_effort,
-
             on_event=on_event, cancel_flag=sess["cancelled"],
-            chat_id=pin_chat, win_key=sid)
+            chat_id=pin_chat, win_key=sid, perm=sess.get("perm") or self.mode)
+        # 发送前最后一道防线发现这条聊天属于别的 sid：自动开一条全新聊天重发一次，不让用户看到失败
+        if not answer and err and "chat-owner-conflict" in err and not sess["cancelled"].is_set():
+            log("钉住的聊天 %s 属于别的会话，自动另开新对话重发（%s）" % (pin_chat, sid))
+            sess["chat_id"] = ""
+            pin_chat = None
+            first = True
+            sent.clear()
+            ok, answer, err = run_dbask_stream(
+                question, new_task=True,
+                want_model=want_model, want_effort=want_effort,
+                on_event=on_event, cancel_flag=sess["cancelled"],
+                chat_id=None, win_key=sid, perm=sess.get("perm") or self.mode)
         # 12-15：等豆包回答超时（常见于豆包还在跑上一个长任务）时不要立刻把这条消息丢掉——
         # 过一会儿再接着看；长任务无论跑多久都一直等它答完（默认不设次数上限，
         # 只在这个会话被取消时停）。要设上限可给 DOUBAO_TIMEOUT_RETRIES > 0。
@@ -2552,7 +2616,7 @@ class AcpServer:
                     question, new_task=False, want_model=want_model, want_effort=want_effort,
                     on_event=on_event, cancel_flag=sess["cancelled"],
                     chat_id=sess.get("chat_id") or pin_chat, win_key=sid,
-                    attach_only=_attach)
+                    attach_only=_attach, perm=sess.get("perm") or self.mode)
             except Exception as _e:
                 err = repr(_e)
         # 用户在桌面版换过模型（超过 10 秒）→ 不强制切回，改为读真实值回推给 Orca
@@ -2585,7 +2649,8 @@ class AcpServer:
                 _ok2, _ans, _err2 = run_dbask_stream(
                     _review_retry_prompt(question), new_task=False, want_model=want_model, want_effort=want_effort,
                     on_event=on_event, cancel_flag=sess["cancelled"],
-                    chat_id=sess.get("chat_id") or pin_chat, win_key=sid)
+                    chat_id=sess.get("chat_id") or pin_chat, win_key=sid,
+                    perm=sess.get("perm") or self.mode)
             except Exception as e:
                 _err2 = repr(e)
             if _ans and not _is_review_block(_ans) and _err2 != "cancelled":
@@ -2604,7 +2669,8 @@ class AcpServer:
                             % (_tag.group(0), _tag.group(0), re.sub(r"\s+", " ", (question or ""))[:160]),
                             new_task=False, want_model=want_model, want_effort=want_effort,
                             on_event=on_event, cancel_flag=sess["cancelled"],
-                            chat_id=sess.get("chat_id") or pin_chat, win_key=sid)
+                            chat_id=sess.get("chat_id") or pin_chat, win_key=sid,
+                            perm=sess.get("perm") or self.mode)
                     except Exception as e:
                         _err3 = repr(e)
                     if _ans3 and not _is_review_block(_ans3) and _err3 != "cancelled":
@@ -2644,6 +2710,8 @@ class AcpServer:
                 self.send_chunk(sid, "（%s）" % _why_no_answer(err or ""))
             self.reply(rid, {"stopReason": "end_turn"})
             return
+        # 拿到答案说明设定（若首轮）与本轮都已送入本 sid 独占的聊天
+        sess["_injected"] = True
         # 流式没覆盖到的尾巴（最后一轮被重写过 / 事件丢了）在这里补齐
         last = max(sent) if sent else 0
         prev = sent.get(last, "")

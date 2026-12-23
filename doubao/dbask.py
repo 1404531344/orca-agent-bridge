@@ -38,6 +38,25 @@ import websocket
 
 CDP = os.environ.get("DOUBAO_CDP", "http://127.0.0.1:9222")
 DIR = os.path.dirname(os.path.abspath(__file__))
+# 2026-12-23 双会话并发底座：聊天独占登记（SQLite）+ Win32 命名互斥锁。
+# 部署时 deploy_doubao.py 会把 session_core.py 同时放进 dbask 目录和桥目录。
+for _sp in (DIR, os.environ.get("DOUBAO_BRIDGE_HOME") or ""):
+    if _sp and os.path.isdir(_sp) and _sp not in sys.path:
+        sys.path.insert(0, _sp)
+try:
+    import session_core as _sreg
+except Exception as _sreg_err:
+    _sreg = None
+    try:
+        sys.stderr.write("[dbask] session_core 未加载（退回仅文件锁）：%r\n" % (_sreg_err,))
+    except Exception:
+        pass
+
+# 权限模式：fullAccess -> 切「全部允许」；其它（default 等）-> 切「按需确认」（云电脑确认由 approve_cloud_confirm 自动点允许一次）
+PERM_MODE = "fullAccess"
+# 本地电脑互斥锁的命名空间：同一台机器不同豆包分身各用各的电脑配额，主豆包与分身之间不互斥
+_LOCAL_HOME_TAG = hashlib.md5(DIR.lower().encode("utf-8")).hexdigest()[:10]
+
 DOM = json.load(open(os.path.join(DIR, "dom.json"), encoding="utf-8"))
 
 SEL_EDITOR = DOM["editor"]
@@ -181,6 +200,38 @@ WANT_CHAT = ""                                 # 本轮要钉的豆包会话号�
 WIN_DIR = os.path.join(DIR, "bridge_windows")  # 各会话窗口的登记，一个会话一个文件
 
 
+def _target_owner_key(target_id, current_key="") -> str:
+    """这个浏览器标签页 targetId 是不是已经登记在**别的会话**名下（且对方桥进程还活着）。
+
+    2026-12-23 串会话根因之一：窗口的 window.name 为空时，_find_chat_page 按 URL 里的 chat_id
+    找窗口，会把另一个会话正开着的窗口抢过来并改登记成自己的名字。
+    """
+    tid = str(target_id or "").strip()
+    if not tid:
+        return ""
+    cur = ""
+    if current_key:
+        cur = os.path.normcase(os.path.abspath(
+            os.path.join(WIN_DIR, _safe_key(current_key) + ".json")))
+    try:
+        for fp in glob.glob(os.path.join(WIN_DIR, "*.json")):
+            if cur and os.path.normcase(os.path.abspath(fp)) == cur:
+                continue
+            try:
+                with open(fp, encoding="utf-8") as f:
+                    rec = json.load(f) or {}
+            except Exception:
+                continue
+            if str(rec.get("targetId") or "") != tid:
+                continue
+            pid = int(rec.get("pid") or 0)
+            if not pid or _pid_alive(pid):
+                return os.path.basename(fp)[:-5]
+    except Exception:
+        pass
+    return ""
+
+
 def _safe_key(key=None) -> str:
     """会话键只留文件名能用的字符。不传就用本轮的 WIN_KEY。"""
     k = WIN_KEY if key is None else key
@@ -288,12 +339,20 @@ def _sweep_dead_windows(pages) -> None:
         return
     by_id = {t.get("id"): t for t in pages}
     for fn in names:
+        if not fn.endswith(".json"):
+            continue          # 跳过 .removed-*.bak 历史残留，绝不反复改名套娃
         try:
             if fn == _safe_key() + ".json":
                 continue                        # 自己的这个不动
             with open(os.path.join(WIN_DIR, fn), encoding="utf-8") as f:
                 rec = json.load(f) or {}
             tid = rec.get("targetId") or ""
+            if _sreg is not None and fn[:-5] != _safe_key():
+                try:
+                    if _sreg.session_chat(fn[:-5]):
+                        continue   # 别的活跃会话在 session_core 里有独占聊天绑定，绝不跨会话收它的窗口
+                except Exception:
+                    pass
             if not tid or tid not in by_id:
                 _drop_file(os.path.join(WIN_DIR, fn))   # 窗口早就没了，只清登记
                 continue
@@ -308,7 +367,7 @@ def _sweep_dead_windows(pages) -> None:
                     ts = 0.0
             if ts and time.time() - ts < 7200:
                 continue                        # 最近用过的窗口不抢收（共用一座豆包时别把另一支 bot 的窗口收掉）
-            if os.path.exists(os.path.join(DIR, "dbask-%s.lock" % fn[:-5])):
+            if _win_in_use(fn[:-5]):
                 continue                        # 有一轮正在用它
             if _pid_alive(int(rec.get("pid") or 0)):
                 continue                        # 它的桥还在
@@ -485,6 +544,8 @@ def _find_chat_page(pages, chat_id, name, key=None):
             continue
         if not _registered_browser_target(t.get("id") or ""):
             continue                        # 不抢用户主窗口/未登记的页面，只复用桥自己的浏览器窗口
+        if _target_owner_key(t.get("id"), key):
+            continue                        # 已登记在别的会话名下且对方桥还活着：绝不抢来改登记
         try:
             wn = _eval_on(t, "window.name") or ""
         except Exception:
@@ -1246,6 +1307,8 @@ def norm(s: str) -> str:
 class Cdp:
     def __init__(self, key=None, create=True):
         self.i = 0
+        self.perm = PERM_MODE
+        self.last_exec_mode = ""
         self.key = _safe_key(key)          # 空 = 共用方式
         _page = self._pick(self.key, create)
         self.tid = (_page or {}).get("id") or ""       # 这次连的是哪个页面
@@ -1697,60 +1760,154 @@ class Cdp:
             log("切回本地电脑失败：%r" % (e,))
             return ""
 
-    def ensure_full_allow(self, timeout=6.0) -> str:
-        """云电脑模式默认权限是「按需确认」：每跑一条命令就弹「是否允许… / 允许一次」，
-        人不点整轮卡死（12-22 20:00–20:27 豆包分身卡 24 分钟，watchdog 报停摆）。
-        发送前把输入框底部的权限菜单从「按需确认」切到「全部允许」并确认生效。"""
-        def _label():
-            return (self.js(
-                "(()=>{const bs=[...document.querySelectorAll('button[aria-haspopup=\"menu\"]')];"
-                "const b=bs.find(x=>/^(按需确认|全部允许)$/.test(x.getAttribute('aria-label')||(x.innerText||'').trim()));"
-                "return b?(b.getAttribute('aria-label')||(b.innerText||'').trim()):''})()") or "").strip()
+    _PERM_JS_PRESS = (
+        "(function(b){if(!b)return false;"
+        "const o={bubbles:true,cancelable:true,view:window,button:0,buttons:1};"
+        "b.dispatchEvent(new PointerEvent('pointerover',Object.assign({pointerId:1,pointerType:'mouse',isPrimary:true},o)));"
+        "b.dispatchEvent(new PointerEvent('pointerdown',Object.assign({pointerId:1,pointerType:'mouse',isPrimary:true},o)));"
+        "b.dispatchEvent(new MouseEvent('mousedown',o));"
+        "b.dispatchEvent(new PointerEvent('pointerup',Object.assign({pointerId:1,pointerType:'mouse',isPrimary:true,buttons:0},o)));"
+        "b.dispatchEvent(new MouseEvent('mouseup',Object.assign({},o,{buttons:0})));"
+        "b.click();return true})(%s)"
+    )
+    _PERM_JS_CLOSE = (
+        "(function(){const ms=[...document.querySelectorAll('[role=menu][data-state=open]')]"
+        ".filter(x=>x.querySelector('[role=menuitem]'));"
+        "for(const m of ms){m.dispatchEvent(new KeyboardEvent('keydown',"
+        "{key:'Escape',code:'Escape',keyCode:27,which:27,bubbles:true,cancelable:true}));}"
+        "return ms.length})()"
+    )
+    _PERM_BTN_JS = (
+        "[...document.querySelectorAll('button[data-slot=dropdown-menu-trigger],button[aria-haspopup=menu]')]"
+        ".filter(x=>/^(全部允许|按需确认|始终询问)$/.test((x.getAttribute('aria-label')||'').trim())"
+        "&&x.getBoundingClientRect().width>20).pop()"
+    )
 
-        def _center(js_find):
-            raw = self.js(
-                "(()=>{const e=%s;if(!e)return '';const r=e.getBoundingClientRect();"
-                "return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2})})()" % js_find)
-            return json.loads(raw) if raw else None
+    def _perm_ls_mode(self) -> str:
+        try:
+            raw = self.js("localStorage.getItem('doubao-authorization-mode') || ''") or ""
+            if raw:
+                m = re.search(r'"mode"\s*:\s*"([^"]+)"', raw)
+                if m:
+                    return m.group(1)
+        except Exception:
+            pass
+        return ""
+
+    def _perm_cur_label(self) -> str:
+        try:
+            return (self.js("(function(b){return b?(b.getAttribute('aria-label')||'').trim():''})(%s)"
+                            % self._PERM_BTN_JS) or "").strip()
+        except Exception:
+            return ""
+
+    def ensure_full_allow(self, perm=None, timeout=6.0) -> str:
+        """发送前把权限切到目标档（默认「全部允许」，显式传 ask_risky/ask/按需确认 时切「按需确认」）。
+
+        2026-12-23 实测定稿（纯 JS 派发事件，10/10 离屏交替切换通过）：
+        豆包新版里权限按钮仍是 `button[aria-label="全部允许"|"按需确认"]`（`dropdown-menu-trigger`），
+        点开后直接是 `role=menuitem` 三选一叶项（始终询问 / 按需确认 / 全部允许），没有二级悬停菜单。
+        之所以之前坐标点击失灵：桥窗口放在屏幕外（y=20000）或被遮挡时，Blueprint OverflowList
+        会把工具栏按钮（包括权限按钮）设成 `visibility: hidden` 且不随宽度恢复立即重算——
+        但 React 的事件委托与 Radix Trigger 的 pointerdown 监听不检查 `visibility`，
+        直接对元素 `dispatchEvent` 发送 pointerdown/mousedown/click 即可稳定触发。
+        本方法不移动窗口、不发坐标鼠标事件，只在元素上合成事件并核对按钮标签 + localStorage。
+        任何异常只记日志返回空串，绝不阻断发送。
+        """
+        pval = str(perm if perm is not None else (getattr(self, "perm", None) or PERM_MODE or "fullAccess")).strip()
+        low = pval.lower()
+        want_full = low not in ("ask", "ask_risky", "always_ask", "manual", "onrequest", "on_request", "按需确认")
+        target_label = "全部允许" if want_full else "按需确认"
+        hint = "不受限制" if want_full else "有风险的操作"
+        ls_expect = "always_allow" if want_full else "ask_risky"
+
+        def _label_ok(al):
+            if want_full:
+                return al == "全部允许"
+            return al in ("按需确认", "始终询问")
+
+        def _ls_ok(md):
+            return (md == ls_expect) if want_full else (md in ("ask_risky", "always_ask"))
 
         try:
-            cur = _label()
-            if cur == "全部允许":
-                return cur
-            if cur != "按需确认":
-                return cur
-            d = _center(
-                "[...document.querySelectorAll('button[aria-haspopup=\"menu\"]')]"
-                ".find(x=>(x.getAttribute('aria-label')||(x.innerText||'').trim())==='按需确认')")
-            if not d:
-                return cur
-            self._click_xy(d["x"], d["y"])
-            time.sleep(0.6)
-            d = _center(
-                "[...document.querySelectorAll('[role=menuitem]')]"
-                ".find(x=>(x.innerText||'').trim().startsWith('全部允许'))")
-            if not d:
-                log("切「全部允许」：没找到菜单项（当前 %s）" % cur)
-                return cur
-            self._click_xy(d["x"], d["y"])
-            time.sleep(0.6)
-            d = _center(
-                "[...document.querySelectorAll('button,[role=button]')]"
-                ".filter(x=>(x.innerText||'').trim()==='开启全部允许').pop()")
-            if d:
-                self._click_xy(d["x"], d["y"])
-                time.sleep(0.5)
-            t0 = time.time()
-            while time.time() - t0 < timeout:
-                cur = _label()
-                if cur == "全部允许":
-                    log("云电脑权限已从「按需确认」切到「全部允许」")
-                    return cur
-                time.sleep(0.25)
-            log("切「全部允许」没生效：当前 %s" % (cur or "?"))
-            return cur
+            chip0 = (self.js(
+                "(()=>{const b=document.querySelector('[data-testid=chat_input_action_mode]');"
+                "return b?(b.innerText||'').trim():''})()") or "").strip()
+            if "云电脑" in chip0 and "本地电脑" not in chip0:
+                # 云电脑模式工具栏没有「全部允许/按需确认」下拉（它属于本地电脑工具执行）；
+                # 云电脑执行中的确认弹窗由等待循环里的 approve_cloud_confirm 每秒兜底。
+                log("当前为「云电脑」模式，跳过本地权限下拉切换（确认弹窗由 approve_cloud_confirm 兜底）")
+                return target_label
+            al0 = self._perm_cur_label()
+            if not al0:
+                # 本地模式下新页面可能还没渲染出权限按钮，先轮询最多 8 秒等它出现
+                t_wait = time.time()
+                while not al0 and time.time() - t_wait < 8.0:
+                    time.sleep(0.4)
+                    al0 = self._perm_cur_label()
+                    chip_now = (self.js(
+                        "(()=>{const b=document.querySelector('[data-testid=chat_input_action_mode]');"
+                        "return b?(b.innerText||'').trim():''})()") or "").strip()
+                    if "云电脑" in chip_now and "本地电脑" not in chip_now:
+                        log("切权限前页面转为「云电脑」模式，跳过本地权限下拉")
+                        return target_label
+            if al0 and _label_ok(al0):
+                md0 = self._perm_ls_mode()
+                if not md0 or _ls_ok(md0):
+                    return target_label
+
+            leaf_js = (
+                "[...document.querySelectorAll('[role=menu] [role=menuitem]')]"
+                ".filter(e=>e.getAttribute('aria-haspopup')!=='menu'&&"
+                "(e.textContent||'').includes(%s)).pop()" % json.dumps(hint, ensure_ascii=False)
+            )
+            for _attempt in range(3):
+                has_leaf = self.js("(function(e){return !!e})(%s)" % leaf_js)
+                if not has_leaf:
+                    st = self.js("(function(b){return b?(b.getAttribute('data-state')||''):''})(%s)" % self._PERM_BTN_JS)
+                    if st == "open":
+                        self.js(self._PERM_JS_PRESS % self._PERM_BTN_JS)
+                        time.sleep(0.35)
+                    self.js(self._PERM_JS_PRESS % self._PERM_BTN_JS)
+                    t0 = time.time()
+                    while time.time() - t0 < 2.5:
+                        if self.js("(function(e){return !!e})(%s)" % leaf_js):
+                            has_leaf = True
+                            break
+                        time.sleep(0.2)
+                if has_leaf:
+                    self.js(self._PERM_JS_PRESS % leaf_js)
+                    time.sleep(0.5)
+                    # 确认弹窗兜底（首次开「全部允许」偶发）
+                    self.js(self._PERM_JS_PRESS % (
+                        "[...document.querySelectorAll('button')].filter(x=>{"
+                        "const t=(x.textContent||'').trim();"
+                        "return /^(开启全部允许|确认开启)$/.test(t)}).pop()"))
+                    tv = time.time()
+                    while time.time() - tv < timeout:
+                        al = self._perm_cur_label()
+                        md = self._perm_ls_mode()
+                        if al and _label_ok(al) and (not md or _ls_ok(md)):
+                            try:
+                                self.js(self._PERM_JS_CLOSE)
+                            except Exception:
+                                pass
+                            log("权限已切到「%s」（纯 JS 切换，label=%s, ls=%s）" % (target_label, al, md or "-"))
+                            return target_label
+                        time.sleep(0.25)
+                try:
+                    self.js(self._PERM_JS_CLOSE)
+                except Exception:
+                    pass
+                time.sleep(0.3)
+            log("切「%s」未完成（当前 label=%s, ls=%s；继续发送）" % (target_label, self._perm_cur_label(), self._perm_ls_mode() or "-"))
+            return ""
         except Exception as e:
-            log("切「全部允许」失败：%r" % (e,))
+            try:
+                self.js(self._PERM_JS_CLOSE)
+            except Exception:
+                pass
+            log("切「%s」异常（已忽略，不阻断发送）：%r" % (target_label, e))
             return ""
 
     def _focus_editor(self) -> bool:
@@ -1837,8 +1994,20 @@ class Cdp:
     BUSY_BACKOFF = (5, 15, 30)
 
     def _busy_toast(self) -> bool:
+        """只在可见浮层提示（toast / alert / status）里找「请稍后再试」。
+        旧写法搜 document.body.innerText：聊天正文里只要出现这五个字（比如让豆包分析这段报错），
+        就被误判成「本地电脑被占」，白白退避 5+15+30 秒后报 no-button。"""
         try:
-            return bool(self.js("document.body.innerText.includes('请稍后再试')"))
+            return bool(self.js(
+                "(()=>{const sels='[role=alert],[role=status],[data-sonner-toast],'"
+                "+'[class*=toast],[class*=Toast]';"
+                "const es=[...document.querySelectorAll(sels)];"
+                "for(const e of es){const r=e.getBoundingClientRect();"
+                "if(r.width<20||r.height<10)continue;"
+                "if(e.closest('[data-testid=receive_message],[data-testid=send_message],.message_text_content'))continue;"
+                "const t=(e.innerText||'').trim();"
+                "if(t.length<=120&&(t.includes('请稍后再试')||t.includes('稍后重试')))return true;}"
+                "return false})()"))
         except Exception:
             return False
 
@@ -1888,8 +2057,15 @@ class Cdp:
         """先试云电脑：它能和别的会话同时生成，不抢本地电脑（基础套餐没有这项，
         ensure_cloud_mode 找不到菜单项就会留在本地电脑）。留在本地电脑时，
         「请稍后再试」按 BUSY_BACKOFF 退避重试，草稿每次重写，不再一撞就放弃。"""
-        self.ensure_cloud_mode()
-        self.ensure_full_allow()
+        if (os.environ.get("DOUBAO_EXEC_MODE") or "").strip().lower() == "local":
+            self.ensure_local_mode()
+        else:
+            self.ensure_cloud_mode()
+        _chip_txt = (self.js(
+            "(()=>{const b=document.querySelector('[data-testid=chat_input_action_mode]');"
+            "return b?(b.innerText||'').trim():''})()") or "").strip()
+        self.last_exec_mode = ("local" if ("本地电脑" in _chip_txt or "LAPTOP-" in _chip_txt) else "cloud")
+        self.ensure_full_allow(perm=getattr(self, "perm", None) or PERM_MODE)
         for i, wait in enumerate((0,) + self.BUSY_BACKOFF):
             if wait:
                 log("本地电脑被其它会话占着，%d 秒后第 %d/%d 次重试"
@@ -2370,13 +2546,31 @@ def click_stop(cdp: "Cdp | None" = None, chat_id: str | None = None, key=None) -
         # 只找这个会话已有的窗口，不为按停新开窗口；没有就返回，剩下的事交给停止标记
         cdp = Cdp(key=key, create=False)
     try:
-        if chat_id:
-            # 正在生成的那一轮在它自己的会话里；点之前必须切回去。
-            # 切不回去就别点：当前页面是用户正看的另一条对话，点了会误停别人的那一轮。
-            if chat_now(cdp) != chat_id and not goto_chat(cdp, chat_id):
-                log("切不回会话 %s，放弃按停（避免误停当前显示的对话）" % chat_id)
-                emit({"type": "stopped", "result": "wrong-chat"})
-                return "wrong-chat"
+        # 12-23 会话隔离：按停绝不能切页/导航。窗口连错了就不点（返回 wrong-chat），
+        # 尤其不能因为 key 传错就 goto_chat 把别的会话窗口导航到这条聊天再按停。
+        if key:
+            try:
+                with open(_win_file(key), encoding="utf-8") as _f:
+                    _wtid = str((json.load(_f) or {}).get("targetId") or "")
+                if _wtid and str(getattr(cdp, "tid", "") or "") != _wtid:
+                    log("按停连到的标签页 %s 与本会话登记 %s 不符，放弃点停" % (
+                        str(getattr(cdp, "tid", "") or "")[:8], _wtid[:8]))
+                    emit({"type": "stopped", "result": "wrong-window"})
+                    return "wrong-window"
+            except FileNotFoundError:
+                pass
+            except Exception:
+                pass
+            cur_key = _safe_key(getattr(cdp, "key", "") or "")
+            if cur_key != _safe_key(key):
+                log("按停目标窗口 key 不符（%s != %s），放弃点停以免误伤别的会话" % (cur_key, _safe_key(key)))
+                emit({"type": "stopped", "result": "wrong-window"})
+                return "wrong-window"
+        if chat_id and chat_now(cdp) != str(chat_id):
+            log("窗口当前显示 %s，不是按停目标 %s，放弃按停（不切页、不点别人的窗口）"
+                % (chat_now(cdp) or "?", chat_id))
+            emit({"type": "stopped", "result": "wrong-chat"})
+            return "wrong-chat"
         v = cdp.js(
             "(()=>{"
             # ① 认识的按钮（普通对话的输入框按钮 + 任务模式右下角的圆形 ■）
@@ -2478,15 +2672,76 @@ def _parent_gone() -> bool:
 
 LOCK = os.path.join(DIR, "dbask.lock")       # 共用方式的锁；分会话的见 _side_file()
 
+def _win_mutex_name(key=None) -> str:
+    k = _safe_key(WIN_KEY if key is None else key) or "default"
+    return "win-mutex-" + k
+
+
+def _win_in_use(key) -> bool:
+    """这个会话窗口当前有没有一轮 dbask 在跑（用命名互斥体探测，不看残留 .lock 文件）。"""
+    if _sreg is None:
+        return os.path.exists(os.path.join(DIR, "dbask-%s.lock" % _safe_key(key)))
+    m = _sreg.OsMutex(_win_mutex_name(key), timeout=0.2)
+    if m.acquire():
+        m.release()
+        return False
+    return True
+
+
 def with_lock(fn):
-    """同一扇窗口里两个调用方同时发会把面板刷乱：按窗口（会话）分别排队。"""
+    """同一扇窗口里两个调用方同时发会把面板刷乱：按窗口（会话）分别排队。
+
+    2026-12-23 重做：优先用 Win32 命名互斥体（OsMutex），不再用 O_EXCL 锁文件——
+    老方式在 D 盘「删除静默失败」下每轮都会把锁文件改名成 .lock.removed-*.bak 留在目录里，
+    还可能撞上 Windows 复用 PID 误判死锁、白等 10 分钟报「死锁删不掉，本轮放弃」。
+    命名互斥体由内核托管，进程崩溃/被强杀自动释放，零锁文件、零残留。
+    """
     import functools
 
     @functools.wraps(fn)
     def wrapper(args):
+        wkey = _safe_key(getattr(args, "win_key", None) or WIN_KEY)
+        if _sreg is not None:
+            m = _sreg.OsMutex(_win_mutex_name(wkey), timeout=2.0)
+            t0 = time.time()
+            last_log = 0.0
+            while True:
+                try:
+                    if m.acquire():
+                        break
+                except Exception:
+                    break            # 互斥体极端异常不把人卡死（与原有容错一致）
+                waited = time.time() - t0
+                try:
+                    if _parent_gone():
+                        log("父进程（桥）已退出，本轮不等锁，直接放弃")
+                        return 3
+                except Exception:
+                    pass
+                if waited > 600:
+                    log("等同窗口排队锁超过 10 分钟，放弃（win_key=%s）" % wkey)
+                    try:
+                        emit({"type": "final", "ok": False,
+                              "question": getattr(args, "question", "") or "",
+                              "answer": "", "chars": 0, "continued": 0,
+                              "error": "queue-lock-timeout"})
+                    except Exception:
+                        pass
+                    return 3
+                if waited >= 30 and waited - last_log >= 30:
+                    last_log = waited
+                    log("等同一窗口上一轮答完：已等 %.0fs（内核命名锁，无死锁文件）" % waited)
+            try:
+                return fn(args)
+            finally:
+                try:
+                    m.release()
+                except Exception:
+                    pass
+
+        # 兜底：_sreg 不可用时退回旧的文件锁逻辑（正常部署不会发生）
         lock = _side_file("dbask.lock")
         t0 = time.time()
-        stale_tries = 0
         while True:
             try:
                 fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -2494,54 +2749,8 @@ def with_lock(fn):
                 os.close(fd)
                 break
             except FileExistsError:
-                # 2026-12-05：豆包在 Orca 里被「暂停」时，正在生成的 dbask 会被连锅端掉，
-                # finally 里的清锁来不及跑，留下一个死锁 —— 之后每个 dbask 都要白等
-                # 10 分钟。改成认 pid：锁里的进程已经不在了就当陈旧锁清掉。
-                pid = 0
-                try:
-                    with open(lock, encoding="utf-8", errors="replace") as lf:
-                        pid = int((lf.read().strip() or "0"))
-                except Exception:
-                    pid = 0
-                if pid and pid != os.getpid() and not _pid_alive(pid):
-                    log("清掉已经死掉的 dbask 留下的锁（pid %d）" % pid)
-                    _drop_file(lock)
-                    if os.path.exists(lock):
-                        # 12-12：有的运行环境里对 D 盘的删除不生效（不报错，文件还在）。
-                        # 原来这里会原地空转：一秒写几十行日志，也走不到「等锁超时放弃」。
-                        # 改成删不掉就等一下再看，试 10 次仍删不掉就放弃这一轮。
-                        stale_tries += 1
-                        if stale_tries >= 10:
-                            log("死锁删不掉（%s），本轮放弃" % lock)
-                            return 3
-                        time.sleep(1)
-                    continue
-                try:
-                    if time.time() - os.path.getmtime(lock) > 1800:  # 陈旧锁
-                        _drop_file(lock)
-                        if os.path.exists(lock):
-                            # 同样防 D 盘删不掉原地空转：等一下再试，试 10 次仍删不掉就放弃
-                            stale_tries += 1
-                            if stale_tries >= 10:
-                                log("陈旧锁删不掉（%s），本轮放弃" % lock)
-                                return 3
-                            time.sleep(1)
-                        continue
-                except OSError:
-                    pass
-                if _parent_gone():
-                    log("父进程（桥）已退出，本轮不等锁，直接放弃")
+                if time.time() - t0 > 600:
                     return 3
-                waited = time.time() - t0
-                if waited > 600:
-                    try:
-                        age = time.time() - os.path.getmtime(lock)
-                    except OSError:
-                        age = -1
-                    log("等锁超过 10 分钟，放弃（持有者 pid=%s，锁已存在 %.0fs）" % (pid, age))
-                    return 3
-                if waited >= 30 and int(waited) % 30 < 2:
-                    log("等锁中：已等 %.0fs，持有者 pid=%s" % (waited, pid))
                 time.sleep(2)
         try:
             return fn(args)
@@ -2633,8 +2842,80 @@ def _wait_once_finish(cdp, args, q, expect_chat, before, before_count, tag="atta
     return 0 if (final or "").strip() else 3
 
 
+_EXTRA_LOCKS = []          # _ask_inner 里新发现/新建的 chat_id 锁，_ask 的 finally 统一释放
+
+
 @with_lock
 def _ask(args) -> int:
+    """独占与并发外壳（2026-12-23 重做）：
+      1. 发送前核对 `chat_id` 是否已归别的 Orca 会话独占——是则立刻拒绝（error=chat-owner-conflict），
+         桥收到这个错误码会自动另开新对话重发，绝不去别人的聊天里打字；
+      2. 同一条豆包聊天用 Win32 命名互斥体串行（进程崩溃内核自动释放，不再残留死锁文件）；
+         不同聊天互不阻塞，可以真并发。本轮新建出的聊天在 _ask_inner 里补锁，见 _EXTRA_LOCKS；
+      3. 不加「本地电脑整轮互斥锁」——两个会话各用各的聊天/窗口，本地或云电脑并发跑；
+         只有显式设 DOUBAO_LOCAL_SERIAL=1 才启用本地电脑串行兜底。
+    """
+    want = str(getattr(args, "chat_id", None) or "").strip()
+    win_key = str(getattr(args, "win_key", None) or "").strip()
+    nsid = _sreg.norm_sid(win_key) if _sreg is not None else ""
+
+    if _sreg is not None and win_key and want:
+        try:
+            owner = _sreg.chat_owner(want)
+            if owner and owner != nsid:
+                log("会话隔离拦截：聊天 %s 归会话 %s 独占，拒绝让给 %s 使用" % (want, owner, nsid))
+                emit({"type": "final", "ok": False, "question": args.question, "answer": "",
+                      "chars": 0, "continued": 0, "error": "chat-owner-conflict",
+                      "owner": owner})
+                return 5
+        except Exception:
+            pass
+
+    locks = []
+    if _sreg is not None:
+        chat_part = re.sub(r"[^A-Za-z0-9_-]", "_", want) if want else ("win-" + (_safe_key(win_key) or "default"))
+        qwait = min(float(getattr(args, "queue_wait", 900) or 900), 900.0)
+
+        def _note_chat(dt):
+            log("同一条豆包会话正被另一进程使用，已排队 %.0f 秒（锁对象 %s）" % (dt, chat_part))
+
+        locks.append((_sreg.OsMutex("chat-" + chat_part, timeout=qwait, on_wait=_note_chat),
+                      "chat-lock-timeout", "等同一豆包会话的排队锁超时，本轮未发送"))
+        if ((os.environ.get("DOUBAO_LOCAL_SERIAL") or "").strip().lower() in ("1", "true", "yes", "on")
+                and (os.environ.get("DOUBAO_EXEC_MODE") or "").strip().lower() == "local"):
+            locks.append((_sreg.OsMutex("local-computer-" + _LOCAL_HOME_TAG, timeout=1800,
+                                        on_wait=lambda dt: log("本地电脑串行模式：排队 %.0f 秒" % dt)),
+                          "local-computer-timeout", "等本地电脑空闲超时，本轮未发送"))
+
+    got = []
+    del _EXTRA_LOCKS[:]
+    try:
+        for m, code, msg in locks:
+            try:
+                ok = m.acquire()
+            except Exception:
+                ok = True          # 极端异常不把人卡死
+            if not ok:
+                emit({"type": "final", "ok": False, "question": args.question, "answer": "",
+                      "chars": 0, "continued": 0, "error": code})
+                return 3
+            got.append(m)
+        return _ask_inner(args)
+    finally:
+        for m in reversed(_EXTRA_LOCKS):
+            try:
+                m.release()
+            except Exception:
+                pass
+        del _EXTRA_LOCKS[:]
+        for m in reversed(got):
+            try:
+                m.release()
+            except Exception:
+                pass
+
+
+def _ask_inner(args) -> int:
     cdp = Cdp()
 
     if args.stop:
@@ -2749,6 +3030,25 @@ def _ask(args) -> int:
                   "chars": 0, "continued": 0, "error": "chat-switch-failed"})
             return 5
     if cur_chat:
+        if _sreg is not None and WIN_KEY:
+            try:
+                _okc, _ownc = _sreg.claim_chat(WIN_KEY, str(cur_chat))
+                if not _okc:
+                    log("会话隔离拦截：聊天 %s 已被会话 %s 认领，本轮拒绝发送" % (cur_chat, _ownc))
+                    emit({"type": "final", "ok": False, "question": q, "answer": "",
+                          "chars": 0, "continued": 0, "error": "chat-owner-conflict", "owner": _ownc})
+                    return 5
+                if str(cur_chat) != str(want_chat or ""):
+                    _mx = _sreg.OsMutex("chat-" + re.sub(r"[^A-Za-z0-9_-]", "_", str(cur_chat)),
+                                        timeout=min(float(getattr(args, "queue_wait", 900) or 900), 900.0))
+                    if not _mx.acquire():
+                        log("等聊天 %s 的互斥锁超时，本轮未发送" % cur_chat)
+                        emit({"type": "final", "ok": False, "question": q, "answer": "",
+                              "chars": 0, "continued": 0, "error": "chat-lock-timeout"})
+                        return 3
+                    _EXTRA_LOCKS.append(_mx)
+            except Exception as _e:
+                log("claim_chat 登记异常（不阻断）：%r" % (_e,))
         emit({"type": "chat", "chat_id": cur_chat})
         log("本轮豆包会话：%s" % cur_chat)
 
@@ -3017,10 +3317,15 @@ def main() -> int:
     p.add_argument("--chat-id", default=None, help="钉在哪条豆包会话里（发问/按停前先切回去）")
     p.add_argument("--win-key", default=None,
                    help="这一轮属于哪个 Orca 会话：每个会话各用各的豆包窗口、各排各的队（不传 = 共用一个窗口）")
+    p.add_argument("--perm", default=None,
+                   help="权限档位：fullAccess/default 等切「全部允许」；仅 ask_risky/ask/按需确认 切「按需确认」")
     args = p.parse_args()
-    global STREAM, WIN_KEY, WANT_CHAT
+    global STREAM, WIN_KEY, WANT_CHAT, PERM_MODE
     STREAM = bool(args.stream)
+    PERM_MODE = (getattr(args, "perm", None) or os.environ.get("DOUBAO_PERM") or "fullAccess").strip()
     WIN_KEY = _safe_key(getattr(args, "win_key", None)) if OWN_WINDOW else ""
+    if getattr(args, "win_key", None):
+        WIN_KEY = _safe_key(args.win_key)
     WANT_CHAT = str(getattr(args, "chat_id", None) or "").strip()
     try:
         if args.stop:

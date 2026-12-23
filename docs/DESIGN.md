@@ -1,6 +1,6 @@
 # 设计：Orca 桥重新设计
 
-> 2026-12-22 定稿，12-23 并入本仓库。现有实现继续在生产上跑；按本文的步骤逐步替换。
+> 2026-12-22 定稿，12-23 并入本仓库。12-23 上午已先在主豆包落地「并发与归属内核」（`doubao/session_core.py`），解决两个机器人同桥并发互相抢会话/抢窗口/文件锁失效的问题；下方常驻 hub 计划仍是后续演进方向，按步骤逐步替换。
 
 ## 一句话
 
@@ -50,7 +50,7 @@ bridge/
 
 ## 设计决定
 
-1. **一个应用实例只有一个写者（hub）。** ACP 进程只翻译协议；所有会话/窗口/轮次状态由 hub 在内存里持有并落到 SQLite。跨进程锁文件、陈旧锁、「删不掉的锁」整类消失。
+1. **状态归属必须有唯一权威、互斥必须由内核托管。** 终态目标是一个应用实例一个常驻写者（hub）；在当前 ACP 多进程模型下，12-23 先用「SQLite 单库原子事务（`BEGIN IMMEDIATE`）+ Win32 命名互斥锁（`OsMutex`）」拿到等价性质：归属记录先抢先得不改主、互斥锁随进程退出由内核自动释放，跨进程 `.lock` 文件、陈旧锁、「删不掉的锁」在豆包主桥上已经消除，且不引入常驻 hub 进程的单点故障。
 2. **选择器和界面文案只写在 `apps/<app>/contract.py`。** 每一项有名字（如 `EDITOR`、`SEND_BUTTON`、`BUSY_TOAST`、`PERM_ALLOW_ONCE`），`bridge doctor --dom` 逐项在真实页面上校验并报告哪一项失效。应用升级时改一个文件、跑一次自检，不再全仓库 grep。
 3. **一轮对话用状态机，不用聊天正文猜。** `IDLE → TYPING → SENT → GENERATING → DONE | BUSY | BLOCKED | QUOTA | ERROR`，每次转移都记事件流水。watchdog 等工具读状态，不读界面文字。
 4. **窗口有归属和租约。** 登记里写明 `owner`（会话键）、`target_id`、`hwnd`、`last_used`；只有超过租约（默认 2 小时）没人续的窗口才会被回收。只读路径（读模型清单等）绝不新开窗口；带会话键的路径绝不退回用户主窗口。
@@ -72,13 +72,29 @@ bridge/
 | 0 | **地基**：`bridge/store.py` + 测试（已落地，CI 跑 `tests\test_store.py`） | 已在仓库里，尚未接入任何桥 | — |
 | 0½ | **去重①**：三份驱动里一字不差、连常量也一字不差的 17 个函数 + 13 个常量 → `bridge/orca_mail.py`（已落地，五处部署） | 已上线；`tools/deploy_doubao.py` 会把 `bridge\` 包随桥部署 | 把各目录的 `*_acp.py.bak-deploy-*` 换回 || 0⅔ | **去重②**：剩余一字不差的 13 个函数 + 4 个等价小函数 + `_sender_map_path` → `bridge/orca_mail.py`；各桥的 `log` 和路径用 `configure()` 注入（已落地，五处部署） | 已上线 | 同上 |
 | 0¾ | **去重③**：5 个「一边修了另一边没跟上」的函数统一（`log / rotate_logs / save_catalog / _dump_long_answer / _fix_paths`，前缀、环境变量名、文件锁用 `configure()` 注入）；5 个应用本身不同的保留并注明（`load_catalog / live_current / main / _cwd_key / _hold_from`）。**去重到此完成。**（已落地，五处部署；`tools/check_shared_module.py` 守住共用模块） | 已上线 | 同上 |
-| 1 | 豆包线：hub 骨架，接管「会话 ↔ 聊天」映射和窗口登记；页面操作暂由旧 `dbask.py` 执行 | **会话映射已接入**（12-23）：`STATE_STORE_MODE` 开关，只在分身 3 打开试运行；窗口登记和去锁待做 | Orca 里把分身 3 的智能体切回旧桥；或去掉部署脚本里的 `state_store` 重新部署 |
+| 1 | 豆包线：hub 骨架，接管「会话 ↔ 聊天」映射和窗口登记；页面操作暂由旧 `dbask.py` 执行 | **主豆包并发内核已上线**（12-23）：独立模块 `doubao/session_core.py`（SQLite `session-registry.db` 的 `chat_owner` 独占认领 + Win32 `OsMutex`），桥端独占恢复/冲突自愈，取字端按窗口与按聊天互斥、窗口回收保护活跃会话；分身 3 的 `STATE_STORE_MODE` 试运行开关保持原样、互不影响 | 外部完整备份一键回退：`D:\Backups\doubao-bridge\backup-20261223-081407\rollback.cmd`（退回重设计前旧版）或 `D:\Backups\doubao-bridge\backup-20261223-082836\rollback.cmd`（退回重设计稳定版），也可 `python tools\backup_doubao.py restore <目录>` |
 | 2 | 豆包线：`apps/doubao/contract.py`，`dbask.py` 里 49 处 `querySelector` 改读契约；`bridge doctor --dom` | 同上 | 同上 |
 | 3 | 豆包线：`TurnRunner` 替换 `busy / finished_marker / looks_done`；事件流水接入 | 同上 | 同上 |
 | 4 | 主豆包切到新 hub | 观察 3 天 | 切回 |
 | 5 | `tools/`（bot_send / watchdog / queue）改读 `bridge status --json` | 逐个工具切换 | 每个工具保留旧读法开关一个版本 |
 | 6 | 千问办公、WorkBuddy 接入同一 hub（它们各只有一个窗口，比豆包简单） | 逐个应用切换 | 切回 |
 | 7 | 部署与文档：`install.cmd`、README 瘦身到 200 行内、CHANGELOG 独立 | — | — |
+
+## 12-23 已落地的豆包并发内核（主豆包，真机器人实测通过）
+
+为什么不直接等常驻 hub 做完再修并发：用户两个用同一豆包桥的机器人（`bot:豆包test`、`bot:豆包2`）当场就要一起跑，
+而常驻 hub 涉及 ACP 进程模型、轮次状态机、工具链全部改读 `bridge status`。先把「抢聊天、抢窗口、锁删不掉、权限切不动」
+四个根因收进一个可独立部署、可一键回退的模块，改动面最小、收益立现：
+
+1. **归属层（`chat_owner`）与互斥层（`OsMutex`）分离**：
+   - 归属是长期的「这条豆包聊天归哪个桥 `sessionId`」——落 SQLite，`claim_chat` 原子先抢先得、永不改主；`session/load` 只恢复本 `sid` 的绑定或无人认领的非临时 `cwd` 聊天，冲突时桥自动 `--new` 开新聊天重发。
+   - 互斥是短期的「这一刻谁在点发送/谁在操作窗口」——用 Win32 命名互斥锁，进程崩溃/被强杀由内核回收，不留锁文件。锁名只按锁键 md5（`Local\DoubaoBridge_<hash>`）计算，因此 `D:\Tools\doubao-agent` 里的桥与 `D:\Tools\db\v2` 里的 `dbask.py` 天然拿到同一把锁，而数据库路径统一由 `DOUBAO_SESSION_DB` / `DOUBAO_BRIDGE_HOME` 指向桥目录。
+2. **窗口生命周期**：窗口仍按会话键隔离（`window.name` + `bridge_windows/*.json` 登记），但回收权收紧——只收 `.json` 登记、用 `_win_in_use` 探测互斥体判断是否在用、且绝不回收 `session_core` 里已有聊天绑定的其他会话窗口。
+3. **权限与运行环境**：
+   - 「本地电脑」权限按钮（`button[aria-label="全部允许"|"按需确认"]`）在屏幕外窗口会被 Blueprint 溢出列表设为 `visibility:hidden`，纯 JS `dispatchEvent` 指针事件序列不检查 `visibility`，实测 10/10 双向切换成功；菜单叶子项按特征文案匹配（兼容直接按钮与子菜单两种结构）。
+   - 「云电脑」模式工具栏没有本地权限下拉，切换时直接跳过（避免每次白等十几秒），生成期间的「允许一次」确认由等待循环每秒 `approve_cloud_confirm()` 处理。
+   - 豆包 12-22 更新后同账号「本地电脑」只允许一个会话占用（强制双本地必弹「请稍后再试」），所以默认「云电脑」优先 + 5/15/30 秒退避重试；显式 `DOUBAO_EXEC_MODE=local` 才留本地，且默认不做本地整轮串行（同聊天已由 `chat-<id>` 锁互斥）。
+4. **验收口径**：不用分身代替、用用户 Orca 里的真机器人并发实测——核对①两端各恢复不同 `chat_id` 且 `chat_owner` 一一对应，②`dbask` 发送与生成时间窗重叠，③Orca `agent read` 新增 `role=assistant` 回复只含各自暗号，`state=done`，④日志无「请稍后再试」、无 `claim_chat` 异常。12-23 08:23 与 08:26 两轮均达标（详见 README 更新记录）。
 
 ## 怎么算成功
 

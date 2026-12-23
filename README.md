@@ -128,6 +128,8 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 
 分身要单独登录一次。登的是同一个账号时，额度是共用的一份：多开只是能同时干活，不会多出额度。
 
+> **2026-12-23 起再加一道「独占归属 + 内核锁」保险（主豆包已上线）**：同一份豆包里的两个机器人（如 `bot:豆包test` 与 `bot:豆包2`）可以同时跑，前提是**各自独占不同的豆包聊天**。桥现在用 `session-registry.db`（`session_core.py`）原子认领聊天归属（先抢先得、永不改主），别的会话再来复用这条聊天会被直接拦下并自动改开新聊天；发送互斥改用 Win32 命名互斥锁（进程被杀由系统自动释放，不再产生删不掉的 `.lock` 文件）；默认走「云电脑」模式避开豆包 12-22 更新后同账号「本地电脑」只能一个会话占用的限制。回退与备份见下方「2026-12-23 · 豆包并发内核重设计」。
+
 > **豆包：每条会话一个窗口（2026-12-10 起正式使用）**：同一份豆包可以开多个窗口。桥现在给 Orca 里的每条会话（机器人自己的对话、群对话各算一条）各开并认领一个豆包窗口，新开的窗口会最小化，所以同一个豆包的几条会话可以同时干活，不再互相排队。排队锁和按停标记也按会话分开（文件名里带会话编号，窗口登记在取字脚本旁边的 `bridge_windows\` 文件夹）。没带会话编号运行取字脚本时，仍然和以前一样共用一个窗口。实测两条会话同时发任务，两边同时生成、回答各归各的会话，详见 `docs/history/Orca桥接-交接文档-历史.md` 第 68 节。之前的实验记录见 `docs/history/Orca桥接-交接文档-历史.md` 第 67 节，实验脚本是 `tools/exp_doubao_two_windows.py`（运行会占用额度并留下测试对话）。这一改动只针对豆包，千问办公和 WorkBuddy 仍然排队。
 
 ## 想改人设、改设置
@@ -142,7 +144,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 |---|---|
 | 一步一步的手动安装、备份与复原、关键设计 | [详细说明.md](docs/详细说明.md) |
 | 整体是怎么搭起来的 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) |
-| 为什么老出新问题、准备怎么重新设计（分步替换计划） | [DESIGN.md](docs/DESIGN.md) |
+| 为什么老出新问题、重设计落地情况与后续计划 | [DESIGN.md](docs/DESIGN.md) |
 | 遇到怪问题，先查别人踩过的坑 | [PITFALLS.md](docs/PITFALLS.md) |
 | 多个 bot 怎么互相派活 | [协作守则.md](docs/协作守则.md) · [群聊投递口径.md](docs/群聊投递口径.md) |
 | 指挥方（大脑）的常驻设定 | [大脑守则.md](docs/大脑守则.md) |
@@ -155,6 +157,41 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 
 <details>
 <summary>点开看：这一天一共改了什么</summary>
+
+#### 豆包并发内核重设计落地：会话独占聊天 + 内核互斥锁 + 纯 JS 权限切换（主豆包已上线）
+
+- **解决的现象**：在 Orca 里建两个同样用豆包桥（`agent: "doubao"`）的机器人一起跑，出现互相抢会话、答非所问、卡在 `working`、弹「请稍后再试」、权限切不动、窗口被别的会话收掉。本次直接拿真机器人 `bot:豆包test` 和 `bot:豆包2` 两轮并发实测通过，未使用分身做测试（分身 2/3 代码未改动）。
+- **查实的根因**：
+  1. **聊天归属不独占**：`session/new` 会按 `name`（如 `name:豆包test`）从 `bot_chats.json` 复用已有聊天并跳过设定注入，线上 `chat_sessions.json` 里曾有 8 个旧会话编号指向同一个豆包聊天。两个 Orca 会话指向同一条豆包聊天后，窗口锁却按各自会话编号算（互不互斥），互相读走对方答案。
+  2. **文件锁不可靠**：`with_lock` 靠 `O_EXCL` 建 `.lock` 文件 + 删除释放，D 盘删除静默失败时留下 `.lock.removed-*.bak`（线上已积 85 个），还会被 `_sweep_dead_windows` 反复改名套娃；靠 PID 判活又会撞上 Windows 复用 PID，白等 10 分钟后按退出码 3 放弃。
+  3. **窗口回收跨会话抢收**：`_sweep_dead_windows` 只看旧登记里的 pid 和 2 小时时间戳，把另一条活跃会话即将使用的窗口当死窗关掉，逼对方重开窗口多花约 18 秒。
+  4. **权限切换在新版豆包失效**：工具栏被 Blueprint OverflowList 设成 `visibility:hidden` 后坐标点击和可见性过滤全部落空；而「云电脑」模式下工具栏根本没有本地权限下拉框，硬切会白转十几秒报「未完成」。
+- **新模块 `doubao/session_core.py`**（随桥部署到 `doubao_acp.py` 与 `dbask.py` 各自目录，共用同一个库）：
+  - 库路径：`DOUBAO_SESSION_DB` 环境变量优先，默认 `<DOUBAO_BRIDGE_HOME 或 doubao_acp.py 所在目录>/session-registry.db`（线上即 `D:\Tools\doubao-agent\session-registry.db`），由桥 `_utf8_env()` 显式传给每轮子进程，保证桥和取字脚本读写同一本账。
+  - `chat_owner` 表记录「豆包 `chat_id` → 桥 `sessionId`」：`claim_chat(sid, chat_id)` 用 `BEGIN IMMEDIATE` 原子认领，**先抢先得、一旦归属永不改主**（同一 `sid` 换绑新聊天也不释放旧聊天的归属，防旧聊天再被第三方抢走）；显式释放调用 `clear_session(sid)`。重启或 `session/load` 后仍找回自己的聊天。
+  - `OsMutex`：Win32 `CreateMutexW` + `WaitForSingleObject` 封装，锁名只由锁键哈希决定（`Local\DoubaoBridge_<md5>`，与目录无关）；**进程退出或被强杀由 Windows 内核自动释放，零锁文件**。`.acquire(timeout)` 超时返回 `False` 不抛异常。
+- **桥端 `doubao_acp.py`**：
+  - `session/new` 不再按 `name` 抢用其他会话的聊天；`session/load` 恢复顺序为 ① `session_core` 里本 `sid` 已绑定的聊天 → ② 非临时 `cwd`（排除 `acp-tool-free`、Temp 等临时目录）对应的 `bot_chats` / `.doubao_chat_id` → ③ 旧 `chat_sessions.json`，全部经过 `chat_owner` 独占检查；钉住的聊天若已被别的会话认领，直接改开新独占聊天（`--new`）。
+  - 收到 `dbask` 报 `chat-owner-conflict` 时自动改开新聊天重发一次；`run_dbask_stream` 四处调用全部把 `perm` 透传给 `dbask`（默认 `fullAccess` → 「全部允许」，显式 `ask`/`ask_risky` → 「按需确认」）。
+  - 主豆包保持 `STATE_STORE_MODE = ""`（不开 `bridge-state.db`），分身 3 原有的 `STATE_STORE_MODE` 试运行不受本次影响，两套开关互不干扰。
+- **取字端 `dbask.py`**：
+  - `with_lock` 改为基于 `OsMutex("win-mutex-<win_key>")` 的窗口互斥（保留 600 秒上限、父桥退出即放弃、每 30 秒打一次等锁日志），不再创建 `.lock` 文件；`_ask` 外层再按 `chat-<want_chat>`（未指定聊天时 `chat-win-<win_key>`）拿 `OsMutex`，新建/切到聊天后检查 `claim_chat` 返回值并按需补 `chat-<cur_chat>` 锁；发现目标聊天已属其他 `sid` 时输出 `final` 事件 `error="chat-owner-conflict"` 并退出码 5 返回。
+  - `_sweep_dead_windows`：只处理 `.json` 登记文件（不再碰 `.removed-*.bak`，套娃改名终止）；是否在用改由 `_win_in_use` 探测对应 `OsMutex` 判断（不看残留 `.lock` 文件）；**凡 `win_key` 在 `session_core` 里已有聊天绑定（`session_chat(key)` 非空）的其他会话窗口一律跳过不收**。
+  - `ensure_full_allow` 纯 JS 实现：不查 `visibility`，对权限按钮/菜单叶子项直接 `dispatchEvent` 合成 `pointerover/pointerdown/mousedown/pointerup/mouseup/click`（菜单叶子项按文案「不受限制 / 有风险的操作」定位，兼容「全部允许」子菜单与直接按钮两种形态），以 `aria-label` 与 `localStorage['doubao-authorization-mode']` 双重核对，只向含 `[role=menuitem]` 的真实菜单发 Escape（忽略 0×0 幽灵节点）。**当前为「云电脑」模式时直接跳过本地权限下拉**（云电脑工具栏没有该下拉），执行中的确认弹窗由等待循环每秒 `approve_cloud_confirm()` 兜底点「允许一次」；「本地电脑」模式下若按钮尚未渲染先轮询最多 8 秒。
+  - 执行模式口径保持 12-22 拍板结论：默认（`DOUBAO_EXEC_MODE` 未设）走 `ensure_cloud_mode()`（「工作 · 云电脑」）+ `BUSY_BACKOFF=(5,15,30)` 退避重试；只有显式 `DOUBAO_EXEC_MODE=local` 才留在「本地电脑」。本地电脑**默认不加整轮串行锁**（同聊天由 `chat-<id>` 锁互斥即可），确需本地串行才设 `DOUBAO_LOCAL_SERIAL=1`。
+- **工具与测试**：
+  - 新工具 `tools/backup_doubao.py`：`python -X utf8 tools\backup_doubao.py backup` 把线上主豆包代码、`bridge/` 包、会话映射 JSON、`bridge_windows/` 登记完整备份到 `D:\Backups\doubao-bridge\backup-<时间戳>\`，并在该目录生成自包含的 `restore.py` 与双击可用的 `rollback.cmd`（回退时新增文件移入 `_quarantined_new_files_<时间戳>` 而非依赖 D 盘删除，回退后自动 `py_compile` 校验）。
+  - `tools/deploy_doubao.py` 新增 `--only <名字或端口>`（如 `--only 主豆包`），并自动分发 `session_core.py` 到桥与取字脚本所在目录。
+  - 新增 `doubao/tests/test_session_core.py`（31+ 断言：互斥锁跨进程与强杀释放、`session/load` 不抢别人聊天、冲突改新建与 `perm` 透传、`dbask` 拒发冲突聊天、纯 JS 权限 mock、同 key 串行/异 key 并发与零锁文件、窗口回收保护活跃会话、`_ask_inner` AST 无裸 `want` 防回归），`test_state_hygiene.py` 第 5 段同步更新为 `OsMutex` 语义；`tools/run_tests.py` 共 25 项。
+- **真机器人并发实测（`bot:豆包test` 与 `bot:豆包2`，非分身）**：
+  - 第 1 轮（冷启动恢复）：两进程同时 `session/load` 各自聊天 `38459771624753922`（豆包test）与 `38460301531528194`（豆包2），生成重叠 21 秒，分别回 `ALPHA082308X7=OK` 与 `BRAVO082308K9=OK`。
+  - 第 2 轮（修复后热部署、暖窗口）：两边同一秒 `08:26:23` 点发送，生成区间 `08:26:23–08:26:46` 与 `08:26:23–08:26:48` 完全重叠 23 秒，分别回 `ALPHAR2082610` 与 `BRAVOR2082610`，Orca 两端均 `done`、`dbask` 均 `rc=0`，无 `claim_chat` 异常、无权限失败、无「请稍后再试」。
+- **备份位置与一键回退（重要，备份长期保留）**：
+  - **重设计前旧版备份**：`D:\Backups\doubao-bridge\backup-20261223-081407\` —— 双击其中 `rollback.cmd`，或运行 `python -X utf8 tools\backup_doubao.py restore D:\Backups\doubao-bridge\backup-20261223-081407`，即可把主豆包完整退回重设计前的旧版（`session_core.py` 与 `session-registry.db` 会移入该目录下的隔离子目录，不删除任何字节）。
+  - **本次重设计稳定版备份**：`D:\Backups\doubao-bridge\backup-20261223-082836\` —— 以后若再改代码出问题，用同样方法可一键退回「2026-12-23 08:28 验证通过」的这一版。
+  - 文件级部署备份仍在 `D:\Tools\doubao-agent\` 下的 `*.bak-deploy-<时间戳>`；回退代码后 Orca 下次发消息拉起的新桥进程自动用新文件，正在跑的旧桥进程可在其空闲后重启生效（`dbask.py` 每轮新起，替换后下一轮立即生效）。
+  - 注意：`session-registry.db` 里的旧独占绑定如与回退后的旧行为冲突，可先备份再删除（或改名）`D:\Tools\doubao-agent\session-registry.db` 重来；回退工具默认会把它一并移到隔离目录。
+
 
 #### 重新设计启动：统一状态存储落地（地基，尚未接入任何桥）
 
