@@ -1686,33 +1686,90 @@ class Cdp:
     def approve_cloud_confirm(self) -> str:
         """云电脑模式下，豆包执行命令/读写前会在输入框上方弹「是否允许…」，
         必须点「允许一次 Ctrl+Enter」才继续；没人点整轮卡死（12-22 20:00–20:27
-        豆包分身卡 24 分钟，watchdog 报停摆）。这里只认文案完全等于「允许一次」
-        的最小可见元素，点它的中心并记日志；普通聊天室里的「允许」不碰。"""
+        豆包分身卡 24 分钟，watchdog 报停摆）。
+
+        2026-12-24 实测：旧实现只靠 CDP 鼠标坐标点叶子 span，日志显示点了但弹窗不消失。
+        现在按「纯 JS 合成 pointer/click → CDP 坐标点击 → CDP Ctrl+Enter」三级兜底，
+        每步都用 DOM 复核弹窗是否真的消失，只认「允许一次」开头的按钮（兼容
+        按钮内嵌 Ctrl+Enter 快捷键文案），不碰普通聊天气泡里的「允许」。"""
         try:
             now = time.time()
-            if now - getattr(self, "_approve_ts", 0.0) < 2.0:
+            if now - getattr(self, "_approve_ts", 0.0) < 1.0:
                 return ""
             self._approve_ts = now
-            raw = self.js(
-                "(()=>{const els=[...document.querySelectorAll('button,[role=\"button\"],div,span,a')]"
-                ".filter(e=>{const t=(e.innerText||'').trim();if(t!=='允许一次')return false;"
-                "if([...e.children].some(c=>(c.innerText||'').trim()==='允许一次'))return false;"
-                "const r=e.getBoundingClientRect();"
-                "return r.width>8&&r.height>5&&r.width<300&&r.height<100&&r.right>0&&r.bottom>0&&r.left<innerWidth&&r.top<innerHeight});"
-                "if(!els.length)return '';"
-                "els.sort((a,b)=>{const ra=a.getBoundingClientRect(),rb=b.getBoundingClientRect();return ra.width*ra.height-rb.width*rb.height;});"
-                "const e=els[0],r=e.getBoundingClientRect();"
-                "const body=document.body.innerText||'';const i=body.indexOf('是否允许');"
-                "return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2,text:i>=0?body.slice(i,i+120).replace(/\\s+/g,' '):''})})()")
+            find_js = (
+                "(()=>{const e=[...document.querySelectorAll('button,[role=\"button\"],div,span,a')]"
+                ".filter(x=>{const t=((x.innerText||x.textContent||'').trim());"
+                "if(!/^允许一次/.test(t)||t.length>=24)return false;"
+                "if([...x.children].some(c=>{const ct=(c.innerText||c.textContent||'').trim();return /^允许一次/.test(ct)&&ct.length<24}))return false;"
+                "const r=x.getBoundingClientRect(),s=getComputedStyle(x);"
+                "return s.display!=='none'&&s.visibility!=='hidden'&&r.width>8&&r.height>5&&r.width<360&&r.height<100"
+                "&&r.right>0&&r.bottom>0&&r.left<innerWidth&&r.top<innerHeight})"
+                ".sort((a,b)=>{const ra=a.getBoundingClientRect(),rb=b.getBoundingClientRect();"
+                "return ra.width*ra.height-rb.width*rb.height;})[0];"
+                "if(!e)return '';const r=e.getBoundingClientRect();const body=document.body.innerText||'';"
+                "const i=body.indexOf('是否允许');"
+                "return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2,text:i>=0?body.slice(i,i+120).replace(/\\s+/g,' '):''})})()"
+            )
+            raw = self.js(find_js)
             if not raw:
                 return ""
             d = json.loads(raw)
-            self._click_xy(d["x"], d["y"])
-            log("已自动点「允许一次」（云电脑模式确认）：%s" % (d.get("text") or "")[:100])
-            return "clicked"
+
+            def _gone():
+                return not bool(self.js(find_js))
+
+            js_press = (
+                "(function(){const b=[...document.querySelectorAll('button,[role=\"button\"],div,span,a')]"
+                ".filter(x=>{const t=((x.innerText||x.textContent||'').trim());"
+                "if(!/^允许一次/.test(t)||t.length>=24)return false;"
+                "if([...x.children].some(c=>{const ct=(c.innerText||c.textContent||'').trim();return /^允许一次/.test(ct)&&ct.length<24}))return false;"
+                "const r=x.getBoundingClientRect(),s=getComputedStyle(x);"
+                "return s.display!=='none'&&s.visibility!=='hidden'&&r.width>8&&r.height>5&&r.width<360&&r.height<100"
+                "&&r.right>0&&r.bottom>0&&r.left<innerWidth&&r.top<innerHeight})"
+                ".sort((a,b)=>{const ra=a.getBoundingClientRect(),rb=b.getBoundingClientRect();"
+                "return ra.width*ra.height-rb.width*rb.height;})[0];if(!b)return false;"
+                "const o={bubbles:true,cancelable:true,view:window,button:0,buttons:1};"
+                "b.dispatchEvent(new PointerEvent('pointerover',Object.assign({pointerId:1,pointerType:'mouse',isPrimary:true},o)));"
+                "b.dispatchEvent(new PointerEvent('pointerdown',Object.assign({pointerId:1,pointerType:'mouse',isPrimary:true},o)));"
+                "b.dispatchEvent(new MouseEvent('mousedown',o));"
+                "b.dispatchEvent(new PointerEvent('pointerup',Object.assign({pointerId:1,pointerType:'mouse',isPrimary:true,buttons:0},o)));"
+                "b.dispatchEvent(new MouseEvent('mouseup',Object.assign({},o,{buttons:0})));"
+                "b.click();return true})()"
+            )
+            self.js(js_press)
+            time.sleep(0.25)
+            method = "JS点击" if _gone() else ""
+            if not method:
+                self._click_xy(d["x"], d["y"])
+                time.sleep(0.35)
+                if _gone():
+                    method = "坐标点击"
+            if not method:
+                # 界面按钮标注的快捷键 Ctrl+Enter；不走鼠标命中测试，离屏/遮挡也能生效
+                for _t, _k, _c, _vk, _mod in (
+                    ("rawKeyDown", "Control", "ControlLeft", 17, 2),
+                    ("keyDown", "Enter", "Enter", 13, 2),
+                    ("keyUp", "Enter", "Enter", 13, 2),
+                    ("keyUp", "Control", "ControlLeft", 17, 0),
+                ):
+                    self.call("Input.dispatchKeyEvent",
+                              {"type": _t, "key": _k, "code": _c,
+                               "windowsVirtualKeyCode": _vk,
+                               "nativeVirtualKeyCode": _vk, "modifiers": _mod})
+                    time.sleep(0.04)
+                time.sleep(0.35)
+                if _gone():
+                    method = "Ctrl+Enter"
+            if method:
+                log("已自动允许（%s，云电脑确认）：%s" % (method, (d.get("text") or "")[:100]))
+                return "clicked"
+            log("检测到「允许一次」但自动点击未生效，下一轮重试：%s" % ((d.get("text") or "")[:100]))
+            return ""
         except Exception as e:
             log("自动点「允许一次」失败：%r" % (e,))
             return ""
+
 
     def ensure_local_mode(self, timeout=6.0) -> str:
         """会话若停在「工作 · 云电脑」，发送前切回「工作 · LAPTOP-…」。

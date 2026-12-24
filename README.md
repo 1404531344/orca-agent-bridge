@@ -153,6 +153,20 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 
 ## 更新记录
 
+### 2026-12-24
+
+<details>
+<summary>点开看：这一天一共改了什么</summary>
+
+#### 云电脑「允许一次」确认自动点不掉：三级兜底 + 确认弹窗消失复核
+
+- **现象**：云电脑模式下命令前弹「是否允许停止 server.py 进程并重启服务？拒绝 / 允许一次 Ctrl+Enter」，桥日志每隔 2–3 秒都写「已自动点『允许一次』」，但弹窗一直在，需要主人手动点。
+- **根因**：旧 `approve_cloud_confirm()` 只匹配 `innerText === '允许一次'` 的叶子节点（按钮内嵌 `Ctrl+Enter` 时会漏），且唯一动作是 CDP 坐标点击，没验证弹窗是否真的消失，离屏/遮挡或节点重渲染时日志假成功、人一直看到弹窗。
+- **新口径**：`approve_cloud_confirm()` 匹配 `/^允许一次/` 且文本长度 <24 的最小可见控件（兼容内嵌快捷键文案），按「纯 JS 合成 pointer/mousedown/click → CDP 坐标点击 → CDP Ctrl+Enter」三级依次尝试，每级后用 DOM 复核弹窗已消失才记成功；1 秒冷却，未消失则记「自动点击未生效」下轮重试。覆盖主豆包、分身 2、分身 3 与源码仓库副本。
+- **兜底守护**：新增 `D:\Tools\db\v2\tools\approve_watch.py`（每 0.8 秒扫 9222/9228 页面自动点「允许一次」，日志 `D:\Tools\db\v2\approve_watch.log`），用于兜住补丁前已启动的 dbask 子进程并作双保险；已后台启动。
+- **实测**：在分身页面注入同款「允许一次 Ctrl+Enter」仿按钮，JS 点击 1 次移除成功；再注入只认键盘的仿按钮，Ctrl+Enter 兜底 1 次移除成功。
+</details>
+
 ### 2026-12-23
 
 <details>
