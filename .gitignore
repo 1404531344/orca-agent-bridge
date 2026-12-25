@@ -52,3 +52,9 @@ orca-merged-done/
 sent-by-bot.jsonl
 qwenwork/orca_handle.json
 bridge/orca_handle.json
+
+# 构建产物（git 历史里曾误提交 30.8MB 的 dist/豆包分身创建器.exe；防再犯，清洗历史需另做 filter-repo）
+dist/
+build/
+*.spec
+*.exe

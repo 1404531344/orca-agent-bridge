@@ -15,7 +15,7 @@
 命令行（不开窗口）：
     python agent_adder.py --scan              扫描全部
     python agent_adder.py --scan <路径>       只扫描指定路径
-    python agent_adder.py --health           自检（只读），一个应用一行
+    python agent_adder.py --health           自检（只读，含应用连通；加 --ops 再带定时任务/多余桥/活堆积），一个应用一行
     python agent_adder.py --health --detail  自检明细（排障用）
 """
 import argparse
@@ -772,38 +772,73 @@ def clone_summary():
 TASKS = ("Cave2-Watchdog", "Cave2-ServerKeepalive", "Cave2-StallJudge", "Cave2-QueueDispatch", "OrcaBotPersona")
 
 
-def _run_hidden(argv, timeout):
-    """在后台跑一个命令并取回输出，不弹黑色窗口。返回 (输出文字, 错误说明)。"""
+def _run_hidden(argv, timeout, encoding="utf-8"):
+    """在后台跑一个命令并取回输出，不弹黑色窗口。返回 (输出文字, 错误说明)。
+
+    超时时必须杀掉整棵子进程树（taskkill /T /F + p.kill()）：旧版 subprocess.run(timeout=...)
+    超时只杀直接子进程，而且外层 python 被终止时孙进程 stall_judge 会留在后台跑好几分钟。"""
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
+    p = None
     try:
-        r = subprocess.run(argv, capture_output=True, timeout=timeout, env=env, creationflags=NO_WINDOW)
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             env=env, creationflags=NO_WINDOW)
+        out, _err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if p is not None:
+            if os.name == "nt":
+                try:
+                    subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"],
+                                   capture_output=True, timeout=10, creationflags=NO_WINDOW)
+                except Exception:
+                    pass
+            try:
+                p.kill()
+            except Exception:
+                pass
+            try:
+                p.communicate(timeout=5)
+            except Exception:
+                pass
+        return None, ("执行超过 %s 秒超时（已清理子进程树）" % timeout)
     except Exception as e:  # noqa: BLE001
+        if p is not None:
+            try:
+                p.kill()
+                p.communicate(timeout=5)
+            except Exception:
+                pass
         return None, repr(e)[:80]
-    return (r.stdout or b"").decode("utf-8", "replace"), ""
+    return (out or b"").decode(encoding, "replace"), ""
 
 
 def task_rows():
-    """定时任务有没有在正常跑。返回行列表；这台电脑没有这些任务时返回空列表。"""
+    """定时任务有没有在正常跑。返回行列表；这台电脑没有这些任务时返回空列表。
+
+    只按 TASKS 名单逐个精确查询（每个约 0.2 秒），不再 schtasks /Query /V 全量导出全系统
+    几百个任务（旧版光这一步就要十几秒，拖累 GUI 自检总耗时）。"""
     import csv
-    try:
-        r = subprocess.run(["schtasks", "/Query", "/FO", "CSV", "/V"], capture_output=True, timeout=90,
-                           creationflags=NO_WINDOW)
-    except Exception as e:  # noqa: BLE001
-        return [{"level": "warn", "item": "定时任务", "state": "没能检查", "why": repr(e)[:80]}]
-    text = (r.stdout or b"").decode("mbcs", "replace")
     seen, bad = 0, []
-    for row in csv.reader(text.splitlines()):
-        # /V 的列顺序在各语言的系统里都一样：1 任务名（形如 \Cave2-Watchdog）、3 状态、6 上次运行结果
-        if len(row) < 7 or row[1].lstrip("\\") not in TASKS:
+    for name in TASKS:
+        out, err = _run_hidden(["schtasks", "/Query", "/TN", name, "/FO", "CSV", "/V"], 15, encoding="mbcs")
+        if not out or "ERROR" in out[:80].upper() or "错误" in out[:40]:
             continue
-        name = row[1].lstrip("\\")
-        status, result = row[3].strip(), row[6].strip()
-        if "Disabled" in status or "禁用" in status:
-            continue                      # 停用的任务是主人有意关的，不算问题
-        seen += 1
-        if result not in ("0", "267009"):   # 267009：此刻正在运行
-            bad.append("%s 上次运行没有成功（代码 %s）" % (name, result))
+        try:
+            rows = list(csv.reader(out.splitlines()))
+        except Exception:
+            continue
+        for row in rows:
+            if len(row) < 7 or not row[6].strip().lstrip("-").isdigit():
+                continue  # 跳过表头行（无论英文 TaskName 还是中文「任务名」，第 7 列都是文字不是结果码）
+            # /TN 不带文件夹时第 1 列是任务名（形如 Cave2-Watchdog 或 \Cave2-Watchdog）
+            tname = row[1].lstrip("\\") if row[1].lstrip("\\") in TASKS else name
+            status, result = row[3].strip(), row[6].strip()
+            if "Disabled" in status or "禁用" in status:
+                continue                  # 停用的任务是主人有意关的，不算问题
+            seen += 1
+            if result not in ("0", "267009"):   # 267009：此刻正在运行
+                bad.append("%s 上次运行没有成功（代码 %s）" % (tname, result))
+            break
     if not seen:
         return []
     if bad:
@@ -812,17 +847,30 @@ def task_rows():
 
 
 def stall_rows():
-    """有没有活堆着没人管。借用停摆判定脚本的演练模式，它只读、不发通知。"""
+    r"""有没有活堆着没人管。借用停摆判定脚本的演练模式，它只读、不发通知、4 秒预算上限。
+
+    查找顺序：STALL_JUDGE 环境变量 → 官方部署目录 tools\ → 历史散装点 orca-env\
+    （install.ps1 把 stall_judge.py 部署到 tools\；orca-env\ 只是老装机留下的备用副本，
+    必须与仓库同步，由 tools/sync_ops_scripts.py 统一更新）。
+    超时 35 秒（修好的 stall_judge --dry-run 实测约 7~8 秒）。"""
     base = os.path.dirname(HERE)
     script = next((p for p in (os.environ.get("STALL_JUDGE"),
-                               os.path.join(base, "orca-env", "stall_judge.py"),
-                               os.path.join(base, "tools", "stall_judge.py")) if p and os.path.exists(p)), None)
+                               os.path.join(base, "tools", "stall_judge.py"),
+                               os.path.join(base, "orca-env", "stall_judge.py")) if p and os.path.exists(p)), None)
     if not script:
         return []
-    out, err = _run_hidden([sys.executable.replace("pythonw.exe", "python.exe"), script, "--dry-run"], 180)
+    out, err = _run_hidden([sys.executable.replace("pythonw.exe", "python.exe"), script, "--dry-run"], 35)
     if out is None:
         return [{"level": "warn", "item": "活有没有堆着", "state": "没能检查", "why": err}]
-    alerts = [ln[20:].strip() for ln in out.splitlines() if ln.strip() and "OK" not in ln]
+    alerts = []
+    for ln in out.splitlines():
+        s = ln.strip()
+        if not s or "OK" in s or s.startswith("SKIP"):
+            continue
+        # 去掉行首 MM-DD HH:MM:SS 时间戳（旧版硬切 ln[20:] 会把「队列有」切掉前两个字）
+        s = re.sub(r"^\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s+", "", s).strip()
+        if s:
+            alerts.append(s)
     if alerts:
         return [{"level": "warn", "item": "活有没有堆着", "state": "有 %d 条提醒" % len(alerts),
                  "why": "；".join(alerts)[:150]}]
@@ -830,39 +878,69 @@ def stall_rows():
 
 
 def dup_bridge_rows():
-    """有没有多余的桥连着同一个应用窗口。
+    """有没有多余的桥（与 tools/bridge_doctor.ps1 完全同一口径）。
 
-    每个机器人在 Orca 里有两个对话（它自己的对话、群对话），各带一个桥，所以同一条线有 2 个桥进程是正常的。
-    超过 2 个才可能是 Orca 重启前留下的旧进程（会抢窗口、丢消息）。
-    按「桥脚本所在的目录」分组：一个目录就是一条线（主豆包、每个分身、WorkBuddy、千问办公各一个目录）。"""
+    2026-12-25 深夜改：不再按「桥脚本目录分组 >2 个」报警——多机器人同时用豆包时，
+    豆包/豆包2/豆包test 各自有独立的启动父进程（doubao.exe --acp），同目录 3~5 个桥都是正常的，
+    按目录 >2 报橙色提醒会误导用户去跑 -Fix 杀正常桥。
+    现在只统计两类真异常：
+      1) 孤儿桥：启动它的父进程（ParentProcessId）已经不在运行进程表里；
+      2) 同父重复：同一个父进程下面挂了同一个 *_acp.py 超过 1 个（按启动时间留最新的 1 个）。"""
     try:
         import psutil
     except ImportError:
         return []
-    groups = {}
-    for p in psutil.process_iter(["pid", "cmdline"]):
-        try:
-            argv = p.info.get("cmdline") or []
-            scripts = [a for a in argv if str(a).lower().endswith("_acp.py")]
-            if not scripts:
+    try:
+        all_pids = set(int(x) for x in psutil.pids())
+        bridges = []
+        for p in psutil.process_iter(["pid", "ppid", "cmdline", "create_time"]):
+            try:
+                argv = p.info.get("cmdline") or []
+                scripts = [a for a in argv if str(a).lower().endswith("_acp.py")]
+                if not scripts:
+                    continue
+                sname = os.path.basename(str(scripts[0])).lower()
+                bridges.append({
+                    "pid": int(p.info["pid"]),
+                    "ppid": int(p.info.get("ppid") or 0),
+                    "script": sname,
+                    "ctime": float(p.info.get("create_time") or 0.0),
+                })
+            except Exception:  # noqa: BLE001
                 continue
-            line = os.path.dirname(os.path.normcase(os.path.abspath(scripts[0])))
-            groups.setdefault(line, []).append(p.info["pid"])
-        except Exception:  # noqa: BLE001
-            continue
-    if not groups:
-        return []
-    dups = [(k, v) for k, v in groups.items() if len(v) > 2]
-    if dups:
-        k, v = dups[0]
-        return [{"level": "warn", "item": "多余的桥", "state": "有一条线开了 %d 个桥" % len(v),
-                 "why": "「%s」正常是 2 个（机器人自己的对话、群对话各一个）。机器人如果只在一个群里，多出来的多半是 Orca "
-                        "重启前留下的旧进程，会抢窗口、丢消息：用 tools\\bridge_doctor.ps1 查看，确认后加 -Fix 清掉最旧的" % os.path.basename(k)}]
-    two = sorted(os.path.basename(k) for k, v in groups.items() if len(v) == 2)
-    if two:
+        if not bridges:
+            return []
+        bad_pids = set()
+        orphan_n = 0
+        for b in bridges:
+            if b["ppid"] not in all_pids:
+                bad_pids.add(b["pid"])
+                orphan_n += 1
+        groups = {}
+        for b in bridges:
+            groups.setdefault((b["ppid"], b["script"]), []).append(b)
+        dup_n = 0
+        for key, items in groups.items():
+            if len(items) <= 1:
+                continue
+            items.sort(key=lambda x: x["ctime"], reverse=True)
+            for extra in items[1:]:
+                if extra["pid"] not in bad_pids:
+                    bad_pids.add(extra["pid"])
+                    dup_n += 1
+        n_bad = len(bad_pids)
+        if n_bad > 0:
+            return [{"level": "warn", "item": "多余的桥",
+                     "state": "有 %d 个孤儿桥或同父重复桥" % n_bad,
+                     "why": ("孤儿桥 %d 个（启动它的进程已退出）+ 同一父进程下重复 %d 个。不同机器人各带一个桥是正常的，不算多余；"
+                             "要清理请先运行 tools\\bridge_doctor.ps1 看报告，确认后加 -Fix（只清孤儿和同父多余，不会误伤其他机器人）"
+                             % (orphan_n, dup_n))}]
+        distinct_ppid = len({b["ppid"] for b in bridges})
         return [{"level": "ok", "item": "多余的桥", "state": "没有",
-                 "why": "每条线 2 个桥属正常：一个管机器人自己的对话，一个管群对话"}]
-    return [{"level": "ok", "item": "多余的桥", "state": "没有", "why": ""}]
+                 "why": ("当前 %d 个桥进程分属 %d 个不同启动父进程；不同机器人各带一个桥是正常的" % (len(bridges), distinct_ppid))}]
+    except Exception as e:  # noqa: BLE001
+        return [{"level": "warn", "item": "多余的桥", "state": "检查未完成",
+                 "why": "进程枚举异常：%r" % (e,)}]
 
 
 def ops_rows():
@@ -884,7 +962,7 @@ HELP_TEXT = (
     "• 显示「还没加入」：选中它，点右下角「加入」。过程中 Orca 会自动重启，等它回来即可。\n"
     "• 一次加几个：按住 Ctrl（或 Shift）点选多行，再点「加入」。Orca 只重启一次。卸载也可以多选。\n"
     "• 想去掉某个：选中它，点「卸载」。\n"
-    "• 「自检」：检查这三个应用能不能连上。有问题的行是红色的，按那一行的说明处理。\n"
+    "• 「自检」：只读检查五类事——三个应用能否连上、定时任务是否正常、有没有孤儿/同父重复的桥、队列有没有活堆着没人管、豆包分身状态。有红色或橙色提醒的行会写明怎么处理，自检本身不会结束进程或修改文件。\n"
     "• 想让同一个豆包的几个机器人同时干活（不用排队）：点左下角「添加其他程序…」→「创建豆包分身…」，"
     "可以创建多个。创建后点「重新扫描」，每个分身会在上面的列表里各占一行，选中它点「加入」。\n"
     "• 「其他程序的路径」是给以后加别的程序准备的，现在填了也加不进 Orca。\n"

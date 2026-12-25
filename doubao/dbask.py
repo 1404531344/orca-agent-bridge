@@ -1973,7 +1973,7 @@ class Cdp:
                     "return b?(b.innerText||'').trim():''})()") or "").strip()
                 if cur == "云电脑":
                     time.sleep(0.4)
-                    log("工作环境从「%s」切到「云电脑」（本地电脑被其它会话占用时会拒发）" % chip)
+                    log("工作环境从「%s」切到「云电脑」（沙盒未就绪或服务忙时会拒发）" % chip)
                     return cur
             cur = (self.js(
                 "(()=>{const b=document.querySelector('[data-testid=\"chat_input_action_mode\"]');"
@@ -1984,216 +1984,221 @@ class Cdp:
             log("切「工作 · 云电脑」失败：%r" % (e,))
             return ""
 
-    def approve_cloud_confirm(self) -> str:
-        """云电脑模式下，豆包执行命令/读写工作区外文件前会在输入框上方弹「是否允许…」。
-
-        2026-12-25 实测新版弹窗有三个按钮：
-          本次对话允许 | 拒绝 esc | 允许一次 Ctrl+Enter
-        旧实现只认「允许一次」叶子 span，靠全页最小面积猜按钮、首选 CDP 坐标点击；
-        窗口在屏幕外/最小化或页面重绘时经常点不动，bridge.log 一秒一条「未生效」刷屏，
-        任务卡到超时（#1242 卡 13 分钟直到 WebSocket 断开）。现在：
-        - 先找可见的 [role=dialog]，只在弹窗内找 button；优先「本次对话允许」把这一类
-          权限记到当前对话，后续同类工具调用不再反复弹；没有它才退回「允许一次」。
-        - 首选 JS 直接点真正的 <button>（先 click，再退回合成 pointer/mouse 事件，
-          再退回内层 span），坐标点击和 Ctrl+Enter 只做最后兜底；不再依赖窗口可见。
-        - 成功判据是同一个弹窗（文案指纹）消失；换成新弹窗也算本次生效。
-        - 同一弹窗的失败日志最多 10 秒一条，避免刷爆日志。
-        """
-        try:
-            now = time.time()
-            if now - getattr(self, "_approve_ts", 0.0) < 0.7:
-                return ""
-            self._approve_ts = now
-
-            find_js = r"""
-(()=>{
-  const norm = t => (t||'').replace(/\s+/g,' ').trim();
-  const vis = e => {
-    if (!e) return false;
-    const s = getComputedStyle(e), r = e.getBoundingClientRect();
-    return s.display!=='none' && s.visibility!=='hidden' && r.width>1 && r.height>1;
-  };
-  const info = (b, kind, d, sig) => {
-    const r = b.getBoundingClientRect();
-    return JSON.stringify({
-      sig, kind, btnText: norm(b.innerText||b.textContent||''),
-      x: r.left + r.width/2, y: r.top + r.height/2,
-      text: norm((d && d.innerText) || document.body.innerText || '').slice(0,160)
-    });
-  };
-  const dialogs = [...document.querySelectorAll('[role="dialog"]')].filter(vis);
-  for (let i = dialogs.length-1; i >= 0; i--) {
-    const d = dialogs[i];
-    const btns = [...d.querySelectorAll('button')].filter(b => vis(b) && !b.disabled);
-    if (!btns.length) continue;
-    const bp = btns.find(b => /^本次对话允许/.test(norm(b.innerText||b.textContent||'')));
-    const bo = btns.find(b => /^允许一次/.test(norm(b.innerText||b.textContent||'')));
-    const b = bp || bo;
-    if (!b) continue;
-    const dt = norm(d.innerText||'');
-    const sig = (d.getAttribute('aria-labelledby')||'') + '|' + dt.slice(0,100);
-    return info(b, bp ? 'persist' : 'once', d, sig);
+    @staticmethod
+    def _approve_find_js() -> str:
+        """定位当前真正需要点的权限弹窗：优先模态框 [role=dialog]/[role=alertdialog]；
+        非模态底部权限条必须父容器文本含明确权限语境才认（避免误点聊天正文/工具卡片里的按钮）。
+        只找可见且未禁用按钮；sig 由弹窗/容器文本决定，同一弹窗稳定不变。"""
+        return r"""(function(){
+  function vis(el){
+    if(!el) return false;
+    var r = el.getBoundingClientRect();
+    if(r.width < 10 || r.height < 10 || r.bottom <= 0 || r.top >= (window.innerHeight || 0)) return false;
+    var st = getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
   }
-  // 兜底：旧版页面没有 role=dialog 时，只认靠近底部、真正可点的 <button>，
-  // 不再扫历史消息里的文本/span，避免点到旧「允许一次」空转。
-  const bs = [...document.querySelectorAll('button')].filter(b => {
-    if (!vis(b) || b.disabled) return false;
-    const t = norm(b.innerText||b.textContent||'');
-    if (!/^(本次对话允许|允许一次)/.test(t)) return false;
-    return b.getBoundingClientRect().top > innerHeight * 0.4;
+  function norm(s){ return (s || '').replace(/\s+/g, ' ').trim(); }
+  function isBtn(b){
+    if(!vis(b) || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+    var t = norm(b.innerText || b.textContent);
+    return /^本次对话允许/.test(t) || /^允许一次/.test(t);
+  }
+  function pickIn(root, mode){
+    var bs = Array.prototype.slice.call(root.querySelectorAll('button, [role="button"]')).filter(isBtn);
+    if(mode === 'once') bs = bs.filter(function(b){ return /^允许一次/.test(norm(b.innerText || b.textContent)); });
+    if(!bs.length) return null;
+    if(mode !== 'once'){
+      var ps = bs.filter(function(b){ return /^本次对话允许/.test(norm(b.innerText || b.textContent)); });
+      if(ps.length) return ps[0];
+    }
+    return bs[0];
+  }
+  var ds = Array.prototype.slice.call(document.querySelectorAll('[role="dialog"], [role="alertdialog"]')).filter(vis);
+  for(var i = ds.length - 1; i >= 0; i--){
+    var b = pickIn(ds[i], 'any');
+    if(b){
+      var dt = norm(ds[i].innerText || ds[i].textContent), r = b.getBoundingClientRect();
+      return JSON.stringify({sig: 'dlg|' + dt.slice(0, 160),
+        kind: /^本次对话允许/.test(norm(b.innerText || b.textContent)) ? 'persist' : 'once',
+        prompt: dt.slice(0, 100), isDialog: true,
+        x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)});
+    }
+  }
+  var all = Array.prototype.slice.call(document.querySelectorAll('button')).filter(function(b){
+    if(!isBtn(b)) return false;
+    return b.getBoundingClientRect().top > (window.innerHeight || 0) * 0.5;
   });
-  const bp = bs.find(b => /^本次对话允许/.test(norm(b.innerText||b.textContent||'')));
-  const bo = bs.find(b => /^允许一次/.test(norm(b.innerText||b.textContent||'')));
-  const b = bp || bo;
-  if (!b) return '';
-  return info(b, bp ? 'persist' : 'once', b.closest('[role="dialog"]') || document.body,
-              'fallback|' + norm(b.innerText||'').slice(0,60));
-})()
-"""
-            raw = self.js(find_js)
-            if not raw:
-                self._approve_sig = ""
-                return ""
-            d = json.loads(raw)
-            sig = str(d.get("sig") or "")
-            kind = str(d.get("kind") or "once")
-            prompt_text = str(d.get("text") or "")
-            if getattr(self, "_approve_sig", "") != sig:
-                self._approve_sig = sig
-                self._approve_cycle = 0
-                self._approve_lastlog = now
-                log("检测到云电脑权限弹窗，准备自动点「%s」：%s"
-                    % ("本次对话允许" if kind == "persist" else "允许一次", prompt_text[:100]))
-            self._approve_cycle = getattr(self, "_approve_cycle", 0) + 1
-
-            def _same_dialog():
-                raw2 = self.js(find_js)
-                if not raw2:
-                    return False
-                try:
-                    d2 = json.loads(raw2)
-                except Exception:
-                    return True
-                return str(d2.get("sig") or "") == sig
-
-            click_js = r"""
-(()=>{
-  const norm = t => (t||'').replace(/\s+/g,' ').trim();
-  const vis = e => { if(!e) return false; const s=getComputedStyle(e), r=e.getBoundingClientRect();
-    return s.display!=='none' && s.visibility!=='hidden' && r.width>1 && r.height>1; };
-  const mode = __MODE__, asInner = __INNER__;
-  const okText = t => mode === 'once'
-    ? /^允许一次/.test(t)
-    : /^本次对话允许/.test(t);
-  const rank = b => { const t = norm(b.innerText||b.textContent||'');
-    if (mode === 'persist') {
-      if (/^本次对话允许/.test(t)) return 0;
-      if (/^允许一次/.test(t)) return 1;
-    } else if (/^允许一次/.test(t)) return 0;
-    return 9; };
-  const dlg = [...document.querySelectorAll('[role="dialog"]')].filter(vis).pop();
-  const bs = [...document.querySelectorAll('button')].filter(b => {
-    if (!vis(b) || b.disabled) return false;
-    const t = norm(b.innerText||b.textContent||'');
-    if (rank(b) >= 9) return false;
-    if (dlg) return b.closest('[role="dialog"]') === dlg;
-    return b.getBoundingClientRect().top > innerHeight * 0.4;
-  }).sort((a,b) => rank(a) - rank(b));
-  const btn = bs[0];
-  if (!btn) return false;
-  const inner = btn.querySelector('span.shrink-0, span');
-  const target = asInner && inner ? inner : btn;
-  try { btn.focus(); } catch(e) {}
-  target.click();
-  if (!asInner) {
-    const o={bubbles:true,cancelable:true,view:window,button:0,buttons:1};
-    target.dispatchEvent(new PointerEvent('pointerover',Object.assign({pointerId:1,pointerType:'mouse',isPrimary:true},o)));
-    target.dispatchEvent(new PointerEvent('pointerdown',Object.assign({pointerId:1,pointerType:'mouse',isPrimary:true},o)));
-    target.dispatchEvent(new MouseEvent('mousedown',o));
-    target.dispatchEvent(new PointerEvent('pointerup',Object.assign({pointerId:1,pointerType:'mouse',isPrimary:true,buttons:0},o)));
-    target.dispatchEvent(new MouseEvent('mouseup',Object.assign({},o,{buttons:0})));
-    target.click();
-  } else {
-    const o={bubbles:true,cancelable:true,view:window,button:0,buttons:1};
-    target.dispatchEvent(new PointerEvent('pointerdown',Object.assign({pointerId:1,pointerType:'mouse',isPrimary:true},o)));
-    target.dispatchEvent(new MouseEvent('mousedown',o));
-    target.dispatchEvent(new PointerEvent('pointerup',Object.assign({pointerId:1,pointerType:'mouse',isPrimary:true,buttons:0},o)));
-    target.dispatchEvent(new MouseEvent('mouseup',Object.assign({},o,{buttons:0})));
-    target.click();
+  for(var j = 0; j < all.length; j++){
+    var b2 = all[j], ctx = '', el = b2.parentElement, depth = 0;
+    while(el && depth < 5){
+      var tx = norm(el.innerText || '');
+      if(tx.length > ctx.length && tx.length < 500) ctx = tx;
+      el = el.parentElement; depth++;
+    }
+    if(!/权限|是否允许|允许执行|授权|运行命令/.test(ctx)) continue;
+    var r2 = b2.getBoundingClientRect();
+    return JSON.stringify({sig: 'bar|' + ctx.slice(0, 120),
+      kind: /^本次对话允许/.test(norm(b2.innerText || b2.textContent)) ? 'persist' : 'once',
+      prompt: ctx.slice(0, 80), isDialog: false,
+      x: Math.round(r2.left + r2.width / 2), y: Math.round(r2.top + r2.height / 2)});
   }
+  return '';
+})()"""
+
+    @staticmethod
+    def _approve_click_expr(kind: str, inner: bool, pointer: bool, only_dialog: bool) -> str:
+        """生成一次（且仅一次）JS 点击的表达式：不 focus()、不双击、不发键盘事件。"""
+        return """(function(){
+  function vis(el){
+    if(!el) return false;
+    var r = el.getBoundingClientRect();
+    if(r.width < 10 || r.height < 10 || r.bottom <= 0 || r.top >= (window.innerHeight || 0)) return false;
+    var st = getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+  }
+  function norm(s){ return (s || '').replace(/\\s+/g, ' ').trim(); }
+  var mode = %s, wantInner = %s, wantPtr = %s, onlyDlg = %s;
+  function matchBtn(root){
+    var bs = Array.prototype.slice.call(root.querySelectorAll('button, [role="button"]')).filter(function(b){
+      if(!vis(b) || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+      var t = norm(b.innerText || b.textContent);
+      return mode === 'once' ? /^允许一次/.test(t) : (/^本次对话允许/.test(t) || /^允许一次/.test(t));
+    });
+    if(mode !== 'once'){
+      var ps = bs.filter(function(b){ return /^本次对话允许/.test(norm(b.innerText || b.textContent)); });
+      if(ps.length) return ps[0];
+    }
+    return bs.length ? bs[0] : null;
+  }
+  var ds = Array.prototype.slice.call(document.querySelectorAll('[role="dialog"], [role="alertdialog"]')).filter(vis);
+  var btn = null;
+  for(var i = ds.length - 1; i >= 0; i--){ btn = matchBtn(ds[i]); if(btn) break; }
+  if(!btn && !onlyDlg){
+    var all = Array.prototype.slice.call(document.querySelectorAll('button')).filter(function(b){
+      if(!vis(b) || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+      if(b.getBoundingClientRect().top <= (window.innerHeight || 0) * 0.5) return false;
+      var t = norm(b.innerText || b.textContent);
+      return /^本次对话允许/.test(t) || /^允许一次/.test(t);
+    });
+    btn = all.length ? all[0] : null;
+  }
+  if(!btn) return false;
+  var target = wantInner ? (btn.querySelector('span, div') || btn) : btn;
+  if(wantPtr){
+    var r = btn.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    var seq = ['pointerover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup'];
+    for(var k = 0; k < seq.length; k++){
+      try {
+        var Ev = seq[k].indexOf('pointer') === 0 ? PointerEvent : MouseEvent;
+        target.dispatchEvent(new Ev(seq[k], {bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0}));
+      } catch(e) {}
+    }
+  }
+  target.click();
   return true;
-})()
-"""
+})()""" % (
+            json.dumps(kind or "persist"),
+            "true" if inner else "false",
+            "true" if pointer else "false",
+            "true" if only_dialog else "false",
+        )
 
-            def _js_click(mode, inner):
-                expr = (click_js
-                        .replace("__MODE__", json.dumps(mode))
-                        .replace("__INNER__", "true" if inner else "false"))
-                try:
-                    return bool(self.js(expr))
-                except Exception:
-                    return False
-
-            method = ""
-            # 1) JS 点真正的 <button>（首选：不依赖窗口可见/焦点）
-            _js_click(kind, False)
-            time.sleep(0.30)
-            if not _same_dialog():
-                method = "JS按钮点击-" + ("本次对话允许" if kind == "persist" else "允许一次")
-            # 2) JS 点内层 span（兼容事件绑在子节点上的版本）
-            if not method:
-                _js_click(kind, True)
-                time.sleep(0.30)
-                if not _same_dialog():
-                    method = "JS内层点击-" + ("本次对话允许" if kind == "persist" else "允许一次")
-            # 3) 若「本次对话允许」没反应而弹窗还在，退回「允许一次」至少别卡死
-            if not method and kind == "persist":
-                _js_click("once", False)
-                time.sleep(0.30)
-                if not _same_dialog():
-                    method = "JS按钮点击-允许一次(兜底)"
-            # 4) CDP 坐标点击（窗口在屏外/遮挡时仍可能失灵，故排后面）
-            if not method:
-                try:
-                    raw2 = self.js(find_js)
-                    d2 = json.loads(raw2) if raw2 else {}
-                    if d2 and str(d2.get("sig") or "") == sig:
-                        self._click_xy(d2["x"], d2["y"])
-                        time.sleep(0.35)
-                        if not _same_dialog():
-                            method = "坐标点击"
-                except Exception:
-                    pass
-            # 5) 快捷键 Ctrl+Enter（界面按钮标注；不走鼠标命中测试）
-            if not method:
-                for _t, _k, _c, _vk, _mod in (
-                    ("rawKeyDown", "Control", "ControlLeft", 17, 2),
-                    ("keyDown", "Enter", "Enter", 13, 2),
-                    ("keyUp", "Enter", "Enter", 13, 2),
-                    ("keyUp", "Control", "ControlLeft", 17, 0),
-                ):
-                    self.call("Input.dispatchKeyEvent",
-                              {"type": _t, "key": _k, "code": _c,
-                               "windowsVirtualKeyCode": _vk,
-                               "nativeVirtualKeyCode": _vk, "modifiers": _mod})
-                    time.sleep(0.04)
-                time.sleep(0.35)
-                if not _same_dialog():
-                    method = "Ctrl+Enter"
-
-            if method:
-                log("已自动允许（%s）：%s" % (method, prompt_text[:100]))
-                self._approve_sig = ""
-                return "clicked"
-            if now - getattr(self, "_approve_lastlog", 0.0) >= 10.0:
-                self._approve_lastlog = now
-                log("检测到权限弹窗但自动点击仍未生效（第 %d 轮，%s）：%s"
-                    % (getattr(self, "_approve_cycle", 0), d.get("btnText") or "", prompt_text[:100]))
+    def approve_cloud_confirm(self) -> str:
+        """权限弹窗自动点「本次对话允许」（它写权限记忆，后续同类动作不再弹，优于「允许一次」）。
+        安全边界（2026-12-25 梳理加固，替代旧版 5 级连发 + Ctrl+Enter）：
+        - 每次调用最多执行一步点击（约 0.2~0.3s，不阻塞取字轮询）；同一弹窗按
+          JS点击 → JS合成鼠标 → 内层文字节点 → CDP坐标（仅限模态框）逐级尝试。
+        - 每个弹窗有独立冷却退避：1.5s / 3s / 5s，之后顽固弹窗最多每 15s 温和重试一次，
+          冷却期间完全不查 CDP，绝不会每隔一两秒对页面狂点。
+        - 绝不发 Ctrl+Enter 等键盘事件（聊天页可能把输入框草稿发出去），绝不 focus() 抢焦点。
+        默认本地模式 + always_allow 下不会弹权限窗；仅显式切云电脑或历史残留弹窗时兜底。
+        返回 "clicked" 或 ""。"""
+        now = time.time()
+        if now < getattr(self, "_approve_next_ts", 0.0):
             return ""
-        except Exception as e:
-            log("自动点云电脑权限弹窗失败：%r" % (e,))
+        if now - getattr(self, "_approve_ts", 0.0) < 0.5:
             return ""
+        self._approve_ts = now
+        find_js = self._approve_find_js()
+        try:
+            raw = self.js(find_js)
+        except Exception:
+            return ""
+        if not raw:
+            self._approve_state = None
+            return ""
+        try:
+            d = json.loads(raw) if isinstance(raw, str) else raw
+        except Exception:
+            return ""
+        if not isinstance(d, dict) or not d.get("sig"):
+            self._approve_state = None
+            return ""
+        sig = str(d.get("sig"))
+        kind = str(d.get("kind") or "persist")
+        is_dlg = bool(d.get("isDialog"))
+        prompt = str(d.get("prompt") or "")[:100]
+        st = getattr(self, "_approve_state", None)
+        if not isinstance(st, dict) or st.get("sig") != sig:
+            st = {"sig": sig, "step": 0}
+            self._approve_state = st
+            log("发现权限弹窗（%s），准备安全自动允许：%s" % ("模态" if is_dlg else "底部权限条", prompt[:70]))
+        step = int(st.get("step") or 0)
+        try:
+            if step == 0:
+                desc = "JS点击"
+                ran = self.js(self._approve_click_expr(kind, False, False, is_dlg))
+            elif step == 1:
+                desc = "JS合成鼠标事件"
+                ran = self.js(self._approve_click_expr(kind, False, True, is_dlg))
+            elif is_dlg and step == 2:
+                desc = "JS点内层文字节点"
+                ran = self.js(self._approve_click_expr(kind, True, False, True))
+            elif is_dlg and step == 3:
+                desc = "CDP坐标点模态按钮"
+                try:
+                    d2 = json.loads(self.js(find_js) or "{}")
+                except Exception:
+                    d2 = {}
+                if isinstance(d2, dict) and d2.get("isDialog") and d2.get("sig") == sig:
+                    self._click_xy(d2["x"], d2["y"])
+                    ran = True
+                else:
+                    ran = False
+            else:
+                desc = "低频温和重试"
+                ran = self.js(self._approve_click_expr(kind, False, True, is_dlg))
+        except Exception:
+            ran = False
+            desc = "点击异常"
 
+        time.sleep(0.25 if is_dlg else 0.15)
+        try:
+            after = self.js(find_js)
+            same = False
+            if after:
+                ad = json.loads(after) if isinstance(after, str) else after
+                same = isinstance(ad, dict) and ad.get("sig") == sig
+        except Exception:
+            same = True  # 查询异常不冒进连点，按未确认进冷却
+        if not same:
+            log("已安全自动允许权限弹窗（%s，有效=%s）：%s" % (desc, ran, prompt[:60]))
+            self._approve_state = None
+            self._approve_next_ts = 0.0
+            self._approve_lastlog = now
+            return "clicked"
+
+        st["step"] = step + 1
+        if is_dlg:
+            delay = {1: 1.5, 2: 3.0, 3: 5.0}.get(st["step"], 15.0)
+        else:
+            delay = 3.0 if st["step"] == 1 else 15.0
+        self._approve_next_ts = time.time() + delay
+        if now - getattr(self, "_approve_lastlog", 0.0) >= 15:
+            self._approve_lastlog = now
+            log("权限弹窗暂未点掉（第 %d 步 %s 未生效，%.0f 秒后再轻试，不发键盘）：%s" % (
+                step + 1, desc, delay, prompt[:60]))
+        return ""
 
     _LOCAL_ENV_JS = r"""
 
@@ -2618,9 +2623,11 @@ class Cdp:
             time.sleep(0.2)
         return False
 
-    # 「请稍后再试」= 本地电脑正被同账号的另一个会话占着。豆包只允许一个会话用本地电脑，
-    # 基础套餐没有云电脑可切，只能等对面那轮结束。退避重试，别一撞就放弃。
+    # 「请稍后再试」：云电脑模式下多为服务端/沙盒忙，用 BUSY_BACKOFF 退避；
+    # 本地电脑原生窗口下多会话本就可并发，这里只在遇到偶发限流/沙盒抖动时短等 2s 再试 1 次，
+    # 不再按旧「本地只能 1 会话」的错误前提白等 5+15+30=50 秒。
     BUSY_BACKOFF = (5, 15, 30)
+    LOCAL_BUSY_BACKOFF = (2,)
 
     def _busy_toast(self) -> bool:
         """只在可见浮层提示（toast / alert / status）里找「请稍后再试」。
@@ -2689,7 +2696,7 @@ class Cdp:
                 if self._draft_gone(2.0):
                     return "clicked"
                 if self._busy_toast():
-                    log("页面弹「请稍后再试」（本地电脑被其它会话占用 / 服务忙），草稿还在")
+                    log("页面弹「请稍后再试」（沙盒未就绪 / 服务忙），草稿还在")
                     return "busy"
                 log("点了发送但草稿还在，改按 Enter")
                 break
@@ -2707,17 +2714,19 @@ class Cdp:
         except Exception as e:
             log("Enter 提交失败：%r" % (e,))
         if self._busy_toast():
-            log("页面弹「请稍后再试」（本地电脑被其它会话占用 / 服务忙），本轮未发出")
+            log("页面弹「请稍后再试」（沙盒未就绪 / 服务忙），本轮未发出")
             return "busy"
         return "no-button"
 
     def send(self, text: str) -> str:
-        """先试云电脑：它能和别的会话同时生成，不抢本地电脑（基础套餐没有这项，
-        ensure_cloud_mode 找不到菜单项就会留在本地电脑）。留在本地电脑时，
-        「请稍后再试」按 BUSY_BACKOFF 退避重试，草稿每次重写，不再一撞就放弃。"""
+        """填文本 → 提交 → 确认进入生成。默认留在本地电脑（原生窗口支持多会话真并发）；
+        只有显式设置 DOUBAO_EXEC_MODE=cloud 才切云电脑。
+        本地模式遇到「请稍后再试」只短等重试（LOCAL_BUSY_BACKOFF，2 秒×1 次），不再按旧
+        「本地只能 1 会话、被别的会话占着」的错误前提白等 5+15+30=50 秒；云电脑模式保留 BUSY_BACKOFF。"""
         # 2026-12-25 起默认「本地电脑」（原生窗口支持多会话本地真并发，互不抢占）；
         # 只有显式设置 DOUBAO_EXEC_MODE=cloud 才切云电脑。
-        if (os.environ.get("DOUBAO_EXEC_MODE") or "local").strip().lower() == "cloud":
+        is_cloud = (os.environ.get("DOUBAO_EXEC_MODE") or "local").strip().lower() == "cloud"
+        if is_cloud:
             self.ensure_cloud_mode()
             _chip_txt = (self.js(
                 "(()=>{const b=document.querySelector('[data-testid=chat_input_action_mode]');"
@@ -2733,17 +2742,19 @@ class Cdp:
             else:
                 self.last_exec_mode = ("cloud" if "云电脑" in _chip_txt else "local")
         self.ensure_full_allow(perm=getattr(self, "perm", None) or PERM_MODE)
-        for i, wait in enumerate((0,) + self.BUSY_BACKOFF):
+        backoff = self.BUSY_BACKOFF if is_cloud else self.LOCAL_BUSY_BACKOFF
+        for i, wait in enumerate((0,) + backoff):
             if wait:
-                log("本地电脑被其它会话占着，%d 秒后第 %d/%d 次重试"
-                    % (wait, i, len(self.BUSY_BACKOFF)))
+                log("页面弹「请稍后再试」（%s），%d 秒后第 %d/%d 次重试" % (
+                    "云电脑/服务忙" if is_cloud else "本地偶发忙，短等重试", wait, i, len(backoff)))
                 time.sleep(wait)
             st = self._submit(text)
             if st != "busy":
                 return st
-        log("重试 %d 次仍弹「请稍后再试」，本地电脑一直被别的会话占着，本轮放弃"
-            % len(self.BUSY_BACKOFF))
+        log("重试 %d 次仍弹「请稍后再试」（模式=%s），本轮放弃" % (len(backoff), self.last_exec_mode))
         return "no-button"
+
+
     def new_task(self) -> bool:
         """开一个「新工作任务」，并确认会话真的切过去了。
 
@@ -3134,7 +3145,12 @@ STOP_FLAG_TTL = 15.0   # 停止标记只在这段时间内有效，过期即视�
 
 
 def _stop_flag() -> str:
-    """这一轮该看的停止标记：按会话分开，别的会话被按停不会误停这一轮。"""
+    """这一轮该看的停止标记：按会话分开，别的会话被按停不会误停这一轮。
+    可用环境变量 DOUBAO_STOP_DIR 改存放目录（离线测试指到临时目录，不在源码目录留 .stop）。"""
+    d = (os.environ.get("DOUBAO_STOP_DIR") or "").strip()
+    if d:
+        k = _safe_key(None)
+        return os.path.join(d, ("dbask-%s.stop" % k) if k else "dbask.stop")
     return _side_file("dbask.stop")
 DRAFTS_DIR = os.path.join(DIR, "drafts")
 
@@ -3566,7 +3582,7 @@ def _ask(args) -> int:
         locks.append((_sreg.OsMutex("chat-" + chat_part, timeout=qwait, on_wait=_note_chat),
                       "chat-lock-timeout", "等同一豆包会话的排队锁超时，本轮未发送"))
         if ((os.environ.get("DOUBAO_LOCAL_SERIAL") or "").strip().lower() in ("1", "true", "yes", "on")
-                and (os.environ.get("DOUBAO_EXEC_MODE") or "").strip().lower() == "local"):
+                and (os.environ.get("DOUBAO_EXEC_MODE") or "local").strip().lower() == "local"):
             locks.append((_sreg.OsMutex("local-computer-" + _LOCAL_HOME_TAG, timeout=1800,
                                         on_wait=lambda dt: log("本地电脑串行模式：排队 %.0f 秒" % dt)),
                           "local-computer-timeout", "等本地电脑空闲超时，本轮未发送"))

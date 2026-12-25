@@ -47,6 +47,7 @@ TESTS = [
     ("review-qw-wb", [r"tools\test_review_qw_wb.py"]),
     ("sender-qw-wb", [r"tools\test_sender_qw_wb.py"]),
     ("qwen-not-started", [r"qwenwork\test_not_started.py"]),
+    ("audit-fixes", [r"doubao\tests\test_audit_fixes.py"]),   # 12-25 梳理修复：弹窗安全/queue_dispatch/agent_state/.stop 闭环
 ]
 
 
@@ -58,31 +59,38 @@ def main():
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
     # 离线测试隔离：禁止测试去 D:\Tools\orca-env 拉真实 Orca 对照表写文件，默认对照表也指到干净的临时空路径
-    _test_tmp = tempfile.mkdtemp(prefix="bridge_run_tests_")
-    env["BRIDGE_DISABLE_SENDER_REFRESH"] = "1"
-    env["DOUBAO_SENDER_MAP"] = os.path.join(_test_tmp, "senders.json")
     failed = []
     passed = 0
     t_all = time.time()
-    for name, argv in TESTS:
-        if a.k and a.k.lower() not in name.lower():
-            continue
-        cmd = [PY, "-X", "utf8"] + argv
-        t0 = time.time()
-        r = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=300)
-        dt = time.time() - t0
-        ok = r.returncode == 0
-        tail = ""
-        for ln in (r.stdout or "").splitlines()[::-1]:
-            if ln.strip():
-                tail = ln.strip()
-                break
-        print("%s %-24s %5.1fs  %s" % ("PASS" if ok else "FAIL", name, dt, tail[:90]))
-        if ok:
-            passed += 1
-        else:
-            failed.append((name, r))
+    # 统一用 TemporaryDirectory + with：任何异常/键盘中断都保证清理临时目录（自建自清）；
+    # 并把 session DB、停止标记目录、离线模式开关一次性注入所有子测试，杜绝往仓库源码目录写
+    # .stop / session-registry.db，也杜绝单元测试拉起真 dbask --stop 连 9222 端口。
+    with tempfile.TemporaryDirectory(prefix="bridge_run_tests_") as _test_tmp:
+        env["BRIDGE_DISABLE_SENDER_REFRESH"] = "1"
+        env["DOUBAO_SENDER_MAP"] = os.path.join(_test_tmp, "senders.json")
+        env["DOUBAO_OFFLINE_TEST"] = "1"
+        env["DOUBAO_STOP_DIR"] = os.path.join(_test_tmp, "stops")
+        env["DOUBAO_SESSION_DB"] = os.path.join(_test_tmp, "session-registry.db")
+        env["DOUBAO_BRIDGE_LOG"] = os.path.join(_test_tmp, "bridge.log")  # 防测试假报错混进线上 bridge.log
+        for name, argv in TESTS:
+            if a.k and a.k.lower() not in name.lower():
+                continue
+            cmd = [PY, "-X", "utf8"] + argv
+            t0 = time.time()
+            r = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=300)
+            dt = time.time() - t0
+            ok = r.returncode == 0
+            tail = ""
+            for ln in (r.stdout or "").splitlines()[::-1]:
+                if ln.strip():
+                    tail = ln.strip()
+                    break
+            print("%s %-24s %5.1fs  %s" % ("PASS" if ok else "FAIL", name, dt, tail[:90]), flush=True)
+            if ok:
+                passed += 1
+            else:
+                failed.append((name, r))
     print("-" * 70)
     print("共 %d 项：PASS %d / FAIL %d，用时 %.1fs" % (passed + len(failed), passed, len(failed), time.time() - t_all))
     for name, r in failed:
@@ -96,7 +104,6 @@ def main():
         if tail:
             print("--- stdout 末尾 ---")
             print("\n".join(tail))
-    shutil.rmtree(_test_tmp, ignore_errors=True)
     return 1 if failed else 0
 
 

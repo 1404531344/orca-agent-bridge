@@ -48,6 +48,8 @@ CHILD_STUCK_MIN = 5         # 子进程活了多少分钟还没退出算卡住
 PROJECT_SILENT_MIN = 20     # 项目整体静默阈值（队列有活时才报）
 COOLDOWN_MIN = 30           # 同一对象重复告警间隔
 CHILD_NAMES = ("dbask.py", "qwask.py", "wbask.py")
+# 桥类型 -> 对应 ask 子进程脚本名（旧版混用 CHILD_NAMES，豆包子进程卡会连带误报千问/WB 桥）
+BRIDGE_ASK = {"qwen": "qwask.py", "doubao": "dbask.py", "wb": "wbask.py"}
 
 
 def log(msg):
@@ -110,7 +112,7 @@ def bridge_alerts():
         silent = age_min(os.path.getmtime(path))
         if silent < BRIDGE_SILENT_MIN:
             continue
-        mine = [k for k in kids if k[1] in CHILD_NAMES]
+        mine = [k for k in kids if k[1] == BRIDGE_ASK.get(tag)]
         if mine:
             who = "、".join("%s pid=%s 已 %.0f 分钟" % (n, pid, m) for pid, n, m in mine[:3])
             alerts.append(("bridge:%s" % tag,
@@ -130,18 +132,76 @@ def queue_todo_count(root):
 
 
 def project_silent_min(root):
+    """项目最近落盘距今多少分钟。
+
+    2026-12-25 深夜修复：旧版 os.walk 不剪枝（continue 不会阻止进入 .git/__pycache__/node_modules）
+    又无时间上限地扫整个 reports/ 和 cave2/，在 D 盘上每次要跑 4~6 分钟，超过 5 分钟计划任务周期就
+    重叠堆积，还让「自检.cmd」「orca智能体增加 --health」卡在这一步好几分钟。
+    现在：1) 先扫 reports（产出证据主目录）再扫 cave2；2) 原地修改 dirs 剪枝跳过版本库/缓存/依赖目录；
+    3) 总时间预算 3.0 秒硬上限、最多访问 1500 个目录，到点就用已统计到的最新 mtime 返回，绝不拖垮自检。"""
     newest = 0.0
+    t_end = time.monotonic() + 4.0
+    # 先非递归扫一遍 reports/ 顶层文件（冷缓存下也只需几十毫秒），拿到队列/报告的最新更新时间，
+    # 避免冷缓存第一次跑 3 秒预算只撞到旧文件、热缓存第二次结果不同的抖动。
+    rdir = os.path.join(root, "reports")
+    try:
+        for idx, fn in enumerate(os.listdir(rdir)):
+            if idx % 32 == 0 and time.monotonic() > t_end - 1.0:
+                break
+            fp = os.path.join(rdir, fn)
+            try:
+                if os.path.isfile(fp):
+                    m = os.path.getmtime(fp)
+                    if m > newest:
+                        newest = m
+            except OSError:
+                pass
+    except OSError:
+        pass
+    skip_names = {".git", ".watchdog", "__pycache__", "node_modules", ".tmp", "tmp", ".venv", "venv", ".idea", ".vscode"}
+    seen_dirs = 0
+    done = False
     for sub in ("reports", "cave2"):
+        if done:
+            break
         base = os.path.join(root, sub)
-        for dp, _dn, fns in os.walk(base):
-            if os.sep + WD in dp:
-                continue
+        for dp, dn, fns in os.walk(base):
+            seen_dirs += 1
+            dn[:] = [d for d in dn if d not in skip_names and not d.startswith(".git")]
+            if seen_dirs > 1500 or time.monotonic() > t_end:
+                done = True
+                break
             for fn in fns:
+                if seen_dirs > 1500 or time.monotonic() > t_end:
+                    done = True
+                    break
                 try:
-                    newest = max(newest, os.path.getmtime(os.path.join(dp, fn)))
+                    m = os.path.getmtime(os.path.join(dp, fn))
+                    if m > newest:
+                        newest = m
                 except OSError:
                     pass
     return age_min(newest) if newest else 9999
+
+
+def _single_instance_guard():
+    """Windows 命名互斥体做单实例护栏：上一实例还没跑完时，新拉起的实例直接跳过退出，
+    防止计划任务每 5 分钟叠罗汉。非 Windows 或拿不到 ctypes 时返回 True（不阻拦）。"""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        h = k32.CreateMutexW(None, False, "Local\\OrcaBridgeStallJudgeOnce")
+        if not h:
+            return True
+        if k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(h)
+            return False
+        _single_instance_guard._h = h  # 保持句柄引用到进程结束（防 GC 关闭）
+        return True
+    except Exception:
+        return True
 
 
 def stall_alert(root):
@@ -172,9 +232,15 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--notify", default=None, help="orca session id，可选")
     args = ap.parse_args()
+    # 只正式运行（非 --dry-run）时才抢单实例锁；--dry-run 只读、有 4 秒预算硬上限，
+    # 自检随时可跑，绝不让自检因为正式实例在跑而返回 SKIP 被误当成「活堆着」告警。
+    if not args.dry_run and not _single_instance_guard():
+        print(time.strftime("%m-%d %H:%M:%S") + "  SKIP 上一个 stall_judge 实例还在运行，本轮跳过（不重叠）")
+        return 0
 
     alerts = bridge_alerts() + stall_alert(args.root)
-    state_path = wd_path(args.root, STATE_FILE)
+    state_path = (os.path.join(args.root, "reports", WD, STATE_FILE) if args.dry_run
+                  else wd_path(args.root, STATE_FILE))
     st = {} if args.dry_run else load_state(state_path)
 
     fired = []
@@ -196,7 +262,7 @@ def main():
             with io.open(wd_path(args.root, ALERT_FILE), "a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
 
-    if args.notify:
+    if args.notify and not args.dry_run:
         notify(args.notify, "；".join(m for _k, m in fired)[:300])
 
     if not args.dry_run:

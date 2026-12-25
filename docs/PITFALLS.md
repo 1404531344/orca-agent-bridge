@@ -1066,10 +1066,26 @@ n.querySelectorAll('table').forEach(tb=>{
 原因：两个进程同时驱动同一个 CDP 窗口，互相清草稿、读到旧文本。
 查/清：`tools/bridge_doctor.ps1` 按桥所在的目录分组（一个目录一条线）；`-Fix` 每条线保留最新启动的 2 个，结束更早的。
 
+**【42 与 42.1 中的「每条线 2 个算正常、超过 2 个提醒、`-Fix` 每条线保留 2 个」自 2026-12-25 深夜起已废止，现行规则见下方 42.2】**
+
 **42.1 补充（2026-12-10）：每条线有 2 个桥是正常的，不是重复**
 每个机器人在 Orca 里有两个对话：它自己的对话、群对话，各带一个桥进程。所以主豆包、每个分身、WorkBuddy、千问办公各有 2 个桥是正常状态。
 之前自检和 `bridge_doctor.ps1` 都按「脚本 + 端口」分组、多于一个就算重复，于是把正常的两个报成红色「两个桥抢窗口」；而 `-Fix`「只保留最新的一个」清掉的正好是机器人自己对话的那个桥（它往往比群对话的桥启动得早）。Orca 重启后，经 `cmd` 垫片启动的旧桥不会自己退出，但它们仍然接着原来的对话，不是遗留进程，不能清。
 现在：2 个算正常；超过 2 个才提醒；`-Fix` 每条线保留最新的 2 个。机器人在两个以上的群里时每个群各有一个桥，这种情况不要用 `-Fix`。
+
+**42.2 补充（2026-12-25 深夜，现行口径，取代上面「按目录分组、保留 2 个」）：按父进程判孤儿与同父重复**
+- **为什么又改**：豆包支持「同一账号本地电脑多会话真并发」后，一个主豆包目录下同时给多个机器人/群干活会有 **3～5 个甚至更多**正常桥进程（例如实测主豆包 `D:\Tools\doubao-agent\doubao_acp.py` 同时有 3 个，父进程是三个不同的 `doubao.exe --acp`；分身2 目录有 2 个，父进程是 `doubao4.exe --acp`）。如果还按「目录分组 >2 个」报警、`-Fix` 只留 2 个，**会把正在给其他机器人干活的正常桥杀掉**！
+- **现行规则**（`tools/bridge_doctor.ps1` 和桌面工具「自检」`agent_adder.dup_bridge_rows()` 完全一致）：
+  - **孤儿桥**：启动它的父进程（`ParentProcessId`）已经不在当前运行进程表里；
+  - **同父重复**：同一个父进程下面挂了同一个 `*_acp.py` 脚本超过 1 个（每组保留启动最新的 1 个，其余算多余）。
+- **工具分工**：下划线 `bridge_doctor.ps1` 默认只读报告并输出 `DUPLICATE_BRIDGES=<N>`，确认后加 `-Fix` 只清上述两类；连字符 `bridge-doctor.ps1` 是纯只读体检（列 PID、端口、原生窗口数、`.stop` 残留、日志异常），不结束进程。
+- 同理，如果一个桥**同一个会话窗口**里有两个 `dbask.py` 子进程同时驱动（那是同一窗口内并发问答的会话锁问题），走会话归属锁（`session-registry.db` + `OsMutex`）排查，不要靠按目录杀桥解决。
+
+**42.3 补充（2026-12-25 深夜）：自检卡几分钟 & 测试污染线上日志的三个连环坑**
+- **坑 1：`os.walk` 里写 `continue` 不会阻止递归进入子目录**。`stall_judge.py` 旧版 `for dp, _dn, fns in os.walk(base): if ... in dp: continue` 以为跳过 `.watchdog` 了，其实 `os.walk` 下一轮照样走进 `.watchdog`、`.git`、`node_modules`、`__pycache__` 里把几十万文件 `getmtime` 一遍，在 D 盘每次要跑 **4～6 分钟**；而计划任务 5 分钟拉一次、GUI 自检又调它（超时设 180 秒），全部叠在一起卡死。**正确做法：原地修改目录列表 `dirs[:] = [...]` 剪枝 + 硬时间预算 + 单实例互斥锁（`--dry-run` 绕过锁且零写盘）。**
+- **坑 2：同一脚本散在多目录、部署脚本只管一处，自检去读另一处的旧文件**。`install.ps1` 把 `stall_judge.py` 部署到 `<部署目录>\tools\`，但这台老装机还有 12-15 手工放在 `D:\Tools\orca-env\stall_judge.py` 的慢版；`agent_adder.stall_rows()` 又先去 `orca-env\` 找，导致仓库代码修好了、GUI「自检」还在跑 10 天前的旧文件！**教训：一个可执行运维脚本只能有一个权威来源（仓库），线上散落副本要用 `tools\sync_ops_scripts.py --check` 定期查漂移。**
+- **坑 3：测试 `import doubao_acp` 直接往线上 `bridge.log` 写测试报错**。`doubao_acp.py` 的 `LOG_FILE` 默认指向 `D:\Tools\doubao-agent\bridge.log`，以前跑离线测试时 mock 抛的 `RuntimeError('timeout')` 全写进了真桥日志，随后 `bridge-doctor.ps1` 体检就报「豆包日志有 1 行异常：按停子进程失败 RuntimeError('timeout')」。**修复：测试入口 `run_tests.py` 统一注入临时目录环境变量（`DOUBAO_BRIDGE_LOG`、`DOUBAO_STOP_DIR`、`DOUBAO_SESSION_DB`、`DOUBAO_OFFLINE_TEST=1`），测试落盘与真桥彻底隔离。**
+
 
 **43. 克隆目录缺 `dbmodel.py` → 模型切不动**
 症状：Orca 里换了模型，豆包2 窗口纹丝不动。

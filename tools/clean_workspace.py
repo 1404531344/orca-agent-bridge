@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""clean_workspace.py — 清理编队用到的几个目录：临时脚本归档，备份只留最近两份。
+r"""clean_workspace.py — 清理编队用到的几个目录：临时脚本归档，备份只留最近两份。
 
 用法：
   python tools\\clean_workspace.py           执行
@@ -10,6 +10,8 @@
      一小时前的才动（别的机器人可能正在用刚生成的），先打进一个压缩包
      D:\\Tools\\_archive\\orca-env临时文件_<日期>.zip，确认都在包里了才删原文件；
   2. 下面这些目录里带 .bak 的备份：同一个文件的备份只留最近 2 份，其余删掉。
+  3. 各豆包桥目录里超过 24 小时的孤儿 .stop 文件、以及超过 24 小时且记录 PID 已不在运行的旧 .lock 文件：
+     先打进 D:\Tools\_archive\陈旧停止与锁标记_<日期>.zip 确认进包后再删。
 
 不动的：各目录里正式在用的脚本、日志、工单正文（wo*_body.txt 之类）、
 C:\\Users\\fz\\.orca\\bots 下的机器人目录（Orca 的名单里看不到每个机器人用哪个目录，
@@ -120,10 +122,60 @@ def prune_backups(dry):
     return left
 
 
+def _live_pids():
+    """安全获取当前所有 PID（绝不用 os.kill(pid, 0)——Windows 上 os.kill 会真杀进程）。"""
+    out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True,
+                         encoding="mbcs" if os.name == "nt" else "utf-8", errors="replace", timeout=30).stdout
+    pids = set()
+    for ln in out.splitlines():
+        parts = ln.strip().strip('"').split('","')
+        if len(parts) >= 2 and parts[1].strip().isdigit():
+            pids.add(int(parts[1].strip()))
+    return pids
+
+
+def clean_stale_flags_and_locks(dry):
+    now = time.time()
+    live = _live_pids()
+    stale = []
+    for d in BACKUP_DIRS:
+        for p in glob.glob(os.path.join(d, "*.stop")):
+            if os.path.isfile(p) and now - os.path.getmtime(p) > 86400:
+                stale.append(p)
+        for p in glob.glob(os.path.join(d, "*.lock")):
+            if not os.path.isfile(p) or now - os.path.getmtime(p) <= 86400:
+                continue
+            try:
+                tok = open(p, encoding="utf-8", errors="ignore").read().strip().split()[0]
+                pid = int(tok)
+            except Exception:
+                continue
+            if pid not in live:
+                stale.append(p)
+    if not stale:
+        print("没有超过 24 小时的孤儿 .stop 或死 PID 的 .lock")
+        return []
+    os.makedirs(ARCHIVE_DIR, exist_ok=True)
+    zip_path = os.path.join(ARCHIVE_DIR, "陈旧停止与锁标记_%s.zip" % time.strftime("%Y%m%d"))
+    if dry:
+        print("会归档 %d 个陈旧 .stop/.lock 到 %s" % (len(stale), zip_path))
+        return []
+    with zipfile.ZipFile(zip_path, "a", zipfile.ZIP_DEFLATED) as z:
+        have = set(z.namelist())
+        for idx, p in enumerate(stale):
+            arc = "%d_%s" % (idx, os.path.basename(p))
+            z.write(p, arc)
+    # 上面改了 arc 名避免同名覆盖，逐个对应检查进包数一致
+    left = delete_outside(stale)
+    print("归档陈旧 .stop/.lock %d 个到 %s，删掉 %d 个" % (len(stale), zip_path, len(stale) - len(left)))
+    return left
+
+
 def main(argv):
     dry = "--dry-run" in argv
     bad = archive_tmp(dry)
     bad += prune_backups(dry)
+    bad += clean_stale_flags_and_locks(dry)
     for p in bad[:15]:
         print("没删掉：" + p)
     if len(bad) > 15:

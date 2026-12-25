@@ -98,11 +98,31 @@ def _side_path(base: str, key=None) -> str:
     return "%s-%s%s" % (root, k, ext)
 
 
+def _stop_flag_path(key=None) -> str:
+    d = (os.environ.get("DOUBAO_STOP_DIR") or "").strip() or os.path.dirname(DBASK)
+    k = _safe_key(key)
+    name = ("dbask-%s.stop" % k) if k else "dbask.stop"
+    return os.path.join(d, name)
+
+
 def _write_stop_flag(key=None) -> None:
-    """给这个会话写下停止标记（不带会话键 = 共用方式的那一个）。"""
+    """给这个会话写下停止标记（不带会话键 = 共用方式的那一个）。
+    可用 DOUBAO_STOP_DIR 改目录（离线测试隔离到临时目录）。"""
+    p = _stop_flag_path(key)
     try:
-        with open(_side_path(STOP_FLAG, key), "w", encoding="utf-8") as f:
+        d = os.path.dirname(p)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
             f.write(str(os.getpid()))
+    except Exception:
+        pass
+
+
+def _drop_stop_flag(key=None) -> None:
+    """清掉本会话的停止标记（没人消费的 .stop 不能永远留在盘上）。"""
+    try:
+        os.remove(_stop_flag_path(key))
     except Exception:
         pass
 
@@ -1458,6 +1478,8 @@ def run_dbask_stream(question: str, new_task: bool, want_model=None, want_effort
                     proc.kill()
                 except Exception:
                     pass
+            # 这里停的是正在跑的流式 dbask；标记若没被它消费掉，桥进程自己清走，不留在盘上
+            _drop_stop_flag(win_key)
             return False, "", "cancelled"
         time.sleep(0.2)
     log("dbask exited rc=%s after %.2fs" % (proc.returncode, time.time() - t0))
@@ -1667,28 +1689,39 @@ class AcpServer:
              就把别人正在跑的生成按停了。
         现在一律起独立的 `dbask --stop --win-key <sid>` 子进程：只连这个会话自己的窗口，
         只在本会话窗口显示的就是这条聊天时才点停止（dbask 那边也加了按停守卫）。
+        2026-12-25 补充：
+          - 停止标记仍先写一份给正在轮询的 dbask 消费；`finally` 里清掉未被消费的孤儿标记，
+            避免「只点按钮不读标记」的 `--stop` 子进程路径让 .stop 文件永久留在盘上。
+          - 离线测试（DOUBAO_OFFLINE_TEST=1）只走标记接口，不拉起连真豆包 CDP 的子进程。
         """
-        if win_key:
-            _write_stop_flag(win_key)
-        # chat_id 只能是数字串（豆包会话号）；历史上曾有调用方把 Orca sid 当 chat_id 传进来
-        clean_chat = str(chat_id).strip() if chat_id and str(chat_id).strip().isdigit() else ""
-        py = PYTHON if os.path.exists(PYTHON) else "python"
-        cmd = [py, DBASK, "--stop"]
-        if win_key:
-            cmd += ["--win-key", _safe_key(win_key)]
-        if clean_chat:
-            cmd += ["--chat-id", clean_chat]
         try:
-            r = subprocess.run(cmd, env=_utf8_env(), stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               timeout=15, creationflags=NO_WIN,
-                               text=True, encoding="utf-8", errors="replace")
-            log("已请求豆包子进程按停（win_key=%s, chat=%s）：rc=%s" % (
-                _safe_key(win_key), clean_chat or "?", r.returncode))
-            return r.returncode == 0
-        except Exception as e:
-            log("按停子进程失败：%r" % (e,))
-            return False
+            if win_key:
+                _write_stop_flag(win_key)
+            if os.environ.get("DOUBAO_OFFLINE_TEST") == "1":
+                log("离线测试模式：跳过 dbask --stop 子进程（win_key=%s）" % _safe_key(win_key))
+                return True
+            # chat_id 只能是数字串（豆包会话号）；历史上曾有调用方把 Orca sid 当 chat_id 传进来
+            clean_chat = str(chat_id).strip() if chat_id and str(chat_id).strip().isdigit() else ""
+            py = PYTHON if os.path.exists(PYTHON) else "python"
+            cmd = [py, DBASK, "--stop"]
+            if win_key:
+                cmd += ["--win-key", _safe_key(win_key)]
+            if clean_chat:
+                cmd += ["--chat-id", clean_chat]
+            try:
+                r = subprocess.run(cmd, env=_utf8_env(), stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   timeout=15, creationflags=NO_WIN,
+                                   text=True, encoding="utf-8", errors="replace")
+                log("已请求豆包子进程按停（win_key=%s, chat=%s）：rc=%s" % (
+                    _safe_key(win_key), clean_chat or "?", r.returncode))
+                return r.returncode == 0
+            except Exception as e:
+                log("按停子进程失败：%r" % (e,))
+                return False
+        finally:
+            if win_key:
+                _drop_stop_flag(win_key)
 
     def refresh_async(self, sid):
         """后台读一次豆包真实模型，读到了再推给 Orca。
@@ -1949,10 +1982,8 @@ class AcpServer:
             # 注意：Orca 的 cancel 常常发给一个新拉起的桥进程（那里面还没有这条会话），
             # 所以不能只在 sess 存在时才动手 —— 按停豆包是全局动作，谁收到都该执行。
             log("cancel: %s（本进程%s该会话）" % (sid, "有" if sess else "没有"))
-            # 先把停止标记落下：正在跑的 dbask（可能在别的进程里）看到就会去按停/刷新。
-            # 按会话分开写，只停这一个会话的那一轮。
-            _write_stop_flag(sid)
-            # 再直接连它的窗口点一次（不依赖 dbask 活着）
+            # stop_generation 内部会先写停止标记（按会话分开），再直接连它的窗口点一次（不依赖 dbask 活着），
+            # 这里不重复写第二次，避免 mtime 刷新干扰正在轮询的 dbask 判读。
             # 新拉起的桥进程里没有 sess —— 那就回落到 chat_sessions.json 里钉住的会话，
             # 否则 chat_id=None 会去点「当前显示的对话」，把用户正看的那一轮误停掉。
             cancel_chat = (sess or {}).get("chat_id") or _load_chat_map().get(sid)
@@ -1961,7 +1992,7 @@ class AcpServer:
             self.stop_generation(cancel_chat, win_key=sid)
             # 关键：不能立刻 return —— Orca 发完 cancel 一秒内就关 stdin，桥跟着退出，
             # 而刷新会话要几秒钟才落地。这里守着等 dbask 把停止动作做完（最多 15 秒）。
-            if self.active > 0:
+            if self.active > 0 and os.environ.get("DOUBAO_OFFLINE_TEST") != "1":
                 deadline = time.time() + 15
                 while self.active > 0 and time.time() < deadline:
                     time.sleep(0.25)

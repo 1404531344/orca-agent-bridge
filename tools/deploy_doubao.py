@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""deploy_doubao.py — 豆包桥和取字脚本只改仓库里的这一份，一条命令部署到各个豆包。
+r"""deploy_doubao.py — 豆包桥和取字脚本只改仓库里的这一份，一条命令部署到各个豆包。
 
 为什么要有它：主豆包、分身2、分身3 各有一份 doubao_acp.py 和 dbask.py，三份只差
 一行取字脚本路径和两个端口。以前每改一次都要手工改三遍，12-12 一天就因为
@@ -18,7 +18,9 @@
   4. 部署完对每份桥跑一遍 tools\\test_merge_owner.py（不连应用）；
   5. 列出正在运行的桥进程 —— 它们用的还是启动时的旧代码，要重启才生效。
 
-注意：这个脚本只管豆包。千问桥、WorkBuddy 桥各只有一份，直接改它们自己的文件。
+  6. 同步仓库 tools\approve_watch.py 到 D:\Tools\db\v2\tools\approve_watch.py（手动兜底工具，不会自动拉起运行）。
+
+注意：千问桥、WorkBuddy 桥各只有一份，用 deploy_other_two.py 部署它们（other two 指千问+WorkBuddy，不是豆包分身2/3）。
 """
 import glob
 import os
@@ -214,6 +216,47 @@ def running_bridges(changed):
     return rows
 
 
+
+def deploy_approve_watch(check_only, stamp, failed, changed):
+    r"""把仓库 tools/approve_watch.py 同步到 D:\Tools\db\v2\tools\approve_watch.py（与主豆包部署一致性一起管）。"""
+    want_path = os.path.join(REPO, "tools", "approve_watch.py")
+    dst = os.path.join(os.path.dirname(INSTANCES[0]["dbask"]), "tools", "approve_watch.py")
+    label = "主豆包 tools 的 approve_watch.py"
+    if not os.path.isfile(want_path):
+        return
+    want_b = open(want_path, "rb").read()
+    have_b = open(dst, "rb").read() if os.path.isfile(dst) else None
+    if have_b == want_b:
+        print("一致    " + label)
+        return
+    if check_only:
+        print("不一致  " + label)
+        failed.append(label)
+        return
+    bak = None
+    if have_b is not None:
+        bak = "%s.bak-deploy-%s" % (dst, stamp)
+        shutil.copy2(dst, bak)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(dst, "wb") as fh:
+        fh.write(want_b)
+    try:
+        py_compile.compile(dst, doraise=True)
+    except Exception as e:
+        if bak:
+            shutil.copy2(bak, dst)
+        elif os.path.exists(dst):
+            try:
+                os.remove(dst)
+            except OSError:
+                pass
+        failed.append(label)
+        print("没部署  %s：写进去的文件有语法错误，已回滚（%r）" % (label, e))
+        return
+    changed[dst] = "主豆包"
+    print("已更新  %s（%s）" % (label, ("备份 " + os.path.basename(bak)) if bak else "新文件，无备份"))
+
+
 def main(argv):
     check_only = "--check" in argv
     if "--list" in argv:
@@ -236,8 +279,10 @@ def main(argv):
         want = render(inst)
         for kind in ("bridge", "dbask", "common"):
             if kind == "common":
-                inst = dict(inst, common=os.path.join(os.path.dirname(inst["bridge"]), "bridge_common.py"))
-            path = inst[kind]
+                inst_paths = dict(inst, common=os.path.join(os.path.dirname(inst["bridge"]), "bridge_common.py"))
+            else:
+                inst_paths = inst
+            path = inst_paths[kind]
             have = _read(path) if os.path.exists(path) else None
             label = "%s 的 %s" % (inst["name"], os.path.basename(path))
             if have is not None and have == want[kind].encode("utf-8"):
@@ -270,6 +315,7 @@ def main(argv):
             print("已更新  %s（%s）" % (label, ("备份 " + os.path.basename(bak)) if bak else "新文件，无备份"))
         deploy_pkg(inst, check_only, stamp, failed, changed)
         deploy_sreg(inst, check_only, stamp, failed, changed)
+    deploy_approve_watch(check_only, stamp, failed, changed)
     if check_only:
         print("\n" + ("有 %d 处和仓库源码不一致" % len(failed) if failed else "各处都和仓库源码一致"))
         return 1 if failed else 0

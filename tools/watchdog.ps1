@@ -543,14 +543,32 @@ if ($orca) {
                     }
                 }
             } catch { }
-            # 12-25 #1241：执行位直接 orca reply/handoff 不写 sent-by-bot.jsonl，旧逻辑会误报“派单没落地”。
-            # 收件箱里已有该单【回执】handoff（agent_state.py 落 inbox_receipts.json）或工作树已有提交/改动 → 已落地。
-            $receiptNums = @{}
+            # 12-25 梳理修正 #1241 的过度放宽：
+            #   1) 去掉 worktree「有未提交文件/HEAD!=基线」就算落地的判断——worktree 建好后本来就有未跟踪临时文件，
+            #      而且退回重交时旧提交还在，结果几乎把所有已派单永远标成「已落地」，让派单失灵的告警和直呼完全哑火。
+            #   2) 回执只认「队列文件更新之后第一次看到的回执」（inbox_receipts.json 的 items.first_seen，
+            #      由 agent_state.py 记录首次见到该回执 id 的时间），旧轮回执不再替退回重交的新一轮背书。
+            $receiptFresh = @{}
+            $qMtimeEpoch = [double]0
+            try {
+                if ($queueFile -and (Test-Path -LiteralPath $queueFile)) {
+                    $qMtimeEpoch = [double]([DateTimeOffset](Get-Item -LiteralPath $queueFile).LastWriteTime).ToUnixTimeSeconds()
+                }
+            } catch { }
             try {
                 $rcP = 'D:\Tools\orca-env\inbox_receipts.json'
                 if (Test-Path -LiteralPath $rcP) {
                     $rc = Get-Content -LiteralPath $rcP -Raw -Encoding UTF8 | ConvertFrom-Json
-                    foreach ($rn in @($rc.nums)) { if ($rn) { $receiptNums[[string]$rn] = $true } }
+                    if ($rc -and ($rc.PSObject.Properties.Name -contains 'items')) {
+                        foreach ($it in @($rc.items)) {
+                            $inum = [string]$it.num
+                            $ifs = 0.0
+                            try { $ifs = [double]$it.first_seen } catch { $ifs = 0.0 }
+                            if ($inum -and $ifs -ge ($qMtimeEpoch - 5)) { $receiptFresh[$inum] = $true }
+                        }
+                    } elseif ($rc -and ($rc.PSObject.Properties.Name -contains 'nums')) {
+                        foreach ($rn in @($rc.nums)) { if ($rn) { $receiptFresh[[string]$rn] = $true } }
+                    }
                 }
             } catch { }
             $landed = @{}
@@ -560,15 +578,7 @@ if ($orca) {
                     foreach ($cell in $dr.cells) { if ($cell -match '^(豆包分身2|豆包分身|豆包test|千问|workBuddy|监工)$') { $ownTxt = $cell; break } }
                 }
                 if (-not $ownTxt) { continue }
-                if ($receiptNums.ContainsKey([string]$dr.num)) { $landed[$dr.num] = $ownTxt; continue }
-                $wtDir = Join-Path 'D:\WorkBuddy' ('wt-' + [string]$dr.num)
-                if (Test-Path -LiteralPath $wtDir) {
-                    $baseSha = ''
-                    if ([string]$dr.status -match '基线\s+main\s+([0-9a-fA-F]{7,40})') { $baseSha = $Matches[1] }
-                    $headSha = [string](& git -C $wtDir rev-parse HEAD 2>$null | Select-Object -First 1)
-                    $wtDirty = @(& git -C $wtDir status --porcelain 2>$null)
-                    if (($baseSha -and $headSha -and -not $headSha.StartsWith($baseSha)) -or $wtDirty.Count -gt 0) { $landed[$dr.num] = $ownTxt; continue }
-                }
+                if ($receiptFresh.ContainsKey([string]$dr.num)) { $landed[$dr.num] = $ownTxt; continue }
                 foreach ($t in $ownerPat2.Keys) {
                     if ($ownTxt -notmatch $ownerPat2[$t]) { continue }
                     $og = @($all | Where-Object { $_.title -eq $t })

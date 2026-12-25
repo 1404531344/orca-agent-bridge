@@ -12,10 +12,44 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+import time
 
-OUT = r"D:\Tools\orca-env\agent_state.json"
-RAW = r"D:\Tools\orca-env\agent_list.raw.txt"
-RECEIPTS = r"D:\Tools\orca-env\inbox_receipts.json"
+OUT = os.environ.get("AGENT_STATE_OUT") or r"D:\Tools\orca-env\agent_state.json"
+RAW = os.environ.get("AGENT_STATE_RAW") or r"D:\Tools\orca-env\agent_list.raw.txt"
+RECEIPTS = os.environ.get("INBOX_RECEIPTS_FILE") or r"D:\Tools\orca-env\inbox_receipts.json"
+RECEIPTS_STATE = os.environ.get("INBOX_RECEIPTS_STATE") or os.path.join(
+    os.path.dirname(os.path.abspath(RECEIPTS)), "inbox_receipts_state.json")
+
+
+def _atomic_write_text(path, text):
+    """先写同目录临时文件再 os.replace 原子替换，避免看门狗并发读到半截 JSON 后当空表误报。"""
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".as_tmp_", suffix=".tmp", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        last_err = None
+        for _ in range(5):
+            try:
+                os.replace(tmp, path)
+                tmp = None
+                return
+            except OSError as exc:  # Windows 并发读取瞬时占用时重试几次
+                last_err = exc
+                time.sleep(0.1)
+        raise last_err
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def _atomic_write_json(path, obj, ensure_ascii=True, indent=1):
+    _atomic_write_text(path, json.dumps(obj, ensure_ascii=ensure_ascii, indent=indent))
 
 
 def find_orca():
@@ -52,16 +86,26 @@ def paused_bots(exe):
     return bots, [b for b in bots if b.get("paused")]
 
 
-def receipt_nums(exe):
+def receipt_payload(exe):
     """收件箱里的 handoff 回执编号（【回执】#1234 …）。
 
-    看门狗靠 sent-by-bot.jsonl 判断“已派单已落地”，但执行位直接
-    `orca orchestration reply/handoff` 发回执时不会写那个文件（12-25 #1241
-    就因此被误报“派单没落地”）。收件箱本身才是最权威的回执来源。
-    """
+    返回 {"nums": [...], "items": [{"num", "id", "from", "first_seen"}]}：
+      - nums 保留给旧读者；
+      - items.first_seen 是「本机第一次看见这条回执 id 的 Unix 秒」，持久化在 inbox_receipts_state.json
+        里，同一条回执多次扫描不会刷新时间。看门狗据此只把「队列更新之后才首次出现的回执」算作落地，
+        避免退回重交同一 #N 时被旧回执永久背书而不再告警。"""
     doc = _call(exe, ["orchestration", "inbox", "--limit", "50", "--json"]) or {}
     msgs = ((doc.get("result") or {}).get("messages") or [])
-    nums = []
+    prev = {}
+    try:
+        with open(RECEIPTS_STATE, encoding="utf-8") as fh:
+            prev = (json.load(fh) or {}).get("seen") or {}
+        if not isinstance(prev, dict):
+            prev = {}
+    except Exception:
+        prev = {}
+    now_ts = int(time.time())
+    nums, items, new_seen = [], [], {}
     for m in msgs:
         if not isinstance(m, dict):
             continue
@@ -69,15 +113,27 @@ def receipt_nums(exe):
         if m.get("type") != "handoff" or "回执" not in sub:
             continue
         k = re.search(r"#(\d+)", sub)
-        if k and k.group(1) not in nums:
-            nums.append(k.group(1))
-    return nums
+        if not k:
+            continue
+        num = k.group(1)
+        mid = str(m.get("id") or ("%s:%s" % (num, sub[:60])))
+        first_seen = int(prev.get(mid) or now_ts)
+        new_seen[mid] = first_seen
+        items.append({"num": num, "id": mid, "from": str(m.get("from") or ""), "first_seen": first_seen})
+        if num not in nums:
+            nums.append(num)
+    _atomic_write_json(RECEIPTS_STATE, {"seen": new_seen}, ensure_ascii=True, indent=0)
+    return {"nums": nums, "items": items}
+
+
+def receipt_nums(exe):
+    """兼容旧调用：只返回编号列表。"""
+    return receipt_payload(exe)["nums"]
 
 
 def write_receipts(exe):
     try:
-        with open(RECEIPTS, "w", encoding="utf-8") as fh:
-            json.dump({"nums": receipt_nums(exe)}, fh, ensure_ascii=True, indent=1)
+        _atomic_write_json(RECEIPTS, receipt_payload(exe), ensure_ascii=True, indent=1)
     except Exception as exc:  # noqa: BLE001
         print("receipts write failed: %s" % exc)
 
@@ -93,8 +149,7 @@ def main():
         return 2
 
     try:
-        with open(RAW, "w", encoding="utf-8") as fh:
-            fh.write(raw)
+        _atomic_write_text(RAW, raw)
     except Exception:
         pass
 
@@ -135,8 +190,7 @@ def main():
             "paused": bool(a.get("title") in paused_names or ag in agent_paused),
         })
 
-    with open(OUT, "w", encoding="utf-8") as fh:
-        json.dump(keep, fh, ensure_ascii=False, indent=1)
+    _atomic_write_json(OUT, keep, ensure_ascii=False, indent=1)
     write_receipts(exe)
     print("ok agents=%d paused_bots=%d" % (len(keep), len(paused)))
     return 0

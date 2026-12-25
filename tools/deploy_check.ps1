@@ -65,7 +65,7 @@ $bd = Join-Path $tools 'bridge_doctor.ps1'
 if (Test-Path $bd) {
     $out = (& powershell -ExecutionPolicy Bypass -File $bd 2>&1) -join ' '
     $out
-    if ($out -match '重复：') { "WARN 发现重复桥，按提示加 -Fix 清理" }
+    if ($out -match 'DUPLICATE_BRIDGES=(\d+)') { if ([int]$Matches[1] -gt 0) { "WARN 发现 " + $Matches[1] + " 个孤儿桥/同父重复桥，按提示加 -Fix 清理" } else { "OK 没有孤儿桥或同父重复桥" } }
 } else {
     "WARN 找不到 $bd（没装 Orca 桥可忽略）"
 }

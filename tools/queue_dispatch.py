@@ -1,4 +1,4 @@
-"""queue_dispatch.py —— 底层派活器（不需要任何大模型）
+r"""queue_dispatch.py —— 底层派活器（不需要任何大模型）
 
 每 2 分钟由计划任务静默调用：
   1. 读待派队列里的「待领」行
@@ -31,13 +31,43 @@ NO_WIN_SI.wShowWindow = 0          # SW_HIDE
 HERE = os.path.dirname(os.path.abspath(__file__))
 QUEUE = os.environ.get("QUEUE_FILE", r"D:\WorkBuddy\2026-12-04-03-20-16\reports\待派队列.md")
 ORCA = os.environ.get("ORCA_CLI") or os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs", "orca", "resources", "bin", "orca.exe")
-SEND = os.path.join(HERE, "orca_send.py")
-if not os.path.isfile(SEND):
-    # 安装脚本把发消息工具放在 orca-env 目录、本脚本放在 tools 目录：去隔壁目录找，对照表脚本也在那里
-    _env_dir = os.path.normpath(os.path.join(HERE, "..", "orca-env"))
-    SEND = os.path.join(_env_dir, "orca_send.py")
-    sys.path.insert(0, _env_dir)
-LOG = os.path.join(HERE, "dispatch.log")
+
+
+def _find_env_dir() -> str:
+    r"""找放 orca_send.py / orca_senders.py / agent_state.json 的目录：
+    本目录 → ORCA_ENV_DIR 环境变量 → 仓库兄弟目录 ../orca-env → 本机标准 D:\Tools\orca-env。"""
+    for cand in (
+        HERE,
+        os.environ.get("ORCA_ENV_DIR") or "",
+        os.path.normpath(os.path.join(HERE, "..", "orca-env")),
+        r"D:\Tools\orca-env",
+    ):
+        if cand and os.path.isfile(os.path.join(cand, "orca_send.py")):
+            return os.path.normpath(cand)
+    return HERE
+
+
+ENV_DIR = _find_env_dir()
+if ENV_DIR not in sys.path:
+    sys.path.insert(0, ENV_DIR)
+SEND = os.path.join(ENV_DIR, "orca_send.py")
+# 日志统一落 orca-env\dispatch.log（看门狗只读这一处；跑仓库 tools 副本时不往仓库塞 dispatch.log）
+LOG = os.environ.get("QUEUE_DISPATCH_LOG") or (
+    os.path.join(r"D:\Tools\orca-env", "dispatch.log") if os.path.isdir(r"D:\Tools\orca-env")
+    else os.path.join(HERE, "dispatch.log")
+)
+
+
+def _agent_state_path() -> str:
+    for cand in (
+        os.environ.get("AGENT_STATE_FILE") or "",
+        os.path.join(HERE, "agent_state.json"),
+        os.path.join(ENV_DIR, "agent_state.json"),
+        r"D:\Tools\orca-env\agent_state.json",
+    ):
+        if cand and os.path.isfile(cand):
+            return cand
+    return os.environ.get("AGENT_STATE_FILE") or os.path.join(ENV_DIR, "agent_state.json")
 # 12-11 晚：Orca 重启后同一份 doubao_acp.py 常驻两个进程，orca_send 按「最新进程」挑桥会挑错，
 # 挑中的那支身份与目标 chat 同会话，Orca 回「You are already in that chat」，于是三支桥全判不通、
 # 日志里只留一行空的失败。改成固定用大脑自己的会话 id 精确挑桥。
@@ -140,26 +170,48 @@ def _send(target, task, body, bridge):
 
 
 def chat_send(target, text):
-    """12-12：三支桥全不在（Orca 重启后桥进程 0 个）时的后备——直接 orca agent send 发到目标 chat。
-    返回 (mid, out)；mid 形如 chat:<requestId>。桥在的时候仍然优先走桥（handoff 语义更全）。"""
+    """桥不在时的后备——直接 orca agent send 发到目标 chat。返回 (mid, out)；mid 形如 chat:<requestId>。
+    解析顺序（合并线上 12-13 #248-A 修复并加暂停保护）：
+      workspace 精确 → title 精确 → 模糊匹配（排除自己、排除已暂停）；
+      永不发给大脑自己的会话（修复 #248-A 派「豆包-手」错发回 title=豆包 的大脑自己）。"""
     try:
-        with open(os.path.join(HERE, "agent_state.json"), encoding="utf-8") as fh:
+        with open(_agent_state_path(), encoding="utf-8") as fh:
             rows = json.load(fh)
+        if isinstance(rows, dict):
+            rows = rows.get("agents") or rows.get("items") or []
+        rows = [r for r in rows if isinstance(r, dict)]
     except Exception as exc:
         return "", "读 agent_state.json 失败：%r" % (exc,)
+    self_sid = SENDER.split(":", 1)[1] if ":" in SENDER else SENDER
     sid = ""
+    matched = None
     for r in rows:
-        if (r.get("title") or "") == target:
+        if (r.get("workspace") or "") == target:
             sid = r.get("orcaSessionId") or ""
+            matched = r
             break
     if not sid:
         for r in rows:
-            t = r.get("title") or ""
-            if t and (t in target or target in t):
+            if (r.get("title") or "") == target:
                 sid = r.get("orcaSessionId") or ""
+                matched = r
                 break
     if not sid:
+        for r in rows:
+            t = r.get("title") or ""
+            w = r.get("workspace") or ""
+            cand = (t and (t in target or target in t)) or (w and (w in target or target in w))
+            rsid = r.get("orcaSessionId") or ""
+            if cand and rsid != self_sid and not r.get("paused"):
+                sid = rsid
+                matched = r
+                break
+    if sid and sid == self_sid:
+        return "", "「%s」解析到大脑自己的会话，拒发" % target
+    if not sid:
         return "", "agent_state.json 里没有「%s」的会话 id" % target
+    if matched is not None and matched.get("paused"):
+        return "", "目标「%s」在 Orca 里已暂停，拒发" % target
     try:
         # 直发进对方对话的消息没有邮件头：先记一笔是谁发的，对方的桥据此显示「来自谁」
         try:

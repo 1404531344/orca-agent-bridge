@@ -62,6 +62,8 @@ Orca  ──▶  桥  ──▶  桌面窗口（填字 → 发送 → 等答完 
 | WorkBuddy | 装好后登录一次 | 5.12.3 | [官网](https://www.workbuddy.cn) |
 | 千问办公 | 装好后登录一次 | 2.4.4 | [官网下载](https://qwenwork.cn/download) |
 
+> **系统支持范围（Windows-only）**：目前仅支持 **Windows 10 / 11（64 位）**。桥依赖 Win32 互斥体、HWND 窗口管理、CDP 原生窗口接口（`window.neotix`）、Windows 计划任务（`schtasks`）和 PowerShell，**暂不支持 macOS / Linux**（GitHub Issues #1 / #3 询问 Mac / CLI，在此统一说明）。
+
 装 Python 时有两点要注意：
 
 - 安装第一步建议勾选 **`Add python.exe to PATH`**（没勾也可以，安装脚本会在常见位置自己找）。
@@ -88,13 +90,13 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 
 ## 装完先点一下「自检」
 
-打开桌面上的「**orca智能体增加**」，点「**自检**」。半分钟内它会检查五件事：
+打开桌面上的「**orca智能体增加**」，点「**自检**」。它会检查五类事（没打开的应用要等端口超时，实测全程约 20～40 秒；**全部只读**，不会结束进程或改文件）：
 
 | 它查什么 | 查出来是什么问题 |
 |---|---|
 | 定时任务起没起 | 没起：服务端挂了没人拉、队列里的活没人派、新 bot 没人设 |
-| 有没有多余的桥 | 每条线正常有 2 个桥（机器人自己的对话、群对话各一个）。多出来：多半是 Orca 重启前留下的旧进程，会抢窗口，消息发出去一直不回 |
-| 有没有活堆着没人管 | 有：队列里写着「待领」，但一直没人动 |
+| 有没有多余的桥 | **不同机器人、不同会话各带一个桥进程是正常的**（同一个主豆包目录下同时跑 3～5 个桥完全正常）。只报两类真异常：① **孤儿桥**（启动它的父进程已退出）；② **同一父进程下挂了重复的同一桥脚本**。不再按「一个目录超过 2 个」报警，不会误导你去误杀其他机器人的桥 |
+| 有没有活堆着没人管 | 有：队列里写着「待领」且项目已静默超时（借用 `stall_judge.py --dry-run`，带 4 秒遍历预算上限，通常 8 秒内出结果） |
 | 豆包、WorkBuddy、千问办公能不能连上 | 连不上：那个应用没打开或没登录，用它的机器人不会回话 |
 | 豆包分身（有几个就查几个） | 文件不全：找不到这个分身自己的桥。已加入 Orca 但窗口没打开：要用它时双击桌面上它的快捷方式 |
 
@@ -102,7 +104,10 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 - 有**红色**的行才需要处理，每一行后面都写了怎么办。
 - **橙色**的行是提醒，暂时不影响使用。
 
-> 桌面上还有一个「自检.cmd」，查的是同样五件事。它比工具里的「自检」多一步：会把几个计划任务按脚本实际所在的位置重新登记一遍。两个入口都不会结束进程，也不会替你清理东西。
+> **三个自检/清理入口的区别（2026-12-25 深夜核正，旧文把区别写反了）**：
+> - **桌面工具「自检」**：跑上面五类检查（含定时任务、多余桥、活堆积）。命令行等价物：`python <部署目录>\orca\agent_adder.py --health --ops`（不带 `--ops` 则只查应用连通与豆包分身）。
+> - **桌面「自检.cmd」**：跑 `tools\deploy_check.ps1 -DeployRoot D:\Tools -SkipTasks`，依次执行：判据引擎 dry-run（`stall_judge.py`）、重复桥检查（按 ASCII 标记行 `DUPLICATE_BRIDGES=` 判定，不受中文控制台编码影响）、豆包/千问/WorkBuddy 连通体检。**它不会重新登记计划任务，也不会结束进程。**
+> - **需要重登记计划任务时**：运行 `powershell -ExecutionPolicy Bypass -File tools\deploy_check.ps1 -DeployRoot D:\Tools`（**去掉 `-SkipTasks`**，第 1 步会调 `install_tasks.ps1` 按脚本当前实际位置重新登记计划任务）。查 `orca-env\` 等历史散装脚本副本是否与仓库一致，用 `python tools\sync_ops_scripts.py --check`。
 
 ## 出问题先看这里
 
@@ -110,7 +115,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 |---|---|---|
 | 智能体下拉框里没有这三个应用 | 还没加入，或 Orca 刚升级过 | 打开「orca智能体增加」，给「还没加入」的点「加入」；刚升级过就先重跑一次 `install.cmd` |
 | Orca 一直转，应用那边没回话 | 桥判断错了（应用其实早答完或在跑命令） | 点「自检」；重启桥试一次 |
-| 消息发出去了，但一直没回 | 同一条线的桥超过了 2 个（Orca 重启前留下的旧进程没退出）。每条线有 2 个桥是正常的，不是这个问题 | 先点「自检」，看「多余的桥」那一行；确实多了再运行 `tools\bridge_doctor.ps1`，看清报告后加 `-Fix`（每条线保留最新的 2 个；机器人在两个以上的群里时不要用） |
+| 消息发出去了，但一直没回 | 某个桥变成孤儿（父进程退出），或同一父进程下重复挂了多个同一桥进程 | 先点「自检」看「多余的桥」一行；再运行 `powershell -ExecutionPolicy Bypass -File tools\bridge_doctor.ps1` 看只读报告，确认后加 `-Fix`（只清孤儿桥和同父重复桥、每组保留最新 1 个，**绝不按「目录超过 2 个」误杀其他机器人**）。注意：连字符版 `bridge-doctor.ps1` 是只读体检工具，不清进程 |
 | 一次操作做坏了，想退回去 | — | 「orca智能体增加」→「复原…」，每次加入、卸载之前都会自动留一份备份 |
 | 游戏服务端连不上 | 旧进程还占着端口，或服务端没起 | `tools\restart_server.ps1` |
 | 界面按钮点不开 | 点到的坐标不在格子上 | 见 [`docs/多开与多会话.md`](docs/多开与多会话.md) 里的坐标口径 |
@@ -162,12 +167,50 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 | 多会话和应用分身的区别 | [多开与多会话.md](docs/多开与多会话.md) |
 | 想再接一个别的应用 | [接入新应用指南.md](docs/接入新应用指南.md) |
 
+## 自检、部署与运维工具说明（2026-12-25 深夜整理，现行口径）
+
+下面这张表是仓库工具脚本的最新权威说明。**历史更新记录里与本表冲突的旧口径一律以本表为准**（尤其是「默认云电脑/本地只能 1 会话」「按目录超过 2 个判多余桥」「弹窗 6 级连点含 Ctrl+Enter」「`approve_watch.py` 常驻保活」「worktree 脏算已落地」这五条已废止口径）。
+
+| 工具 / 文件 | 职责与现行口径 | 常用命令 |
+|---|---|---|
+| `tools/deploy_doubao.py` | 同步豆包三桥源码：主豆包（`D:\Tools\doubao-agent`、`D:\Tools\db\v2`）、分身2（`豆包分身2`）、分身3（`豆包分身3`）。同步 `doubao_acp.py`、`dbask.py` 等桥文件，并统一同步 `tools/approve_watch.py` → `D:\Tools\db\v2\tools\approve_watch.py`。自动替换路径/端口标记、每处保留最近 2 份备份、`py_compile` 校验。**不重启在跑的桥进程**（`dbask` 下一轮子进程自动加载新代码，`doubao_acp` 新拉起的桥生效） | `python tools\deploy_doubao.py`（部署）<br>`python tools\deploy_doubao.py --check`（只读一致性检查） |
+| `tools/deploy_other_two.py` | 部署或只读核对**千问办公（qwenwork）和 WorkBuddy** 两座桥（名字里的 other two 指这两个应用，不是豆包分身2/3）。已修旧版「传 `--check` 也直接写文件」「模块 import 就裸跑」问题：模块导入零副作用，`--check` 严格只读且有漂移退出码 1；某应用主桥 `qw_acp.py`/`wb_acp.py` 不存在（未安装）时整组跳过不建目录；正式部署保留 CRLF、内存 `compile` 校验不产 `__pycache__`、`.bak-deploy-*` 每文件保留最近 2 份并原子写。仓库路径默认取脚本所在仓库（不再写死 `D:\Repos`） | `python tools\deploy_other_two.py`（部署）<br>`python tools\deploy_other_two.py --check`（只读检查） |
+| `tools/bridge_doctor.ps1`（**下划线**） | **多余桥检查/清理**。按「父进程 PID 分组 + 父进程是否存活」判断：只找 ① 孤儿桥（父进程已退出）② 同一父进程下同一 `*_acp.py` 超过 1 个。输出机器可读标记行 `DUPLICATE_BRIDGES=<N>`（供 `deploy_check.ps1` 解析，避开中文编码问题）。不带参数只打印报告；`-Fix` 只清理这两类，每组保留最新 1 个。Windows PowerShell 5.1 与 PowerShell 7 均通过语法检查 | `powershell -ExecutionPolicy Bypass -File tools\bridge_doctor.ps1`（只读）<br>加 `-Fix` 清理，`-MaxPerParent 1` 可调每组上限 |
+| `tools/bridge-doctor.ps1`（**连字符**） | **纯只读体检，绝不杀进程**。与下划线版同名不同职：按桥脚本路径和目录列出所有桥 PID、CDP 端口连通、`bridge_windows` 登记数、`native=True` 原生窗口数、残留 `.stop` 标记数、最近日志异常行。千问办公和 WorkBuddy 仍显示 `bot_inited.json` 状态（**豆包已废弃 `bot_inited`**，改用 `session-registry.db` + `bridge_windows/*.json` + `OsMutex`） | `powershell -ExecutionPolicy Bypass -File tools\bridge-doctor.ps1` |
+| `tools/stall_judge.py` | 停摆判据引擎（计划任务 `Cave2-StallJudge` 每 5 分钟跑）。`project_silent_min()`：先非递归扫 `reports\` 顶层文件（防冷缓存抖动），再原地剪枝（跳过 `.git`、`.watchdog`、`__pycache__`、`node_modules` 等）遍历 `reports` 和 `cave2`，带 **4 秒硬时间预算 + 1500 目录上限**（旧版无剪枝要跑 4～6 分钟，导致自检卡死、5 分钟周期任务叠罗汉）。正式运行用 Win32 命名互斥体 `Local\OrcaBridgeStallJudgeOnce` 单实例防重叠（重叠时打印 `SKIP` 退出）；`--dry-run` **绕过互斥锁且零写盘**（不建目录、不写 state/alerts、不发通知）。子进程卡顿按桥精确匹配：`doubao`→`dbask.py`、`qwen`→`qwask.py`、`wb`→`wbask.py`（不再跨桥混报） | `python tools\stall_judge.py --root D:\WorkBuddy\2026-12-04-03-20-16 --dry-run` |
+| `tools/sync_ops_scripts.py`（**新增**） | **仓库与线上散装副本一致性同步器**。历史原因导致同一脚本有多份拷贝（官方 `<部署目录>\tools\`、历史手工 `<部署目录>\orca-env\`、桌面工具 `<部署目录>\orca\agent_adder.py`）。曾出现 `orca-env\stall_judge.py` 停留在 12-15 慢版导致 GUI 自检卡 3 分钟。本脚本**只就地更新已存在的文件**，不新建平行目录制造新副本；覆盖前备份到 `D:\Backups\doubao-bridge\ops-sync-*`；`.py` 保留目标原 CRLF/LF 与 BOM 风格（先归一 LF 再转换，防 `\r\r\n`）；绝不碰任何 `.json` 数据、`senders.json`、`session-registry.db`、`bridge_windows` | `python tools\sync_ops_scripts.py`（同步）<br>`python tools\sync_ops_scripts.py --check`（只读校验，有漂移退出码 1） |
+| `orca/agent_adder.py`（桌面「orca智能体增加」） | `dup_bridge_rows()` 与 `bridge_doctor.ps1` 完全同口径（按 `ppid`+脚本名分组、`psutil.pids()` 判孤儿），不同机器人各带一个桥显示 `ok`。`stall_rows()` 查找顺序：`STALL_JUDGE` 环境变量 → `<部署目录>\tools\stall_judge.py` → `<部署目录>\orca-env\stall_judge.py`（备用），超时 35 秒，正则去掉 `MM-DD HH:MM:SS` 前缀（旧版硬切 `ln[20:]` 会切掉「队列」二字）。`task_rows()` 只按 5 个名单逐个精确查（不再全量导出全系统任务），主人有意停用的 `Disabled` 任务跳过。`_run_hidden()` 超时用 `taskkill /T /F` 杀整棵子进程树（不再留孤儿孙进程）。修改后由 `sync_ops_scripts.py` 同步到 `D:\Tools\orca\agent_adder.py` | `python D:\Tools\orca\agent_adder.py --health --ops` |
+| `tools/agent_state.py` + `tools/watchdog.ps1` | `agent_state.py` 写 `agent_state.json`、`inbox_receipts.json`、原始快照全部**同目录临时文件 + `os.replace` 原子写**（防并发读到半截 JSON 误报）。`inbox_receipts.json` 含 `nums` 和 `items`（每项 `{num, id, from, first_seen}`）：`first_seen` 是本机首次见到该消息 `id` 的时间，持久化在 `inbox_receipts_state.json`（因为 `orca orchestration inbox --json` 消息对象本身不带时间戳字段）。**退回重交同一个单号不会被旧回执永久背书**。`watchdog.ps1` 只认 `first_seen >= 队列文件 mtime - 5` 的新鲜回执（无 `items` 字段时才回退旧 `nums`），**已彻底删除按 worktree 未跟踪临时文件（`wtDirty`）判「已落地」的逻辑**（临时文件会让大量派单永远被当成已落地而不再提醒）。计划任务直接从仓库调用 `watchdog.ps1` | `python tools\agent_state.py`<br>`powershell -ExecutionPolicy Bypass -File tools\watchdog.ps1 -DryRun` |
+| `tools/queue_dispatch.py` | 合并了线上 `#248-A` 防错发补丁和仓库回退查找的完整版：目标匹配顺序 workspace 精确 → title 精确 → 模糊排除自己 → **拒绝发给大脑自己（`self_sid`）** → **目标已暂停（paused）拒发**。自动寻找 `orca-env` 目录和 `orca_send.py`（仓库运行时也能回退找到线上 `orca_send.py`），`agent_state.json` 路径可用 `AGENT_STATE_FILE` 覆盖，日志默认写 `D:\Tools\orca-env\dispatch.log`（可用 `QUEUE_DISPATCH_LOG` 覆盖） | `python tools\queue_dispatch.py`（手工派单；本机 `Cave2-QueueDispatch` 计划任务当前为主人有意 Disabled 状态，自检不会因此报异常） |
+| `tools/approve_watch.py` | **可选的外部手动兜底工具：默认不常驻、不自动启动、不由 `jail2_watch.ps1` 保活**（废止 12-24/12-25 日间「已后台启动」「jail2_watch 保活」「每 0.8 秒狂点」旧口径）。只扫豆包对话页里的 `[role="dialog"]/[role="alertdialog"]` 模态确认框；**绝不发 `Ctrl+Enter` 键盘事件、绝不调 `focus()` 抢焦点、绝不点非模态底部按钮**；同一弹窗签名退避 2s → 5s → 15s；端口默认 `9222,9228,9229`（环境变量 `DOUBAO_APPROVE_PORTS` 可改）；日志超 200KB 自动截断保留 500 行 | 手动跑一次：`python D:\Tools\db\v2\tools\approve_watch.py --once`<br>手动前台运行（不加 `--once` 才循环，Ctrl+C 停）。由 `deploy_doubao.py` 统一部署到 `D:\Tools\db\v2\tools\` |
+| `doubao/dbask.py` 的 `approve_cloud_confirm` | **现行弹窗安全口径**（取代旧「6 级连点含 Ctrl+Enter」记录）：优先点可见模态 dialog 内的「本次对话允许」/「允许一次」；无模态 dialog 时只匹配明确的权限确认容器，不再拿页面底部任意按钮兜底乱点。点击分级：JS 直接点按钮 → 合成 pointer/mouse 事件 → 模态顽固时才 CDP 坐标点击（第 4 步才允许坐标点击）。**全面移除 `Ctrl+Enter` 键盘兜底与 `.focus()`**（旧版点不掉时每 1～2 秒发 `Ctrl+Enter` 会把聊天输入框草稿误发出去）。按弹窗签名 `sig` 做真实退避冷却（`self._approve_next_ts`，冷却期内零 CDP 查询，最小间隔 0.5s），每次尝试后 `sleep(0.15～0.25)` 重新查 DOM 比对 `sig` 真消失才返回 `"clicked"`。本地模式遇「请稍后再试」用短退避 `LOCAL_BUSY_BACKOFF=(2,)` 只重试 1 次（不再白等 50 秒误报本地被占），云模式保留 `BUSY_BACKOFF=(5,15,30)`。`DOUBAO_LOCAL_SERIAL=1` 在未显式设 `DOUBAO_EXEC_MODE`（默认 `local`）时也能生效 | 环境变量：`DOUBAO_EXEC_MODE`（默认 `local`）、`DOUBAO_LOCAL_SERIAL=1`（可选强制本地串行调试）、`DOUBAO_STOP_DIR`（自定义 `.stop` 标记目录） |
+| `.stop` 停止标记闭环（`doubao_acp.py`） | 支持 `DOUBAO_STOP_DIR` 指定标记目录；`session/cancel` 与 `stop_generation` 在完成/异常时都在 `finally` 里清掉自己写的 `.stop` 标记（此前 `cancel`/`stop_generation` 路径写的标记没有活跃轮询去消费，源码目录攒了 51 个孤儿 `.stop`）。离线测试环境 `DOUBAO_OFFLINE_TEST=1` 时不拉起真 `dbask --stop` 子进程、不等 15 秒锁 | 由桥内部自动调用；离线测试自动隔离 |
+| `tools/clean_workspace.py` | 清理工作区与陈旧标记：除原有清理项外，新增把备份/部署目录下 **超过 24h 的 `.stop`** 和 **超过 24h 且首 token PID 已死的 `.lock`** 先打包进 `D:\Tools\_archive\陈旧停止与锁标记_<日期>.zip` 再清走（先留档不硬删；Windows 判进程存活用 `tasklist` PID 集合，不用 `os.kill(pid, 0)` 防误杀进程） | `python tools\clean_workspace.py --dry-run`（预览） |
+| `tools/backup_doubao.py` | 豆包桥源码与配置整份快照、列快照、一键回退 | `python tools\backup_doubao.py backup` / `list` / `restore <目录>` |
+| `tools/run_tests.py` | 全量离线测试（**28 项**，与 CI `.github/workflows/tests.yml` 同源）。统一用 `TemporaryDirectory` 注入 `DOUBAO_OFFLINE_TEST=1`、`DOUBAO_STOP_DIR`、`DOUBAO_SESSION_DB`、`DOUBAO_BRIDGE_LOG` 等隔离环境变量：**测试不再往源码目录写 `.stop` 或 `session-registry.db`，也不再往线上 `D:\Tools\doubao-agent\bridge.log` 写模拟报错**（此前每次跑测试都把测试里的 `RuntimeError('timeout')` 写进线上 `bridge.log`，害自检报「日志有异常」，已根治） | `python tools\run_tests.py`<br>`python tools\run_tests.py -k audit-fixes`（单跑某一项） |
+| `doubao/exp_doubao_two_windows.py` | 早期双窗口实验脚本（**会消耗模型额度并留下测试对话记录**），仅历史研究用，日常部署、自检都不要跑 | （日常不要运行） |
+| `.gitignore` | 新增忽略 `dist/`、`build/`、`*.spec`、`*.exe`，防止打包产物（如历史里 30.8 MB 的 `豆包分身创建器.exe`）再次混入 git 历史 | — |
+
 ## 更新记录
 
 ### 2026-12-25
 
+#### 2026-12-25 深夜：仓库全面梳理、之前改动安全加固与自检提速（现行口径，取代下方同日日间的冲突旧描述）
+
+1. **弹窗自动确认安全收敛（`dbask.approve_cloud_confirm` 重写）**：去掉 `Ctrl+Enter` 键盘兜底（防止在聊天页误发输入框草稿）和 `.focus()`（防止抢前台焦点）；非模态底部按钮不再作为坐标点击兜底（坐标点击仅限模态框第 4 级顽固场景）；按弹窗 `sig` 实现真实退避冷却（冷却期内零 CDP 调用）。旧「6 级连点」记录作废。
+2. **`tools/approve_watch.py` 改为可选手动工具**：只扫模态 dialog、无键盘/focus/非模态点击、2s→5s→15s 退避；**不自动启动、不由 `jail2_watch.ps1` 保活**（实测 `jail2_watch` 和旧 `approve_watch` 当时均未在运行，旧文档三处说法矛盾，已统一）。`tools/deploy_doubao.py` 现将其一并纳入三桥统一部署与 `--check`（23 项）。
+3. **看门狗回执闭环防误报（`agent_state.py` + `watchdog.ps1`）**：全部状态文件改原子写；回执新增本地持久化的 `items.first_seen` 首次见到时间，只认队列文件 mtime 之后的新回执（退回重交同单号不被旧回执背书）；**删除 `worktree` 有脏文件/未跟踪临时文件就算「已落地」的误判逻辑**。
+4. **`queue_dispatch.py` 双向合并**：仓库吸收线上 `#248-A` 防错发补丁（workspace 精确优先、排除 `self_sid` 大脑自己），保留仓库 `orca_send.py` 自适应回退查找，补上暂停目标拒发与 `AGENT_STATE_FILE`/`QUEUE_DISPATCH_LOG` 路径覆盖；已同步到线上 `D:\Tools\orca-env\queue_dispatch.py`（先备份）。
+5. **「多余的桥」判定统一改为按父进程/孤儿（修高危误杀）**：现实主豆包目录 `D:\Tools\doubao-agent` 下正常同时跑着 3 个桥（分属 3 个不同 `doubao.exe --acp` 父进程）、分身2 目录 2 个。旧规则「按目录分组超过 2 个算多余、`-Fix` 每条线只留 2 个」会把多机器人正常干活的桥杀掉！现 `tools/bridge_doctor.ps1`、桌面工具 `agent_adder.dup_bridge_rows()` 全部只报/只清「父进程已死的孤儿桥」和「同一父进程下重复的同一桥脚本」；`bridge_doctor.ps1` 输出 `DUPLICATE_BRIDGES=` 供 `deploy_check.ps1` 稳定识别；连字符 `bridge-doctor.ps1` 明确为纯只读体检（补分身2 检查、`bridge_windows`/`native`/`.stop` 展示，豆包不再显示废弃 `bot_inited`）。`docs/详细说明.md`、`docs/PITFALLS.md` 已同步新口径。
+6. **停摆判据 `stall_judge.py` 提速与防重叠**：`project_silent_min()` 原地剪枝 + 先扫 `reports` 顶层 + 4 秒硬预算/1500 目录上限，把单次运行从 **4～6 分钟降到约 7～8 秒**；正式运行加 Win32 互斥体单实例护栏防 5 分钟计划任务叠罗汉，`--dry-run` 绕过互斥锁且零写盘；子进程按 `dbask/qwask/wbask` 与各自桥匹配，不再跨桥误报。
+7. **GUI「自检」与线上散装脚本副本统一（新增 `tools/sync_ops_scripts.py`）**：
+   - 修掉 GUI 自检实际去跑 `D:\Tools\orca-env\stall_judge.py`（12-15 旧慢版）而超时 180 秒的问题：`stall_rows()` 优先 `<部署目录>\tools\`、兜底 `orca-env\`，超时缩到 35 秒且超时杀干净子进程树；用正则去时间戳替代会切掉中文首字的 `ln[20:]`。
+   - `task_rows()` 改为按 5 个任务名单精确查（不再全量导出全系统任务）。桌面工具与 `orca-env` 脚本均已通过 `sync_ops_scripts.py` 与仓库同步（`--check` 全绿），实测 `agent_adder.py --health --ops` 全程约 **35 秒**。
+8. **`.stop` 泄漏闭环与测试全隔离**：`stop_generation` / `session/cancel` 路径 `finally` 清理 `.stop` 标记并支持 `DOUBAO_STOP_DIR`；`run_tests.py` 统一注入临时目录与 `DOUBAO_BRIDGE_LOG` 等环境变量，测试不再污染源码目录（曾积 51 个 `.stop` 和仓库内 `session-registry.db`），也不再往线上 `bridge.log` 写模拟报错（根治自检日志误报）。`DOUBAO_LOCAL_SERIAL=1` 默认 local 下生效、本地遇「请稍后再试」短退避 `LOCAL_BUSY_BACKOFF=(2,)` 修正。全仓 Python `SyntaxWarning` 清零；新增 `doubao/tests/test_audit_fixes.py` 离线回归套件，全量离线测试保持 **28 项全 PASS**。
+9. **仓库卫生与历史说明**：`.gitignore` 增加 `dist/`、`build/`、`*.spec`、`*.exe`；本地堆积的 `.bak*`（README 15 个、`tools/` 42 个等）、孤儿 `.stop`、临时日志与过期的 12-07 `stash@{0}`（两项修复经核实已在现码中，先导出 patch 备份再 drop）已清理归档至 `D:\Backups\doubao-bridge\`；线上三目录历史 `.bak`、`.stop`、`.removed-*` 同样先归拢备份再移出（不动任何会话/窗口归属数据）。GitHub 旧仓库 `orca-agent-bridge-v2` 经 API 实测已返回 **404 不存在**，无需手动删除。账号下 git 历史仍含早期 30.8MB `dist/豆包分身创建器.exe` blob（导致 clone 约 34MB）：未获主人明确同意前**不改写公开仓库 git 历史、不 force-push**，如需瘦身再单独处理。
+
 <details>
-<summary>点开看：这一天一共改了什么</summary>
+<summary>点开看：2026-12-25 白天历史记录（其中 6 级连点含 Ctrl+Enter、approve_watch 由 jail2_watch 保活、worktree 脏判已落地等旧口径已废止，以正文和上方深夜小节为准）</summary>
 
 #### 豆包默认「本地电脑」+ 原生窗口多会话真并发（2026-12-25 晚，现行口径）
 
@@ -219,6 +262,9 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 
 </details>
 
+<details>
+<summary>历史更新记录存档（2026-12-08 ～ 2026-12-24，点开展开）——其中「默认云电脑」「本地只能 1 会话」「按目录超过 2 个判多余桥保留 2 个」「Ctrl+Enter 自动确认」「approve_watch 常驻保活」等旧口径均已废止，现行口径以正文、工具说明表和上方 2026-12-25 深夜小节为准</summary>
+
 ### 2026-12-24
 
 <details>
@@ -263,7 +309,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
   - 分身 3 上线前备份：`D:\Backups\doubao-bridge\backup-分身3-20261223-091409\rollback.cmd`（16 文件）
   - 此前四份备份（`backup-20261223-081407`、`082836`、`backup-分身2-20261223-084527`、`backup-分身3-20261223-085323`）逐个核对了备份文件 SHA256 与 `manifest` 一致、备份体 0 缺失、`restore.py` 均可编译、`rollback.cmd` 均在，且主豆包回退清单只包含 `D:\Tools\doubao-agent` 与 `D:\Tools\db\v2`，不会跨桥误伤分身。
   - 三桥已完成本次代码部署，`deploy_doubao.py --check` 全部 23 项一致；当前无遗留常驻桥/取字进程，Orca 下次拉起即用新版。
-- **GitHub 旧公开仓库 `orca-agent-bridge-v2` 防误用处理**：该仓库公开可见、停留在 12-22 旧代码。当前本机 git token 权限为 `gist, repo, workflow`（不含彻底删除仓库所需的 `delete_repo` 权限），因此已通过 GitHub API 将其 **README 改为醒目的「已废弃，请去 https://github.com/1404531344/orca-agent-bridge」指路页**，并把整个仓库设为 **Archived（只读归档，有醒目横幅，可随时取消归档）**。若主人想把它彻底删掉，只需在网页打开 `orca-agent-bridge-v2` → `Settings` → 最底部 `Danger Zone` → `Delete this repository` 点一次即可（不影响主仓库）。
+- **GitHub 旧公开仓库 `orca-agent-bridge-v2` 防误用处理**：该仓库公开可见、停留在 12-22 旧代码。当前本机 git token 权限为 `gist, repo, workflow`（不含彻底删除仓库所需的 `delete_repo` 权限），因此已通过 GitHub API 将其 **README 改为醒目的「已废弃，请去 https://github.com/1404531344/orca-agent-bridge」指路页**，并把整个仓库设为 **Archived（只读归档，有醒目横幅，可随时取消归档）**。若主人想把它彻底删掉，只需在网页打开 `orca-agent-bridge-v2` → `Settings` → 最底部 `Danger Zone` → `Delete this repository` 点一次即可（不影响主仓库）。**【2026-12-25 深夜核实补充：`orca-agent-bridge-v2` 现已返回 HTTP 404（已不存在），无需再手动删除。】**
 
 #### 三座豆包桥全部统一最新版 + 修复「按 GitHub 步骤安装」和「用智能体增加建分身」链路
 
@@ -824,5 +870,7 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 | 作废单被当成没关 | 队列状态只认「完成/留档」为已收工，写成「作废」的旧单会让 owner 被反复催 → 作废/暂缓也统一写成「留档（作废 …）」 |
 
 新增踩坑记录：`PITFALLS.md` **第 33–60 条**。
+
+</details>
 
 </details>
