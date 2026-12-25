@@ -9,11 +9,13 @@
 """
 import json
 import os
+import re
 import subprocess
 import sys
 
 OUT = r"D:\Tools\orca-env\agent_state.json"
 RAW = r"D:\Tools\orca-env\agent_list.raw.txt"
+RECEIPTS = r"D:\Tools\orca-env\inbox_receipts.json"
 
 
 def find_orca():
@@ -48,6 +50,36 @@ def paused_bots(exe):
     doc = _call(exe, ["bot", "list", "--json"]) or {}
     bots = [b for b in ((doc.get("result") or {}).get("bots") or []) if isinstance(b, dict)]
     return bots, [b for b in bots if b.get("paused")]
+
+
+def receipt_nums(exe):
+    """收件箱里的 handoff 回执编号（【回执】#1234 …）。
+
+    看门狗靠 sent-by-bot.jsonl 判断“已派单已落地”，但执行位直接
+    `orca orchestration reply/handoff` 发回执时不会写那个文件（12-25 #1241
+    就因此被误报“派单没落地”）。收件箱本身才是最权威的回执来源。
+    """
+    doc = _call(exe, ["orchestration", "inbox", "--limit", "50", "--json"]) or {}
+    msgs = ((doc.get("result") or {}).get("messages") or [])
+    nums = []
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        sub = str(m.get("subject") or "")
+        if m.get("type") != "handoff" or "回执" not in sub:
+            continue
+        k = re.search(r"#(\d+)", sub)
+        if k and k.group(1) not in nums:
+            nums.append(k.group(1))
+    return nums
+
+
+def write_receipts(exe):
+    try:
+        with open(RECEIPTS, "w", encoding="utf-8") as fh:
+            json.dump({"nums": receipt_nums(exe)}, fh, ensure_ascii=True, indent=1)
+    except Exception as exc:  # noqa: BLE001
+        print("receipts write failed: %s" % exc)
 
 
 def main():
@@ -105,6 +137,7 @@ def main():
 
     with open(OUT, "w", encoding="utf-8") as fh:
         json.dump(keep, fh, ensure_ascii=False, indent=1)
+    write_receipts(exe)
     print("ok agents=%d paused_bots=%d" % (len(keep), len(paused)))
     return 0
 

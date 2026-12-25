@@ -543,6 +543,16 @@ if ($orca) {
                     }
                 }
             } catch { }
+            # 12-25 #1241：执行位直接 orca reply/handoff 不写 sent-by-bot.jsonl，旧逻辑会误报“派单没落地”。
+            # 收件箱里已有该单【回执】handoff（agent_state.py 落 inbox_receipts.json）或工作树已有提交/改动 → 已落地。
+            $receiptNums = @{}
+            try {
+                $rcP = 'D:\Tools\orca-env\inbox_receipts.json'
+                if (Test-Path -LiteralPath $rcP) {
+                    $rc = Get-Content -LiteralPath $rcP -Raw -Encoding UTF8 | ConvertFrom-Json
+                    foreach ($rn in @($rc.nums)) { if ($rn) { $receiptNums[[string]$rn] = $true } }
+                }
+            } catch { }
             $landed = @{}
             foreach ($dr in $dispRows) {
                 $ownTxt = [string]$dr.owner
@@ -550,6 +560,15 @@ if ($orca) {
                     foreach ($cell in $dr.cells) { if ($cell -match '^(豆包分身2|豆包分身|豆包test|千问|workBuddy|监工)$') { $ownTxt = $cell; break } }
                 }
                 if (-not $ownTxt) { continue }
+                if ($receiptNums.ContainsKey([string]$dr.num)) { $landed[$dr.num] = $ownTxt; continue }
+                $wtDir = Join-Path 'D:\WorkBuddy' ('wt-' + [string]$dr.num)
+                if (Test-Path -LiteralPath $wtDir) {
+                    $baseSha = ''
+                    if ([string]$dr.status -match '基线\s+main\s+([0-9a-fA-F]{7,40})') { $baseSha = $Matches[1] }
+                    $headSha = [string](& git -C $wtDir rev-parse HEAD 2>$null | Select-Object -First 1)
+                    $wtDirty = @(& git -C $wtDir status --porcelain 2>$null)
+                    if (($baseSha -and $headSha -and -not $headSha.StartsWith($baseSha)) -or $wtDirty.Count -gt 0) { $landed[$dr.num] = $ownTxt; continue }
+                }
                 foreach ($t in $ownerPat2.Keys) {
                     if ($ownTxt -notmatch $ownerPat2[$t]) { continue }
                     $og = @($all | Where-Object { $_.title -eq $t })
@@ -721,8 +740,10 @@ if ($orca) {
     $targets = @()
     try {
         $agents = @($all)
-        $targets = @($agents | Where-Object { $_.orcaSessionId -notlike 'bot-group-member-*' -and $_.title -ne 'Home' } |
-            Sort-Object updatedAt -Descending | Group-Object agent | ForEach-Object { $_.Group[0] })
+        # 12-24 dsh：按会话（title）分组，不再按 agent 分组——豆包/豆包test/豆包2 都是 doubao、豆包分身/分身2 都是 doubao4，
+        # 按 agent 分组会把同组其它 bot 挤掉（只叫每组第一个）；顺带过滤 paused。
+        $targets = @($agents | Where-Object { $_.orcaSessionId -notlike 'bot-group-member-*' -and $_.title -ne 'Home' -and -not $_.paused } |
+            Sort-Object updatedAt -Descending | Group-Object title | ForEach-Object { $_.Group[0] })
     } catch { L ('  会话现查失败，退回写死名单：' + $_.Exception.Message) }
     if ($targets.Count -eq 0) { $targets = @($Sessions | ForEach-Object { [pscustomobject]@{ agent = ''; orcaSessionId = $_ } }) }
     # 队列里没有「待领」时叫大脑没有意义（它只会白耗积分），只在有待领单时才叫它
@@ -732,7 +753,8 @@ if ($orca) {
     foreach ($t in $targets) {
         $sid = $t.orcaSessionId
         if ($t.state -eq 'working') { L ('  skip ' + [string]$t.title + ' ' + $sid.Substring(0, 8) + '：working 中，不打扰'); continue }
-        $isBrain = ($t.agent -eq 'doubao')
+        if ($t.agent -eq 'dsh' -or $sid -eq '39903197-75ed-4b98-bd07-7082a99b9515') { L ('  skip 顾问 dsh ' + $sid.Substring(0, 8) + '：顾问不派单，不叫'); continue }
+        $isBrain = ($sid -eq 'fbc5cf9a-4d14-472e-8e9c-e5a2380d675d') -or ($t.title -eq '豆包')   # 12-24 dsh：按会话认大脑（豆包test/豆包2 的 agent 也叫 doubao，不能按 agent 认）
         if ($isBrain -and -not $queueHasTodo) { L ('  skip 大脑 ' + $sid.Substring(0, 8) + '：队列无待领，不叫'); continue }
         $msg = $wakeText
         if ($isBrain) { $msg = ('看门狗：队列有待领单，但项目 {0} 分钟没有新落盘（最后 {1:HH:mm}）。请立刻派单（bot_send.py 加 --subject 走邮件，或跑 D:\Tools\orca-env\queue_dispatch.py）；派不出去就看派单记录。' -f [int]$silent, $last) }
