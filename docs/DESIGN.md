@@ -193,4 +193,4 @@ docs/DESIGN.md     本文
 5. **多副本治理策略：权威源唯一、就地收敛、显式 `--check`**
    - 不为老装机的历史路径新建更多平行目录，只把已存在的线上副本用 `sync_ops_scripts.py` 就地同步（覆盖先备份、保留 CRLF/BOM、绝不碰数据文件），并提供 `--check` 做只读漂移告警。
 6. **不改公开仓库历史的边界**
-   - 仓库历史中的 30.8MB `豆包分身创建器.exe` 虽拖慢 clone，但公开仓库改写历史 + force-push 会破坏所有现有 fork/clone 的 commit 引用。在主人明确拍板前只用 `.gitignore` 防新增，不动 git 历史；`stash@{0}` 过期项与本地垃圾文件一律「先备份到 `D:\Backups\` 再移出」，不做不可恢复删除。
+   - 仓库历史中的 30.8MB `豆包分身创建器.exe` 虽拖慢 clone，但公开仓库改写历史 + force-push 会破坏所有现有 fork/clone 的 commit 引用。**默认原则仍是不改写公开仓库历史，每次必须主人单独明确批准。** 12-25 白天仅先用 `.gitignore` 防新增；当晚主人审阅清单后明确批准一次性清洗这一个 exe，遂用 `git filter-repo` 仅剔除 `dist/豆包分身创建器.exe` 单一路径（其余 blob 的 SHA-1 逐一断言完全不变），并用 `--force-with-lease=refs/heads/main:<旧SHA>` 安全 force-push（防误覆盖他人并发提交）；改写前完整 `.git` mirror 备份留档于 `D:\Backups\doubao-bridge\pre-history-rewrite-*\repo-mirror.git` 可随时回滚；`stash@{0}` 过期项与本地垃圾文件一律「先备份到 `D:\Backups\` 再移出」，不做不可恢复删除。
