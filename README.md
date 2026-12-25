@@ -45,8 +45,9 @@ Orca  ──▶  桥  ──▶  桌面窗口（填字 → 发送 → 等答完 
 ## 能做什么
 
 - **在 Orca 里多几个 bot**：豆包、千问办公、WorkBuddy 各能接一个，可以同时干不同的活
+- **豆包同一应用就能本地多机器人真并发（2026-12-25 晚起）**：在 Orca 里每新建一个豆包机器人，桥就用原生窗口新开一条独立的豆包任务会话（独立 `chat_id`、独立窗口、独立本地工作目录），默认全部跑真正的**本地电脑** + **全部允许**（FullAccess），多台机器人同时跑本地命令/文件任务互不抢占、不弹「请稍后再试」、不强制切云电脑，也不往屏幕上弹「豆包浏览器」窗口
 - **让 bot 之间互相派活**：A 把任务交给 B，B 干完回报，不用你在中间复制粘贴
-- **豆包还能开分身**：同一台机器再开一个豆包（独立窗口、独立登录），Orca 里就多一个能并行的 bot
+- **豆包还能开分身（可选）**：想跨账号额度隔离时，同一台机器再开一个豆包（独立登录态），Orca 里就多一个不同账号的并行 bot；同一账号本地并发已不再需要开分身
 
 ## 需要准备什么
 
@@ -57,7 +58,7 @@ Orca  ──▶  桥  ──▶  桌面窗口（填字 → 发送 → 等答完 
 | Windows | Windows 10 / 11，64 位 | Windows 10 | 系统自带，不用另外装 |
 | [Orca](https://onorca.dev) | 1.4.299 或 1.4.302 | 1.4.299、1.4.302 | [Orca 1.4.302](https://github.com/stablyai/orca/releases/tag/v1.4.302)（[1.4.299](https://github.com/stablyai/orca/releases/tag/v1.4.299) 也可以）；[官网](https://onorca.dev) · [全部版本](https://github.com/stablyai/orca/releases) |
 | Python | 3.10 或更高 | 3.12 | [python.org](https://www.python.org/downloads/) |
-| 豆包电脑版 | 装好后登录一次 | 2.39.16 | [官网下载](https://www.doubao.com/download/desktop) |
+| 豆包电脑版 | 装好后登录一次 | 2.42.12 | [官网下载](https://www.doubao.com/download/desktop) |
 | WorkBuddy | 装好后登录一次 | 5.12.3 | [官网](https://www.workbuddy.cn) |
 | 千问办公 | 装好后登录一次 | 2.4.4 | [官网下载](https://qwenwork.cn/download) |
 
@@ -114,23 +115,33 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 | 游戏服务端连不上 | 旧进程还占着端口，或服务端没起 | `tools\restart_server.ps1` |
 | 界面按钮点不开 | 点到的坐标不在格子上 | 见 [`docs/多开与多会话.md`](docs/多开与多会话.md) 里的坐标口径 |
 | 在 Orca 里给豆包换模型，豆包不换（模型下拉里只有「低 / 高 / 最高」） | Orca 重启后，桥第一次读模型清单读错了，还把错清单存了下来 | 重启一次 Orca；还不行就删除部署目录下 `doubao-agent\models.json`，再重启 Orca。见 [`docs/PITFALLS.md`](docs/PITFALLS.md) 第 80 条 |
+| 豆包机器人跑在云电脑，或一切换到「本地电脑」就卡住 / 弹「请稍后再试」 | 旧版桥用外部 `Doubao.exe --new-window` 开的是「豆包浏览器」窗口（没有 `window.neotix` 沙盒接口，只能跑云电脑） | 更新代码（`python tools\deploy_doubao.py`）后，下一轮发问会自动改用原生窗口接管原会话（`DOUBAO_EXEC_MODE` 默认 `local`）。老机器人不用重建 |
+| 两个豆包机器人回复串台 / 互相在对方聊天里打字 / 第二个机器人等第一个干完才开始 | 复用了同一个聊天或同一个窗口，或开窗全局锁一直没释放 | 现行桥按 `sessionId` 各自独占认领 `chat_id`（`session-registry.db`）并按会话分锁；确认跑的是最新版（「自检」+ `python tools\deploy_doubao.py`） |
 
 ## 多开：一个应用开几个 bot
 
-**为什么千问办公、WorkBuddy 只能有一个机器人同时干活？** 因为这个应用只开了一个窗口。同一个应用下建几个机器人，就有几个机器人轮流用这一个窗口：一个在干活时，其它的要排队等它干完。豆包不受这条限制：同一份豆包可以开多个窗口，桥给 Orca 里的每条会话各配一个窗口（见本节末尾的说明）。
+**为什么千问办公、WorkBuddy 只能有一个机器人同时干活？** 因为这个应用只开了一个窗口。同一个应用下建几个机器人，就有几个机器人轮流用这一个窗口：一个在干活时，其它的要排队等它干完。**豆包不受这条限制**：同一份豆包可以开多个原生窗口，桥给 Orca 里的每条会话（每个机器人自己的对话、每个群对话）各配一个独立原生窗口和独立豆包会话，而且**默认全部跑本地电脑**。
 
-想让同一个应用的两个机器人同时干活，就要给应用开一个分身（第二个窗口），再为分身单独搭一座桥，然后作为一个新的智能体加进 Orca。之后建机器人时选这个新智能体，它就能和原来的机器人同时干活。
+**想让同一个豆包的两个机器人在本地电脑同时干活：直接开多个机器人就行**（在 Orca 新建机器人选「豆包」，需要几个建几个），不需要开分身、不需要改 `app.asar`、不需要 UAC 提权或重启 Orca。只有当你想给不同机器人用**不同的豆包账号**（隔离登录态或额度）时，才需要按下表创建豆包分身。
 
 | 应用 | 能不能多开 | 怎么开 |
 |---|---|---|
-| 豆包 | **能，可以加多个** | 「orca智能体增加」→ 左下角「添加其他程序…」→「创建豆包分身…」→ 填名字（目录自动和名字一样；名字已被用过的，会自动改成「名字2」「名字3」）→ 创建 → 回到主窗口点「重新扫描」→ 列表里会多出这个分身的一行，选中它点「加入」。要几个就重复几次；都建好以后可以按住 Ctrl 点选多行，一次全部加入，Orca 只重启一次 |
+| 豆包 | **能：同一应用直接建多个机器人即可并行（本地电脑/云电脑皆可）；要换不同账号时才建分身** | 同一账号并行：Orca 直接「新建机器人」选「豆包」即可。跨账号分身：「orca智能体增加」→ 左下角「添加其他程序…」→「创建豆包分身…」→ 填名字（目录自动和名字一样；名字已被用过的，会自动改成「名字2」「名字3」）→ 创建 → 回到主窗口点「重新扫描」→ 列表里会多出这个分身的一行，选中它点「加入」。要几个就重复几次；都建好以后可以按住 Ctrl 点选多行，一次全部加入，Orca 只重启一次 |
 | 千问办公 / WorkBuddy | 现在不能直接多开 | 这两个应用默认只让开一份，多建的机器人只能排队。千问办公 2.4.4 实测：换一个数据目录再开一份不起作用；WorkBuddy 没有试过。理论上如果能想办法让它们多开，就可以像豆包分身那样每份各配一个桥，但这条路没有人走通过；而且很占资源，千问办公开一份就约占 2.7 GB 内存 |
 
 分身要单独登录一次。登的是同一个账号时，额度是共用的一份：多开只是能同时干活，不会多出额度。
 
-> **2026-12-23 起再加一道「独占归属 + 内核锁」保险（主豆包已上线）**：同一份豆包里的两个机器人（如 `bot:豆包test` 与 `bot:豆包2`）可以同时跑，前提是**各自独占不同的豆包聊天**。桥现在用 `session-registry.db`（`session_core.py`）原子认领聊天归属（先抢先得、永不改主），别的会话再来复用这条聊天会被直接拦下并自动改开新聊天；发送互斥改用 Win32 命名互斥锁（进程被杀由系统自动释放，不再产生删不掉的 `.lock` 文件）；默认走「云电脑」模式避开豆包 12-22 更新后同账号「本地电脑」只能一个会话占用的限制。回退与备份见下方「2026-12-23 · 豆包并发内核重设计」。
+> **2026-12-25 晚起现行口径：默认「本地电脑」+ 原生窗口多会话真并发（已取代 12-22～12-25 白天「默认云电脑」口径）**：
+> - **为什么以前一建多个机器人就只能切云电脑、切本地就卡死**：桥旧版用外部 `Doubao.exe --new-window` 拉窗口，开出来的是**「豆包浏览器」窗口**——标题带「豆包浏览器」、没有 `window.neotix` 原生桥接口、沙盒 `isReady:false`。前端沙盒检查 `isSupportLocalComputer()` 失败就弹「请稍后再试」，且提交管线只在沙盒就绪时发 `LocalPC(2)`，否则静默降级成 `CloudVM(1)` 云电脑。旧桥又把「请稍后再试」当成「本地电脑被别人占了」按 5/15/30 秒死循环退避，于是切本地就卡几分钟。
+> - **真正的根因不是「同账号本地只能开一个会话」**：用浏览器级 CDP `Target.createTarget({url:"chrome://doubao-chat/chat", newWindow:true, background:false})` 打开的是**豆包原生窗口**：有独立 HWND 和 `windowId`、`window.neotix` 存在、原生沙盒 READY、底部默认就是「本地电脑」。这种窗口开多少个都能同时在本机跑。
+> - **现在每新建一个 Orca 豆包机器人会发生什么**：Orca 给新机器人分配新 `sessionId` → 桥 `session/new` 建独立会话 → 首轮发问时桥新开一个独立原生窗口（挪到屏幕外 `y=20000` **不最小化**、开焦点仿真，不往主人屏幕上弹窗）→ 写入草稿作用域 `runtimeType=2`（本地电脑，`local_device_id` 为本机设备号）和权限 `always_allow`（`sandbox_auth_type=2` 全部允许）→ 发出新会话号 `chat_id` 并由该机器人**永久独占认领**（别的机器人绝不复用）→ 第 2 句起钉住同一个 `chat_id`、同一个窗口、同一个本地工作目录。锁全部按会话隔离（窗口锁、`dbask-<win_key>.lock`、`chat-<id>` Win32 互斥体），**不同机器人之间不加任何整轮串行锁**。
+> - **老机器人自动迁移、不丢会话**：已经建好的机器人如果以前登记的是「豆包浏览器」非原生窗口，下一轮发问会自动改用原生窗口打开它原来的 `chat_id` 并切成 `runtime_type=2` 本地电脑（旧窗口保留不动，不会丢上下文）。
+> - **环境变量口径**：`DOUBAO_EXEC_MODE` **默认 `local`**；只有显式设 `DOUBAO_EXEC_MODE=cloud` 才回到旧的「云电脑优先 + 外部开窗」分支。`DOUBAO_LOCAL_SERIAL=1` 是可选的本地整轮串行兜底，默认关闭。
+> - **边界说明**：命令行、文件读写、代码开发类任务在本地电脑完全并发互不干扰；如果多个机器人同时用 GUI 鼠标键盘点击同一个桌面程序，物理鼠标指针仍只有一只，这类纯 GUI 点击操作建议串行或分给不同分身账号。
+>
+> **2026-12-23「独占归属 + 内核锁」历史记录**（「默认走云电脑」一句已废止，其余保留）：同一份豆包里的两个机器人（如 `bot:豆包test` 与 `bot:豆包2`）可以同时跑，前提是**各自独占不同的豆包聊天**。桥现在用 `session-registry.db`（`session_core.py`）原子认领聊天归属（先抢先得、永不改主），别的会话再来复用这条聊天会被直接拦下并自动改开新聊天；发送互斥改用 Win32 命名互斥锁（进程被杀由系统自动释放，不再产生删不掉的 `.lock` 文件）。
 
-> **豆包：每条会话一个窗口（2026-12-10 起正式使用）**：同一份豆包可以开多个窗口。桥现在给 Orca 里的每条会话（机器人自己的对话、群对话各算一条）各开并认领一个豆包窗口，新开的窗口会最小化，所以同一个豆包的几条会话可以同时干活，不再互相排队。排队锁和按停标记也按会话分开（文件名里带会话编号，窗口登记在取字脚本旁边的 `bridge_windows\` 文件夹）。没带会话编号运行取字脚本时，仍然和以前一样共用一个窗口。实测两条会话同时发任务，两边同时生成、回答各归各的会话，详见 `docs/history/Orca桥接-交接文档-历史.md` 第 68 节。之前的实验记录见 `docs/history/Orca桥接-交接文档-历史.md` 第 67 节，实验脚本是 `tools/exp_doubao_two_windows.py`（运行会占用额度并留下测试对话）。这一改动只针对豆包，千问办公和 WorkBuddy 仍然排队。
+> **豆包：每条会话一个窗口（2026-12-10 起正式使用；2026-12-25 晚起改为原生本地窗口）**：同一份豆包可以开多个窗口。桥现在给 Orca 里的每条会话（机器人自己的对话、群对话各算一条）各开并认领一个**豆包原生窗口**（`window.neotix` 原生壳窗口，非「豆包浏览器」），本地模式下窗口统一放在屏幕外 `y=20000` 保持渲染不最小化、不抢主人屏幕，所以同一个豆包的几条会话可以同时在本地电脑干活，不再互相排队。排队锁和按停标记也按会话分开（文件名里带会话编号，窗口登记在取字脚本旁边的 `bridge_windows\` 文件夹）。没带会话编号运行取字脚本时，仍然和以前一样共用一个窗口。实测两条会话同时发任务，两边同时生成、回答各归各的会话，详见 `docs/history/Orca桥接-交接文档-历史.md` 第 68 节。之前的实验记录见 `docs/history/Orca桥接-交接文档-历史.md` 第 67 节，实验脚本是 `tools/exp_doubao_two_windows.py`（运行会占用额度并留下测试对话）。这一改动只针对豆包，千问办公和 WorkBuddy 仍然排队。
 
 ## 想改人设、改设置
 
@@ -152,6 +163,61 @@ Python 用到的四个库（psutil、requests、websocket-client、pillow）列�
 | 想再接一个别的应用 | [接入新应用指南.md](docs/接入新应用指南.md) |
 
 ## 更新记录
+
+### 2026-12-25
+
+<details>
+<summary>点开看：这一天一共改了什么</summary>
+
+#### 豆包默认「本地电脑」+ 原生窗口多会话真并发（2026-12-25 晚，现行口径）
+
+- **现象（用户反馈）**：Orca 里用「豆包」建多个机器人一起干活时，这些机器人会打开「豆包浏览器」窗口且工作环境只能选「云电脑」，手动切「本地电脑」就卡住（弹「请稍后再试」）；而主人自己在豆包本体开多少个本地电脑会话都不卡、不抢。分身3 明确不参与（代码同步最新即可），主豆包（`doubao`）与分身2（`doubao4`）的机器人都要本地并发。
+- **根因链（逐条实测证实）**：
+  1. **窗口类型错了**：旧 `own_window` 走外部 `Doubao.exe --new-window <url>` 开出来的是「豆包浏览器」窗口（标题含「豆包浏览器」，`window.neotix` 不存在、沙盒 `isReady:false`，容器 SPI 只给 `isCloudDevice` 且默认写死 `RuntimeType_Cloud_VM`）。沙盒检查 `window.neotix.sandbox.isSupportLocalComputer()`（2s 超时）失败即弹「请稍后再试」，提交管线只有沙盒就绪才发 `LocalPC(2)`，否则静默降级 `CloudVM(1)`。
+  2. **桥把沙盒未就绪误判成「本地被占」**：旧 `_busy_toast` 见到「请稍后再试」按 5/15/30s 退避重试，叠加旧锁表现为「切本地卡死几分钟」。
+  3. **`background=True` 节流 + 长全局锁串行**：Chromium 后台创建的窗口被后台节流，React 正文 12~25s 仍 `innerText=0`，旧原生开窗超时且一直霸占全局互斥锁，后续机器人只能排队。
+  4. **`ensure_local_mode` 草稿作用域没写进**：store 注册器模块号是 `oi`（`oi.B(name)` 返回 state，`oi.Q(name)` 返回 store），不是 `Qwv`；新任务页作用域是 `chatViewCoreStore.currentChatViewConfig` 的 `chatKey`（形如 `local_...`），旧版 scope 数为 0 时本地选择没落进草稿。
+  5. **两个静默丢消息/丢绑定隐患**：① 新任务页重挂载时 `Input.insertText` 被吞，输入框仍为空，点发送后查「草稿已空」恒真而误报 `clicked`（空发）；② 新任务首轮 URL 要等首字出来才变成 `/chat/<id>`，旧版发送后只等 3.2 秒就结束，慢模型（如 `DeepSeek V4.1 Flash / 最高` 首字 20~120s）漏发 `chat` 事件，第 2 句桥以为未绑定会话而另开新聊天。
+- **改动（`doubao/dbask.py`、`doubao/doubao_acp.py`，三桥已同步部署）**：
+  - `own_window` / `_create_native_window_for_key`：本地模式改用浏览器级 CDP `Target.createTarget({url, newWindow:true, background:false})` 开**豆包原生窗口**（有独立 HWND/windowId、`window.neotix` 就绪），短锁只锁 `createTarget` + 找本进程新顶层 HWND（`_enum_own_top_hwnds`，不要求标题非空）+ 挪屏幕外 `y=20000`（不最小化）+ 开 `Emulation.setFocusEmulationEnabled`，就绪等待放到锁外并发；本地模式绝不退回外部 `Doubao.exe --new-window`。
+  - **非原生老窗口自动迁移**：本地模式下登记 `native:false`（或非原生 `window.name` 匹配页）不复用，自动开原生窗口接管，`goto_chat` 导航回已绑定的 `chat_id`；`_save_win` 记录 `native: bool`。
+  - `ensure_local_mode`：用 `req("oi").B/Q` 读 `chatViewCoreStore` / `chatInputStore` 的 `chatKey`/`chatId` 等作用域，经 `QY.t(scope, {deviceId, runtimeType:2, appId})`、`applySyncedSelection` 和 `svc.applySelection(..., {source:"task_runtime_env_button_select"})` 写入本地电脑；查 `TSj.sandboxEnvironmentController.query()` 未 ready 时限频 30s `requestUpdate()` 并最多等 15s。`ensure_full_allow` 改走 `Ccw.R.getState().setMode("always_allow")` + `markAlwaysAllowConfirmed()` 直设权限 store 并同步 `localStorage["doubao-authorization-mode"]`。
+  - `new_task()` 防空页重点：URL 无 `/chat/\d{6,}`、回答数 0、有环境 chip 且有 `[contenteditable="true"]` 时直接复用当前新任务页。
+  - `_submit()` 防空发：插字后最多 5 次核对编辑器非空白长度（重聚焦 + 清空重插），仍为空返回 `no-button` 交上层重试而不点发送；按钮 click 后草稿未清且非 busy toast 时自动改按 Enter。
+  - 会话号收尾补报：发送首轮若 3.2 秒内 URL 尚未带 `chat_id`，在 `final` 事件前补读 `chat_now(cdp)`，认领归属并补发 `{"type":"chat"}`，`final` 事件和 `--json` 输出均带 `chat_id`。
+  - `doubao_acp.py` `_utf8_env()`：`DOUBAO_EXEC_MODE` 未设置时默认注入 `local`；显式设 `cloud` 仍走旧云电脑分支。会话锁保持 `WindowLock(_window_lock_path(sid))` + `dbask-<key>.lock` + `chat-<id>` `OsMutex` 按会话隔离，不加本地整轮串行锁。
+  - 新增离线回归测试 `doubao/tests/test_local_native_mode.py`（20 项断言，全部 mock，不碰真豆包），已加入 `tools/run_tests.py`（总数 27 项）与 CI。
+- **真机实测证据（主豆包 9222 + 分身2 9228，账号 1634314365962515 / 2534791380995500）**：
+  - 主豆包 3 个全新机器人 A/B/C 同时发问并本地跑 18 秒命令，全部成功，独立 `chat_id`（A `38461987987142146`、B `38461919309833218`、C `38461918717684738`）和独立本地工作目录（`new-chat-176` / `175` / `177`），持久化 `agentTaskParam` 三者均 `runtime_type=2`、`local_device_id="3616763178945627"`、`sandbox_auth_type=2`；本地命令执行时间重叠 B&C **9.26s**、A&C **1.13s**；A 第 2 句追问回到原 `chat_id` 且窗口数不变；主人当前主对话窗口 URL 与 `window.name` 前后完全未动。
+  - ACP 单桥进程双 `sessionId` 首轮并发本地执行重叠 **10.55s**、各自独立 `chat_id`；修复会话号补报后，两个会话第 2 句同时并发追问均 `same_chat: true`，`atp` 均 `runtime_type=2, sandbox_auth_type=2`。
+  - 分身2（端口 9228）两个 `win_key` 并发返回各自暗号，本地执行重叠 **11.02s**，持久化均为本地电脑 `runtime_type=2` + `sandbox_auth_type=2`。
+  - 老「云电脑」会话迁移：非原生窗口登记的会话 `38462036049744642` 下一轮自动切原生窗口并回原会话，日志显示 `runtimeType=2`，持久化 ATP 变为 `{runtime_type:2, local_device_id:"3616763178945627", sandbox_auth_type:2}`。
+  - Orca 侧**零改动**：`doubao`（垫片 `%APPDATA%\npm\doubao.exe` → `D:\Tools\doubao-agent\doubao_acp.py`）和 `doubao4`（垫片 `doubao4.exe` → 分身2 桥）两个智能体定义不变；每个新机器人自动获得新 `sessionId`，懒加载开独立原生窗口。无需改 `app.asar`、无需 UAC、无需重启 Orca 或杀现有桥进程。
+- **回退**：
+  - 只想临时回云电脑：给桥环境设 `DOUBAO_EXEC_MODE=cloud`（新起的 `dbask.py` 子进程即走云电脑分支，无需改文件）。
+  - 整包一键回退（三桥各自独立，备份长期保留在 `D:\Backups\doubao-bridge\`）：
+    - 主豆包：`D:\Backups\doubao-bridge\backup-20261225-182507\rollback.cmd`
+    - 分身2：`D:\Backups\doubao-bridge\backup-分身2-20261225-182508\rollback.cmd`
+    - 分身3：`D:\Backups\doubao-bridge\backup-分身3-20261225-182510\rollback.cmd`
+  - 或 git 回退源码到 `519702ed1d65ab47fb5ccb2cb3a14a283e6fd4f7` 后再跑 `python tools\deploy_doubao.py`。
+
+
+#### 看门狗误报「已派单没落地」：回执改查 Orca 收件箱 + 工作树进度
+
+- **现象**：12-25 12:17 看门狗对 #1241 发 `DISPATCH ALERT` / `DIRECT ALERT`（`log14.8m`），但豆包分身 12:14 已交回执 `msg_57d0532eca85`、`wt-1241` 已有 commit `02caca7`，只是队列还没来得及改「完成」。
+- **根因**：`watchdog.ps1` 判「已落地」只认 `sent-by-bot.jsonl` 里 8 分钟内带证据的 bot 发信，但执行位直接走 `orca orchestration reply/handoff` 发回执不写这个文件，#1241 的回执因此识别不到；同时它没看工作树是否已有提交/改动。
+- **修复**：`agent_state.py` 现同时调 `orca orchestration inbox --limit 50 --json`，把含 `【回执】#N` 的 handoff 编号写入 `D:\Tools\orca-env\inbox_receipts.json`；`watchdog.ps1` 的派单闭环判定先查该回执表，再查 `D:\WorkBuddy\wt-<N>` 的 HEAD 是否离开队列所记基线或工作区是否脏，任一命中即算「已落地、不叫」。保留原 `sent-by-bot.jsonl` 证据路径。
+- **验证**：PS 5.1 Parser 0 错；`watchdog.ps1 -DryRun` 输出 `perbot 派单闭环 已派#1241 log23.5m 已落地 -> 不叫`；`agent_state.py` py_compile 通过并产出 `inbox_receipts.json`（含 1241/1240/1239/1234/1238 等回执编号）。备份：`watchdog.ps1.bak-before-1241stale-20261225-1225`（MD5 `075A6067…`）、`agent_state.py.bak-before-1241stale-20261225-1225`（MD5 `14F20102…`）。
+
+#### 云电脑确认弹窗再升级：限定 dialog 内点「本次对话允许 / 允许一次」+ 自动守护三端口保活
+
+- **现象**：12-25 #1242 派给豆包分身（PID 16688）后一直弹「是否允许查看工作区状态文件、查询进程路径及环境变量、列出设备反向端口及读取系统日志？ / 本次对话允许 / 拒绝 / 允许一次 Ctrl+Enter」，桥日志反复写「已自动点击未生效」，重试到窗口 WebSocket 断开退出，整单无产出。
+- **根因**：新版弹窗 DOM 为 `[role=dialog]`，主按钮文案是「本次对话允许」；旧 `approve_cloud_confirm()` 只找文本以「允许一次」开头的叶子元素，并靠全页最小面积猜坐标 + CDP 鼠标点击，碰到嵌套 span 或 dialog 重渲染时假成功。
+- **修复**：`doubao/dbask.py` 的 `approve_cloud_confirm()` 重写为仅在可见 `[role=dialog]` 内（无 dialog 时兜底底部 button）查找「本次对话允许」/「允许一次」，优先持久化的「本次对话允许」；点击顺序为 JS 直接点 `<button>` → 合成 pointer/mouse 事件 → 内层 span → 持久按钮未消失退回「允许一次」→ CDP 坐标点击 → Ctrl+Enter；每级后用同一弹窗签名（dialog 文本哈希）复核是否真正消失，未消失按 10 秒节流记日志。四份副本已同步：仓库 `doubao/dbask.py` 与 `D:\Tools\db\v2\dbask.py` 均为 `DDBD6638099584390BF48E55DDA50E83` / 171,802 B；豆包分身2 `E213E5C6B6F30400632A56B696C5BA40`、豆包分身3 `BA650A3E890B2CAA85CE88E01A1542C9`（后两份仅第 39/73 行默认端口不同）。
+- **兜底守护**：`tools/approve_watch.py` 升级为扫 9222/9228/9229 三端口、同样优先「本次对话允许」，源码 `E9470C5FC752853AA2867FDCB1444FA3` / 8,233 B（仓库与 `D:\Tools\db\v2\tools` 一致）；`jail2_watch.ps1` 每轮 CDP 正常时检查并拉起 `approve_watch.py`，已加保活。备份：各文件同目录 `.bak-before-cloudperm-20261225-131033`（watchdog 为 `.bak-before-watchdog-approve-20261225-131033`）。
+- **实测**：页面注入 `[role=dialog]` 仿新版弹窗，JS 点击「本次对话允许」后 1 次移除并优先持久允许；13:15 重派 #1242 后，`approve_watch.log` 于 13:15:46 自动允许 9228 豆包分身的「是否允许向游戏服务器发送治疗请求、启动战斗并截取屏幕截图？」，13:16:08 桥日志显示已发送 #1242 正文；13:17:49/50 又连续自动允许「是否允许安装技能探针、执行治疗并发起战斗？ cd D:\WorkBuddy\wt-1242; py -3 cave2\tools\ev.py .tmp\h1242\ev_show_probe.lua 1 ...」，命令已在 wt-1242 执行，全程人工零点击。
+
+</details>
 
 ### 2026-12-24
 

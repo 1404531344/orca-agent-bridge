@@ -60,8 +60,8 @@ bridge/
 ## 不变的东西（旧桥踩坑换来的红线，新桥照守）
 
 - 不自动杀掉或重启用户正在用的应用；端口不通且应用在跑，直接返回明确错误。
-- 豆包：每条会话一个窗口，窗口在后台/最小化，不抢前台。
-- 同一账号「本地电脑」同一时间只能一个会话占用；豆包发送前切「工作 · 云电脑」并把权限设为「全部允许」（2026-12-22 拍板）；基础套餐没有云电脑时按 5 / 15 / 30 秒退避重试，仍忙才报「本地电脑被占」。
+- 豆包：每条会话一个窗口，不抢前台。2026-12-25 晚起本地模式统一用 `Target.createTarget(newWindow:true, background:false)` 开**原生窗口**并放在屏幕外 `y=20000` 保持渲染（**不最小化**，避免 Chromium 后台节流）；只有显式 `DOUBAO_EXEC_MODE=cloud` 才走旧外部窗口分支。
+- ~~同一账号「本地电脑」同一时间只能一个会话占用；豆包发送前切「工作 · 云电脑」（2026-12-22 拍板）~~ **已于 2026-12-25 晚实测证伪并废止**：本地单会话限制来自「豆包浏览器」窗口无 `window.neotix` 沙盒接口，改用原生窗口后同账号本地电脑多会话可真正并发，详见下方「12-25 晚：豆包本地电脑多会话真并发」。
 - 拉起任何子进程一律无窗口，网络与子进程调用一律带超时。
 - Orca 的请求前缀（`[Orca: …]`、`[Your SOUL.md …]`、群聊引用）按旧仓库已验证的规则剥离，测试用例原样搬入。
 
@@ -107,10 +107,53 @@ bridge/
    - 互斥是短期的「这一刻谁在点发送/谁在操作窗口」——用 Win32 命名互斥锁，进程崩溃/被强杀由内核回收，不留锁文件。锁名只按锁键 md5（`Local\DoubaoBridge_<hash>`）计算，因此 `D:\Tools\doubao-agent` 里的桥与 `D:\Tools\db\v2` 里的 `dbask.py` 天然拿到同一把锁，而数据库路径统一由 `DOUBAO_SESSION_DB` / `DOUBAO_BRIDGE_HOME` 指向桥目录。
 2. **窗口生命周期**：窗口仍按会话键隔离（`window.name` + `bridge_windows/*.json` 登记），但回收权收紧——只收 `.json` 登记、用 `_win_in_use` 探测互斥体判断是否在用、且绝不回收 `session_core` 里已有聊天绑定的其他会话窗口。
 3. **权限与运行环境**：
-   - 「本地电脑」权限按钮（`button[aria-label="全部允许"|"按需确认"]`）在屏幕外窗口会被 Blueprint 溢出列表设为 `visibility:hidden`，纯 JS `dispatchEvent` 指针事件序列不检查 `visibility`，实测 10/10 双向切换成功；菜单叶子项按特征文案匹配（兼容直接按钮与子菜单两种结构）。
+   - 「全部允许」权限**首选直设权限 store**（2026-12-25 晚起）：`req("Ccw").R.getState().setMode("always_allow")` + `markAlwaysAllowConfirmed()`，用 `req("Ccw").k()` 校验并回写 `localStorage["doubao-authorization-mode"]`（对应 `sandbox_auth_type=2`），秒级完成；原纯 JS `dispatchEvent` 指针事件点 `button[aria-label="全部允许"|"按需确认"]` 保留作兜底。
    - 「云电脑」模式工具栏没有本地权限下拉，切换时直接跳过（避免每次白等十几秒），生成期间的「允许一次」确认由等待循环每秒 `approve_cloud_confirm()` 处理。
-   - 豆包 12-22 更新后同账号「本地电脑」只允许一个会话占用（强制双本地必弹「请稍后再试」），所以默认「云电脑」优先 + 5/15/30 秒退避重试；显式 `DOUBAO_EXEC_MODE=local` 才留本地，且默认不做本地整轮串行（同聊天已由 `chat-<id>` 锁互斥）。
+   - **（12-25 晚更新）** 默认「本地电脑」（`DOUBAO_EXEC_MODE` 未设即 `local`）：原生窗口沙盒 READY + `oi` store 写 `LocalPC(2)` 后可多会话本地真并发，不做本地整轮串行（仅显式 `DOUBAO_LOCAL_SERIAL=1` 才加串行兜底）；只有显式 `DOUBAO_EXEC_MODE=cloud` 才走「云电脑」优先 + 5/15/30 秒退避。下方新增专节说明。
 4. **验收口径**：不用分身代替、用用户 Orca 里的真机器人并发实测——核对①两端各恢复不同 `chat_id` 且 `chat_owner` 一一对应，②`dbask` 发送与生成时间窗重叠，③Orca `agent read` 新增 `role=assistant` 回复只含各自暗号，`state=done`，④日志无「请稍后再试」、无 `claim_chat` 异常。12-23 08:23 与 08:26 两轮均达标（详见 README 更新记录）。
+
+## 12-25 晚：豆包本地电脑多会话真并发（现行口径，取代 12-22/12-23「云电脑优先」）
+
+用户反馈：Orca 里同一豆包桥建多个机器人干活时，机器人开的窗口只能切「云电脑」，切「本地电脑」就卡住；而豆包本体随便开多少个会话都是本地电脑、互不抢占。要求「像豆包本体一样想开几个开几个、都是本地电脑、同时干活不抢」，并明确分身3 不建机器人（仅代码同步最新）。
+
+### 核心结论：「本地只能 1 会话」是窗口类型伪限制，不是账号限制
+
+| 对比项 | 外部 `Doubao.exe --new-window` 开出来的窗口（旧桥） | 浏览器级 CDP `Target.createTarget({url:"chrome://doubao-chat/chat", newWindow:true, background:false})`（现行桥） |
+|---|---|---|
+| 窗口形态 | 「豆包浏览器」窗口（初始/部分标题含「豆包浏览器」） | 豆包原生窗口（独立 HWND / `windowId`） |
+| `window.neotix` | 不存在 | 存在 |
+| 沙盒状态 | `isReady: false`，`isSupportLocalComputer()` 检查失败弹「请稍后再试」 | `isReady: true`（原生沙盒 READY） |
+| 可选运行环境 | 容器 SPI 过滤为 `isCloudDevice`，默认 `RuntimeType_Cloud_VM(1)` | 默认就是「本地电脑」（`LocalPC=2`） |
+| 多窗口本地并发 | 不能（无沙盒接口只能降级云电脑） | **可以**（多 `chat_id` 各自独立本地工作目录并行） |
+
+旧桥的二次放大：`_busy_toast` 把沙盒未就绪弹出的「请稍后再试」当成「本地电脑被其它会话占用」，按 5/15/30 秒退避死循环重试，让用户看到「一切到本地电脑就卡死」。
+
+### 现行运行链路（默认即本地，Orca 零改动接入）
+
+1. **Orca 新建机器人即新会话**：`session/new` 每次生成新 `sid = "doubao-" + uuid4().hex[:16]`（`first=True, chat_id=None`）；Orca 建机器人前临时读模型的会话会 `session/delete` 且全程懒加载不开窗口。每个真实新机器人首轮发问才懒开一个自己的原生窗口。
+2. **原生窗口两阶段短锁**（`_create_native_window_for_key`）：
+   - `Target.createTarget` 必须传 `background: False`（`background: True` 会被 Chromium 后台节流，React 正文 12~25 秒 `innerText` 仍为 0）。
+   - 全局命名互斥锁 `DoubaoBridgeWinCreate_<port>` **只包住** `createTarget` + `_enum_own_top_hwnds()` 找新 HWND（新窗口前几秒标题为空，不能按标题长度过滤）+ `_show_offscreen_quiet` 挪到屏幕外 `y=20000`（**不最小化**）+ 开焦点仿真，约 1~3 秒即释放。
+   - 等 `window.neotix` + `[contenteditable="true"]` 就绪在**锁外并发**做（实测约 8~11 秒），一个慢窗口绝不卡住其它机器人。
+   - 本地模式下 `own_window` 不包外层长锁，最多重试 3 次原生开窗，**绝不退回外部 `Doubao.exe --new-window`**（外部进程还会写 `D:\doubao\app\debug.log` 触发系统内置安全策略拦截）。
+3. **老会话无感迁移**：本地模式下登记 `native:false` 的旧「豆包浏览器」窗口不再复用（旧窗口保留不动），改用原生窗口打开并通过 `goto_chat` 回到已绑定的原 `chat_id`；因此老机器人不丢上下文即可从云电脑切回本地电脑。
+4. **把本地电脑写进草稿作用域**（`Cdp.ensure_local_mode`）：
+   - 通过 webpack chunk `push` 取 `req`，用 `req("s").uniParamsManager.getParam("device_id")` 拿本机 `local_device_id`；DI 容器 `req("rU4").N()`（fallback `dc.y()`）+ token `req("Cq").A.RuntimeEnvironment.Service`（fallback `req("nP6").E("agent.runtime-environment.service")`）取 `RuntimeEnvironment` 服务。
+   - store 注册器是 **`req("oi")`**（`oi.B(name)` 返回 state 对象，`oi.Q(name)` 返回 zustand store；`Qwv` 仅作兼容兜底）：从 `chatViewCoreStore.currentChatViewConfig` 和 `chatInputStore` 收集 `chatKey`（新草稿形如 `local_...`）、`chatId`、`localChatId` 等作用域。
+   - 用 `req("QY").t(scope, {deviceId, runtimeType:2, appId})`、`svc.applySyncedSelection` 与 `await svc.applySelection(primary, sel, {source:"task_runtime_env_button_select"})` 写入；`req("TSj").sandboxEnvironmentController` 未 ready 时限频 30s `requestUpdate()` 并最多等 15s。成功日志形如 `本地电脑已就绪（原生沙盒 READY，runtimeType=2，scope 数 1，chip=本地电脑）`。
+5. **权限全部允许**（`ensure_full_allow`）：`req("Ccw").R.getState().setMode("always_allow")` + `markAlwaysAllowConfirmed()`，`req("Ccw").k()` 校验并回写 `localStorage["doubao-authorization-mode"]`，落盘 `sandbox_auth_type=2`。
+6. **绝不空发与慢首字会话号补报**：
+   - `new_task()` 已在 `/chat` 空草稿任务页（无 `/chat/<id>`、0 回答气泡、有环境 chip、有编辑器）时跳过侧栏点击，避免二次重挂载吞掉紧接着的插字。
+   - `_submit()` 插字后最多 5 次（重聚焦 + 清空 + 重插）核对非空白文本长度达标才点发送；不达标直接返回 `no-button` 让上层重试。按钮 click 后草稿未清且非 busy toast 自动按 Enter。
+   - 首轮 URL 变 `/chat/<id>` 可能要等首字（`DeepSeek V4.1 Flash / 最高` 实测思考 20~125s），发送后 3.2s 未拿到 `chat_id` 时，必须在 `final` 前补读 `chat_now(cdp)`、执行 `claim_chat` 认领并 `emit({"type":"chat"})`，同时在 `final` 事件与 `--json` 里带 `chat_id`。
+7. **并发隔离边界**：
+   - 每个会话独立 `chat_id`（`session_core.claim_chat` 原子独占认领，先抢先得永不改主）、独立窗口（`win_key=sid`，`window.name=db-bridge-window:<sid>`）、独立窗口锁（`WindowLock(_window_lock_path(sid))`、`dbask-<key>.lock`、`chat-<id>` `OsMutex`）。同会话第 2 句起钉住同一 `chat_id`。
+   - `DOUBAO_EXEC_MODE` 默认 `local`，显式 `cloud` 回退旧云电脑模式；`DOUBAO_LOCAL_SERIAL=1` 是显式串行开关，默认关。
+   - 命令行/文件/代码任务并发不冲突；多个会话若同时做桌面 GUI 鼠标键盘点击，物理鼠标仍只有一只，GUI 点击类操作需自行评估。
+
+### 验收证据与回退
+- 真机实测证据与回退命令见 `README.md` 的 `2026-12-25` →「豆包默认『本地电脑』+ 原生窗口多会话真并发」。
+- 防回归离线测试：`doubao/tests/test_local_native_mode.py`（已加入 `tools/run_tests.py`，纯 mock 不连真豆包）。
 
 ## 怎么算成功
 

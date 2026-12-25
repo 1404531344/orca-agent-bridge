@@ -921,6 +921,10 @@ def _utf8_env():
     # 统一告诉它状态根目录（锁、登记库都在桥目录下），两边的会话键/归属库才指同一个文件。
     env["DOUBAO_BRIDGE_HOME"] = HERE
     env["DOUBAO_SESSION_DB"] = os.path.join(HERE, "session-registry.db")
+    # 2026-12-25：默认本地电脑多会话并发（原生窗口各自独立会话+独立工作目录）；
+    # 仅在用户/环境显式设置 DOUBAO_EXEC_MODE=cloud 时才走云电脑。
+    if not (env.get("DOUBAO_EXEC_MODE") or "").strip():
+        env["DOUBAO_EXEC_MODE"] = "local"
     return env
 
 

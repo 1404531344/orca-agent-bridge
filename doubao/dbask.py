@@ -304,8 +304,12 @@ def _browser_call(method, params):
         ws.close()
 
 
-def _save_win(tid: str, hwnd: int | None = None, key=None) -> None:
-    """记下这个会话的窗口。pid 是拉起本轮的桥：桥不在了、又没人用着，这个窗口就可以收掉。"""
+def _save_win(tid: str, hwnd: int | None = None, key=None, native=None) -> None:
+    """记下这个会话的窗口。pid 是拉起本轮的桥：桥不在了、又没人用着，这个窗口就可以收掉。
+
+    native=True 表示这是用浏览器级 Target.createTarget 开的「豆包原生窗口」（标题是「豆包」或
+    「<会话名> - 豆包」，不带「豆包浏览器」字样），靠登记文件 + 进程 PID 归属识别，不碰用户主窗口。
+    """
     path = _win_file(key)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -317,11 +321,56 @@ def _save_win(tid: str, hwnd: int | None = None, key=None) -> None:
             owner = int(os.environ.get("DBASK_PARENT_PID") or 0) or os.getpid()
         except Exception:
             owner = os.getpid()
+        nat = bool(old.get("native")) if native is None else bool(native)
         data = {"targetId": tid, "hwnd": old.get("hwnd") if hwnd is None else hwnd, "pid": owner,
-                "ts": time.time()}
+                "ts": time.time(), "native": nat}
         _write_json_atomic(path, data)
     except Exception:
         pass
+
+
+def _is_own_pid_hwnd(hwnd: int) -> bool:
+    """这个窗口句柄属于当前调试端口对应的豆包实例（防止句柄被系统回收后误认别的程序窗口）。"""
+    if os.name != "nt" or not hwnd:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u32 = ctypes.windll.user32
+        if not u32.IsWindow(wintypes.HWND(hwnd)):
+            return False
+        pid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+        own = _own_pids()
+        return bool(own and pid.value in own)
+    except Exception:
+        return False
+
+
+def _registered_hwnds(exclude_key=None) -> set:
+    """其它会话已经登记占用的有效窗口句柄集合，新开窗口挑句柄时绝不选到这些。"""
+    out = set()
+    if os.name != "nt":
+        return out
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u32 = ctypes.windll.user32
+        skip = (_safe_key(exclude_key) + ".json") if exclude_key is not None else None
+        for fn in os.listdir(WIN_DIR):
+            if not fn.endswith(".json") or fn == skip:
+                continue
+            try:
+                with open(os.path.join(WIN_DIR, fn), encoding="utf-8") as f:
+                    rec = json.load(f) or {}
+                h = int(rec.get("hwnd") or 0)
+                if h and u32.IsWindow(wintypes.HWND(h)):
+                    out.add(h)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return out
 
 
 def _sweep_dead_windows(pages) -> None:
@@ -439,7 +488,7 @@ def _registered_browser_target(tid: str) -> bool:
                 if (rec.get("targetId") or "") != tid:
                     continue
                 hwnd = int(rec.get("hwnd") or 0)
-                if hwnd and _is_browser_window(hwnd):
+                if hwnd and (_is_browser_window(hwnd) or (rec.get("native") and _is_own_pid_hwnd(hwnd))):
                     return True
             except Exception:
                 continue
@@ -517,15 +566,40 @@ def _own_hwnd(cdp) -> int | None:
 
 
 def _blank_page_cleanup(pages):
-    """收掉历史上「新开窗口」失败残留的空白豆包页（URL 无会话号且正文 0 字）。"""
+    """收掉历史上「新开窗口」失败残留的空白豆包页（URL 无会话号且正文 0 字）。
+
+    2026-12-25 保护：正在加载（document.body 尚未生成）的新窗口绝不收；已登记在 bridge_windows
+    或 window.name 以桥专用前缀开头的窗口绝不收（防止并发多机器人把彼此刚开的新窗口当残留关掉）。
+    """
+    reg_tids = set()
+    try:
+        for fn in os.listdir(WIN_DIR):
+            if not fn.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(WIN_DIR, fn), encoding="utf-8") as f:
+                    rec = json.load(f) or {}
+                tid0 = (rec.get("targetId") or "").strip()
+                if tid0:
+                    reg_tids.add(tid0)
+            except Exception:
+                continue
+    except Exception:
+        pass
     for t in list(pages):
+        if (t.get("id") or "") in reg_tids:
+            continue
         u = (t.get("url") or "").rstrip("/")
         if u not in ("doubao://doubao-chat", "doubao://doubao-chat/chat"):
             continue
         try:
-            n = _eval_on(t, "(document.body&&document.body.innerText||'').length")
+            info = _eval_on(
+                t,
+                "(()=>{const wn=(window.name||'');if(wn.indexOf('db-bridge-window')===0)return [-2,wn];"
+                "const b=document.body;if(!b)return [-1,wn];return [(b.innerText||'').length,wn];})()")
         except Exception:
             continue
+        n = info[0] if isinstance(info, list) and info else -1
         if n == 0:
             try:
                 _browser_call("Target.closeTarget", {"targetId": t["id"]})
@@ -534,7 +608,7 @@ def _blank_page_cleanup(pages):
                 pass
 
 
-def _find_chat_page(pages, chat_id, name, key=None):
+def _find_chat_page(pages, chat_id, name, key=None, require_native=False):
     """已有同会话窗口就直接复用（按 URL 里的 chat_id 认），不抢别的会话已登记的窗口。"""
     if not chat_id:
         return None
@@ -546,6 +620,12 @@ def _find_chat_page(pages, chat_id, name, key=None):
             continue                        # 不抢用户主窗口/未登记的页面，只复用桥自己的浏览器窗口
         if _target_owner_key(t.get("id"), key):
             continue                        # 已登记在别的会话名下且对方桥还活着：绝不抢来改登记
+        if require_native:
+            try:
+                if not _eval_on(t, "!!window.neotix", timeout=2):
+                    continue
+            except Exception:
+                continue
         try:
             wn = _eval_on(t, "window.name") or ""
         except Exception:
@@ -680,6 +760,206 @@ def _hide_new_window(hwnd: int, home=None) -> None:
         log("把新窗口先藏到屏幕外没成功：%r" % (e,))
 
 
+def _enum_own_top_hwnds():
+    """本实例所有顶层 Chrome_WidgetWin_1 窗口（不要求标题非空、不要求可见）。"""
+    if os.name != "nt":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u32 = ctypes.windll.user32
+        own = set(_own_pids())
+        if not own:
+            return []
+        out = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _cb(hwnd, _lp):
+            pid = wintypes.DWORD(0)
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value in own and u32.IsWindow(hwnd):
+                out.append(hwnd)
+            return True
+
+        u32.EnumWindows(_cb, 0)
+        return out
+    except Exception:
+        return []
+
+
+def _eval_ws_once(ws, expr, timeout=5):
+    _eval_ws_once._id = getattr(_eval_ws_once, "_id", 0) + 1
+    mid = _eval_ws_once._id
+    ws.send(json.dumps({"id": mid, "method": "Runtime.evaluate",
+                        "params": {"expression": expr, "returnByValue": True}}))
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        m = json.loads(ws.recv())
+        if m.get("id") == mid:
+            res = m.get("result") or {}
+            if "exceptionDetails" in res:
+                return None
+            return (res.get("result") or {}).get("value")
+    raise TimeoutError("Runtime.evaluate 超时")
+
+
+def _create_native_window_for_key(open_url: str, key=None, timeout=20.0):
+    """用浏览器级 CDP Target.createTarget 开一个「豆包原生窗口」，返回 (page_dict, hwnd, targetId)。
+
+    2026-12-25 本地多会话真并发核心实现：
+    - 必须用 background=False 创建：background=True 的原生窗口会被 Chromium 后台节流，
+      React 正文迟迟不渲染（实测 12~25 秒仍 innerText=0）。
+    - 全局互斥锁「只包住」 createTarget + 找 HWND + 挪到屏幕外（约 1~3 秒），
+      后续等 neotix/contenteditable 就绪全部放到锁外并发进行，绝不让一个慢窗口卡住其他机器人。
+    - 页面就绪盯 window.neotix 与 [contenteditable="true"]（不盯 innerText，刚开窗口正文可为空）。
+    - 本地模式下绝不退回外部 Doubao.exe --new-window（那是无 neotix 的豆包浏览器窗口，
+      只会跑成云电脑，且外部进程会写 D:\\doubao\\app\\debug.log 触发安全策略）。
+    """
+    native_url = "chrome://doubao-chat/chat"
+    wc = str(WANT_CHAT or "").strip()
+    if wc.isdigit():
+        native_url = "chrome://doubao-chat/chat/" + wc
+    elif open_url:
+        m = re.search(r"(?:doubao|chrome)://doubao-chat(/chat(?:/[0-9]+)?)", open_url)
+        if m and m.group(1) != "/chat":
+            native_url = "chrome://doubao-chat" + m.group(1)
+
+    target_name = _win_name(key)
+    tid = ""
+    hwnd = 0
+    t_ws = None
+    parked = False
+
+    # ---- 阶段 1：短锁内开窗口并立刻挪到屏幕外（不最小化） ----
+    with _WindowCreateLock("DoubaoBridgeWinCreate_%d" % DOUBAO_PORT, timeout=30.0):
+        before = set(_enum_own_top_hwnds()) if os.name == "nt" else set()
+        other_hwnds = _registered_hwnds(exclude_key=key)
+        res = _browser_call("Target.createTarget",
+                            {"url": native_url, "newWindow": True, "background": False})
+        tid = (res or {}).get("targetId") or ""
+        if not tid:
+            raise RuntimeError("Target.createTarget 未返回 targetId")
+
+        # 找窗口系统句柄：最多等 6 秒，找到即挪屏幕外（带 y=_OFF_Y，不抢焦点）
+        th0 = time.time()
+        home = None
+        while time.time() - th0 < 6.0:
+            if os.name != "nt":
+                break
+            try:
+                import ctypes
+                from ctypes import wintypes
+                u32 = ctypes.windll.user32
+                cand = [h for h in _enum_own_top_hwnds()
+                        if h not in before and h not in other_hwnds]
+                if cand:
+                    hwnd = cand[0]
+                    r = wintypes.RECT()
+                    u32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(r))
+                    w0 = max(r.right - r.left, 1100)
+                    h0 = max(r.bottom - r.top, 820)
+                    home = (r.left if 0 <= r.left < 5000 else 60, 60,
+                            (r.left if 0 <= r.left < 5000 else 60) + w0,
+                            60 + h0)
+                    parked = bool(_show_offscreen_quiet(hwnd, tid, home))
+                    if parked:
+                        break
+            except Exception:
+                pass
+            time.sleep(0.15)
+
+        # 开启焦点仿真（窗口在屏幕外也能正常激活编辑器与跑沙盒）
+        try:
+            pages0 = requests.get(CDP + "/json/list", timeout=3).json()
+            tp0 = next((x for x in pages0 if x.get("id") == tid), None)
+            if tp0 and tp0.get("webSocketDebuggerUrl"):
+                t_ws = websocket.create_connection(tp0["webSocketDebuggerUrl"], suppress_origin=True,
+                                                   max_size=None, timeout=6)
+                t_ws.send(json.dumps({"id": 999999, "method": "Emulation.setFocusEmulationEnabled",
+                                      "params": {"enabled": True}}))
+                t_ws.recv()
+        except Exception:
+            t_ws = None
+
+    # ---- 阶段 2：锁外并发等 neotix + contenteditable 就绪 ----
+    t0 = time.time()
+    ready = False
+    t_found = None
+    last_state = ""
+    while time.time() - t0 < timeout:
+        try:
+            pages = requests.get(CDP + "/json/list", timeout=3).json()
+            t = next((x for x in pages if x.get("id") == tid), None)
+            if not t:
+                raise RuntimeError("目标窗口已被关闭")
+            t_found = t
+            # 连接断了或还没建就连上
+            if t_ws is None:
+                t_ws = websocket.create_connection(t["webSocketDebuggerUrl"], suppress_origin=True,
+                                                   max_size=None, timeout=5)
+                try:
+                    t_ws.send(json.dumps({"id": 999999, "method": "Emulation.setFocusEmulationEnabled",
+                                          "params": {"enabled": True}}))
+                    t_ws.recv()
+                except Exception:
+                    pass
+            t_ws.settimeout(4)
+            expr = ("(()=>{const ed=!!document.querySelector('[contenteditable=\"true\"]');"
+                    "const neo=!!window.neotix;"
+                    "if(neo){window.name=%s;}"
+                    "return JSON.stringify({neo:neo,ed:ed,wn:window.name,href:location.href.slice(0,60),"
+                    "rs:document.readyState});})()") % json.dumps(target_name)
+            raw = _eval_ws_once(t_ws, expr, timeout=4)
+            if isinstance(raw, str) and raw:
+                last_state = raw
+                d = json.loads(raw)
+                if d.get("neo") and d.get("ed") and d.get("wn") == target_name:
+                    ready = True
+                    break
+        except Exception as e:
+            last_state = "err:" + str(e)[:80]
+            # 断线重连一次
+            try:
+                if t_ws is not None:
+                    t_ws.close()
+            except Exception:
+                pass
+            t_ws = None
+        time.sleep(0.4)
+
+    if t_ws is not None:
+        try:
+            t_ws.close()
+        except Exception:
+            pass
+
+    if t_found is None:
+        raise RuntimeError("原生窗口 %d 秒未出现在页面列表：%s" % (int(timeout), native_url))
+    # neotix 已就绪但 contenteditable 略慢的情况仍允许复用（上层 send 会等编辑器）；
+    # 连 neotix 都没有才判定失败并关掉这个废窗口。
+    neo_ok = False
+    try:
+        neo_ok = bool(_eval_on(t_found, "!!window.neotix", timeout=4))
+    except Exception:
+        neo_ok = False
+    if not ready and not neo_ok:
+        try:
+            _browser_call("Target.closeTarget", {"targetId": tid})
+        except Exception:
+            pass
+        raise RuntimeError("原生窗口 %d 秒未就绪 neotix（末态 %s）" % (int(timeout), last_state[:120]))
+
+    # 最后再原子补一次 window.name（防止路由晚到把名字清掉）
+    try:
+        _eval_on(t_found, "(window.name=%s, window.name)" % json.dumps(target_name), timeout=4)
+    except Exception:
+        pass
+    _save_win(t_found["id"], hwnd or None, key=key, native=True)
+    log("原生本地窗口已就绪：win_key=%s target=%s hwnd=%s offscreen=%s ready=%s (%.1fs)" %
+        (_safe_key(key) or "default", t_found["id"][:8], hwnd, parked, ready, time.time() - t0))
+    return t_found, hwnd, tid
+
+
 def own_window(pages, key=None, create=True):
     """返回这个会话专用窗口对应的页面；还没有就新开一个（后台打开，不抢焦点）。
 
@@ -688,6 +968,16 @@ def own_window(pages, key=None, create=True):
     """
     k = _safe_key(key)
     name = _win_name(key)
+    _exec_local = (os.environ.get("DOUBAO_EXEC_MODE") or "local").strip().lower() != "cloud"
+
+    def _native_ok(t):
+        if not _exec_local:
+            return True
+        try:
+            return bool(_eval_on(t, "!!window.neotix", timeout=2))
+        except Exception:
+            return False
+
     rec = {}
     try:
         with open(_win_file(key), encoding="utf-8") as f:
@@ -696,36 +986,47 @@ def own_window(pages, key=None, create=True):
         rec = {}
     saved = rec.get("targetId") or ""
     saved_hwnd = int(rec.get("hwnd") or 0)
-    if saved and saved_hwnd and _is_browser_window(saved_hwnd):
+    if saved and saved_hwnd and ((rec.get("native") and _is_own_pid_hwnd(saved_hwnd)) or (not _exec_local and not rec.get("native") and _is_browser_window(saved_hwnd))):
         for t in pages:
-            if t.get("id") == saved:
+            if t.get("id") == saved and _native_ok(t):
                 _save_win(t["id"], None, key=key)
                 return t
+    elif saved and _exec_local and not rec.get("native"):
+        log("旧登记窗口不是原生本地窗口（native=false），改用原生窗口接管本会话（旧窗口保留不动）")
     for t in pages:
         if not _registered_browser_target(t.get("id") or ""):
-            continue                        # 不抢用户主窗口；只认已登记的豆包浏览器窗口
+            continue                        # 不抢用户主窗口；只认已登记的豆包窗口
         try:
-            if _eval_on(t, "window.name") == name:
-                _save_win(t["id"], key=key)
+            if _eval_on(t, "window.name") == name and _native_ok(t):
+                _save_win(t["id"], key=key, native=True if _exec_local else None)
                 return t
         except Exception:
             pass
     # 2026-12-21：优先复用这个会话已经开着的窗口，避免每次都新开导致窗口越堆越多、
     # 也避免新开失败时白等 45 秒才退回共用窗口。
-    t = _find_chat_page(pages, WANT_CHAT, name, key)
+    t = _find_chat_page(pages, WANT_CHAT, name, key, require_native=_exec_local)
     if t:
         return t
     if not create:
         raise RuntimeError("这个会话还没有自己的窗口")
 
-    # 分身、以及按会话新开的窗口，都最小化：不在屏幕上露面。
+    # 分身、以及按会话新开的窗口，都尽量不在屏幕上露面。
     clone = _is_clone() or bool(k)
-    # 2026-12-22：CDP Target.createTarget 开的窗口只是空壳；单实例 URL 在不带
-    # --new-window 时又会把第二个会话开成同一窗口的新标签页。这里用 --new-window
-    # 保证每条会话一个独立顶层窗口，并用命名互斥量把并发开窗串行化，避免两个
-    # 会话同时抢到同一个新 target。
     _open_url = ("doubao://doubao-chat/chat/%s" % WANT_CHAT) if WANT_CHAT else "doubao://doubao-chat/chat"
     last = "新开的豆包窗口没有加载出来"
+    if _exec_local:
+        # 原生开窗内部自带短锁且只锁开窗+离屏，锁外并发等就绪；不在这里再包外层全局锁。
+        for _na in range(3):
+            try:
+                found, _nhwnd, _ntid = _create_native_window_for_key(_open_url, key=key, timeout=20.0)
+                return found
+            except Exception as e:
+                last = "原生窗口创建第 %d 次未成功：%s" % (_na + 1, str(e)[:180])
+                log(last)
+                time.sleep(0.5)
+        # 本地模式下不退回外部 Doubao.exe --new-window（无 neotix 会降级云电脑且触发 debug.log 写权限）
+        raise RuntimeError("本地电脑原生窗口连续 3 次创建失败，请重试本轮：" + last)
+
     with _WindowCreateLock("DoubaoBridgeWinCreate_%d" % DOUBAO_PORT, 60):
         try:
             fresh_pages = _chat_pages()
@@ -1684,69 +1985,187 @@ class Cdp:
             return ""
 
     def approve_cloud_confirm(self) -> str:
-        """云电脑模式下，豆包执行命令/读写前会在输入框上方弹「是否允许…」，
-        必须点「允许一次 Ctrl+Enter」才继续；没人点整轮卡死（12-22 20:00–20:27
-        豆包分身卡 24 分钟，watchdog 报停摆）。
+        """云电脑模式下，豆包执行命令/读写工作区外文件前会在输入框上方弹「是否允许…」。
 
-        2026-12-24 实测：旧实现只靠 CDP 鼠标坐标点叶子 span，日志显示点了但弹窗不消失。
-        现在按「纯 JS 合成 pointer/click → CDP 坐标点击 → CDP Ctrl+Enter」三级兜底，
-        每步都用 DOM 复核弹窗是否真的消失，只认「允许一次」开头的按钮（兼容
-        按钮内嵌 Ctrl+Enter 快捷键文案），不碰普通聊天气泡里的「允许」。"""
+        2026-12-25 实测新版弹窗有三个按钮：
+          本次对话允许 | 拒绝 esc | 允许一次 Ctrl+Enter
+        旧实现只认「允许一次」叶子 span，靠全页最小面积猜按钮、首选 CDP 坐标点击；
+        窗口在屏幕外/最小化或页面重绘时经常点不动，bridge.log 一秒一条「未生效」刷屏，
+        任务卡到超时（#1242 卡 13 分钟直到 WebSocket 断开）。现在：
+        - 先找可见的 [role=dialog]，只在弹窗内找 button；优先「本次对话允许」把这一类
+          权限记到当前对话，后续同类工具调用不再反复弹；没有它才退回「允许一次」。
+        - 首选 JS 直接点真正的 <button>（先 click，再退回合成 pointer/mouse 事件，
+          再退回内层 span），坐标点击和 Ctrl+Enter 只做最后兜底；不再依赖窗口可见。
+        - 成功判据是同一个弹窗（文案指纹）消失；换成新弹窗也算本次生效。
+        - 同一弹窗的失败日志最多 10 秒一条，避免刷爆日志。
+        """
         try:
             now = time.time()
-            if now - getattr(self, "_approve_ts", 0.0) < 1.0:
+            if now - getattr(self, "_approve_ts", 0.0) < 0.7:
                 return ""
             self._approve_ts = now
-            find_js = (
-                "(()=>{const e=[...document.querySelectorAll('button,[role=\"button\"],div,span,a')]"
-                ".filter(x=>{const t=((x.innerText||x.textContent||'').trim());"
-                "if(!/^允许一次/.test(t)||t.length>=24)return false;"
-                "if([...x.children].some(c=>{const ct=(c.innerText||c.textContent||'').trim();return /^允许一次/.test(ct)&&ct.length<24}))return false;"
-                "const r=x.getBoundingClientRect(),s=getComputedStyle(x);"
-                "return s.display!=='none'&&s.visibility!=='hidden'&&r.width>8&&r.height>5&&r.width<360&&r.height<100"
-                "&&r.right>0&&r.bottom>0&&r.left<innerWidth&&r.top<innerHeight})"
-                ".sort((a,b)=>{const ra=a.getBoundingClientRect(),rb=b.getBoundingClientRect();"
-                "return ra.width*ra.height-rb.width*rb.height;})[0];"
-                "if(!e)return '';const r=e.getBoundingClientRect();const body=document.body.innerText||'';"
-                "const i=body.indexOf('是否允许');"
-                "return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2,text:i>=0?body.slice(i,i+120).replace(/\\s+/g,' '):''})})()"
-            )
+
+            find_js = r"""
+(()=>{
+  const norm = t => (t||'').replace(/\s+/g,' ').trim();
+  const vis = e => {
+    if (!e) return false;
+    const s = getComputedStyle(e), r = e.getBoundingClientRect();
+    return s.display!=='none' && s.visibility!=='hidden' && r.width>1 && r.height>1;
+  };
+  const info = (b, kind, d, sig) => {
+    const r = b.getBoundingClientRect();
+    return JSON.stringify({
+      sig, kind, btnText: norm(b.innerText||b.textContent||''),
+      x: r.left + r.width/2, y: r.top + r.height/2,
+      text: norm((d && d.innerText) || document.body.innerText || '').slice(0,160)
+    });
+  };
+  const dialogs = [...document.querySelectorAll('[role="dialog"]')].filter(vis);
+  for (let i = dialogs.length-1; i >= 0; i--) {
+    const d = dialogs[i];
+    const btns = [...d.querySelectorAll('button')].filter(b => vis(b) && !b.disabled);
+    if (!btns.length) continue;
+    const bp = btns.find(b => /^本次对话允许/.test(norm(b.innerText||b.textContent||'')));
+    const bo = btns.find(b => /^允许一次/.test(norm(b.innerText||b.textContent||'')));
+    const b = bp || bo;
+    if (!b) continue;
+    const dt = norm(d.innerText||'');
+    const sig = (d.getAttribute('aria-labelledby')||'') + '|' + dt.slice(0,100);
+    return info(b, bp ? 'persist' : 'once', d, sig);
+  }
+  // 兜底：旧版页面没有 role=dialog 时，只认靠近底部、真正可点的 <button>，
+  // 不再扫历史消息里的文本/span，避免点到旧「允许一次」空转。
+  const bs = [...document.querySelectorAll('button')].filter(b => {
+    if (!vis(b) || b.disabled) return false;
+    const t = norm(b.innerText||b.textContent||'');
+    if (!/^(本次对话允许|允许一次)/.test(t)) return false;
+    return b.getBoundingClientRect().top > innerHeight * 0.4;
+  });
+  const bp = bs.find(b => /^本次对话允许/.test(norm(b.innerText||b.textContent||'')));
+  const bo = bs.find(b => /^允许一次/.test(norm(b.innerText||b.textContent||'')));
+  const b = bp || bo;
+  if (!b) return '';
+  return info(b, bp ? 'persist' : 'once', b.closest('[role="dialog"]') || document.body,
+              'fallback|' + norm(b.innerText||'').slice(0,60));
+})()
+"""
             raw = self.js(find_js)
             if not raw:
+                self._approve_sig = ""
                 return ""
             d = json.loads(raw)
+            sig = str(d.get("sig") or "")
+            kind = str(d.get("kind") or "once")
+            prompt_text = str(d.get("text") or "")
+            if getattr(self, "_approve_sig", "") != sig:
+                self._approve_sig = sig
+                self._approve_cycle = 0
+                self._approve_lastlog = now
+                log("检测到云电脑权限弹窗，准备自动点「%s」：%s"
+                    % ("本次对话允许" if kind == "persist" else "允许一次", prompt_text[:100]))
+            self._approve_cycle = getattr(self, "_approve_cycle", 0) + 1
 
-            def _gone():
-                return not bool(self.js(find_js))
+            def _same_dialog():
+                raw2 = self.js(find_js)
+                if not raw2:
+                    return False
+                try:
+                    d2 = json.loads(raw2)
+                except Exception:
+                    return True
+                return str(d2.get("sig") or "") == sig
 
-            js_press = (
-                "(function(){const b=[...document.querySelectorAll('button,[role=\"button\"],div,span,a')]"
-                ".filter(x=>{const t=((x.innerText||x.textContent||'').trim());"
-                "if(!/^允许一次/.test(t)||t.length>=24)return false;"
-                "if([...x.children].some(c=>{const ct=(c.innerText||c.textContent||'').trim();return /^允许一次/.test(ct)&&ct.length<24}))return false;"
-                "const r=x.getBoundingClientRect(),s=getComputedStyle(x);"
-                "return s.display!=='none'&&s.visibility!=='hidden'&&r.width>8&&r.height>5&&r.width<360&&r.height<100"
-                "&&r.right>0&&r.bottom>0&&r.left<innerWidth&&r.top<innerHeight})"
-                ".sort((a,b)=>{const ra=a.getBoundingClientRect(),rb=b.getBoundingClientRect();"
-                "return ra.width*ra.height-rb.width*rb.height;})[0];if(!b)return false;"
-                "const o={bubbles:true,cancelable:true,view:window,button:0,buttons:1};"
-                "b.dispatchEvent(new PointerEvent('pointerover',Object.assign({pointerId:1,pointerType:'mouse',isPrimary:true},o)));"
-                "b.dispatchEvent(new PointerEvent('pointerdown',Object.assign({pointerId:1,pointerType:'mouse',isPrimary:true},o)));"
-                "b.dispatchEvent(new MouseEvent('mousedown',o));"
-                "b.dispatchEvent(new PointerEvent('pointerup',Object.assign({pointerId:1,pointerType:'mouse',isPrimary:true,buttons:0},o)));"
-                "b.dispatchEvent(new MouseEvent('mouseup',Object.assign({},o,{buttons:0})));"
-                "b.click();return true})()"
-            )
-            self.js(js_press)
-            time.sleep(0.25)
-            method = "JS点击" if _gone() else ""
+            click_js = r"""
+(()=>{
+  const norm = t => (t||'').replace(/\s+/g,' ').trim();
+  const vis = e => { if(!e) return false; const s=getComputedStyle(e), r=e.getBoundingClientRect();
+    return s.display!=='none' && s.visibility!=='hidden' && r.width>1 && r.height>1; };
+  const mode = __MODE__, asInner = __INNER__;
+  const okText = t => mode === 'once'
+    ? /^允许一次/.test(t)
+    : /^本次对话允许/.test(t);
+  const rank = b => { const t = norm(b.innerText||b.textContent||'');
+    if (mode === 'persist') {
+      if (/^本次对话允许/.test(t)) return 0;
+      if (/^允许一次/.test(t)) return 1;
+    } else if (/^允许一次/.test(t)) return 0;
+    return 9; };
+  const dlg = [...document.querySelectorAll('[role="dialog"]')].filter(vis).pop();
+  const bs = [...document.querySelectorAll('button')].filter(b => {
+    if (!vis(b) || b.disabled) return false;
+    const t = norm(b.innerText||b.textContent||'');
+    if (rank(b) >= 9) return false;
+    if (dlg) return b.closest('[role="dialog"]') === dlg;
+    return b.getBoundingClientRect().top > innerHeight * 0.4;
+  }).sort((a,b) => rank(a) - rank(b));
+  const btn = bs[0];
+  if (!btn) return false;
+  const inner = btn.querySelector('span.shrink-0, span');
+  const target = asInner && inner ? inner : btn;
+  try { btn.focus(); } catch(e) {}
+  target.click();
+  if (!asInner) {
+    const o={bubbles:true,cancelable:true,view:window,button:0,buttons:1};
+    target.dispatchEvent(new PointerEvent('pointerover',Object.assign({pointerId:1,pointerType:'mouse',isPrimary:true},o)));
+    target.dispatchEvent(new PointerEvent('pointerdown',Object.assign({pointerId:1,pointerType:'mouse',isPrimary:true},o)));
+    target.dispatchEvent(new MouseEvent('mousedown',o));
+    target.dispatchEvent(new PointerEvent('pointerup',Object.assign({pointerId:1,pointerType:'mouse',isPrimary:true,buttons:0},o)));
+    target.dispatchEvent(new MouseEvent('mouseup',Object.assign({},o,{buttons:0})));
+    target.click();
+  } else {
+    const o={bubbles:true,cancelable:true,view:window,button:0,buttons:1};
+    target.dispatchEvent(new PointerEvent('pointerdown',Object.assign({pointerId:1,pointerType:'mouse',isPrimary:true},o)));
+    target.dispatchEvent(new MouseEvent('mousedown',o));
+    target.dispatchEvent(new PointerEvent('pointerup',Object.assign({pointerId:1,pointerType:'mouse',isPrimary:true,buttons:0},o)));
+    target.dispatchEvent(new MouseEvent('mouseup',Object.assign({},o,{buttons:0})));
+    target.click();
+  }
+  return true;
+})()
+"""
+
+            def _js_click(mode, inner):
+                expr = (click_js
+                        .replace("__MODE__", json.dumps(mode))
+                        .replace("__INNER__", "true" if inner else "false"))
+                try:
+                    return bool(self.js(expr))
+                except Exception:
+                    return False
+
+            method = ""
+            # 1) JS 点真正的 <button>（首选：不依赖窗口可见/焦点）
+            _js_click(kind, False)
+            time.sleep(0.30)
+            if not _same_dialog():
+                method = "JS按钮点击-" + ("本次对话允许" if kind == "persist" else "允许一次")
+            # 2) JS 点内层 span（兼容事件绑在子节点上的版本）
             if not method:
-                self._click_xy(d["x"], d["y"])
-                time.sleep(0.35)
-                if _gone():
-                    method = "坐标点击"
+                _js_click(kind, True)
+                time.sleep(0.30)
+                if not _same_dialog():
+                    method = "JS内层点击-" + ("本次对话允许" if kind == "persist" else "允许一次")
+            # 3) 若「本次对话允许」没反应而弹窗还在，退回「允许一次」至少别卡死
+            if not method and kind == "persist":
+                _js_click("once", False)
+                time.sleep(0.30)
+                if not _same_dialog():
+                    method = "JS按钮点击-允许一次(兜底)"
+            # 4) CDP 坐标点击（窗口在屏外/遮挡时仍可能失灵，故排后面）
             if not method:
-                # 界面按钮标注的快捷键 Ctrl+Enter；不走鼠标命中测试，离屏/遮挡也能生效
+                try:
+                    raw2 = self.js(find_js)
+                    d2 = json.loads(raw2) if raw2 else {}
+                    if d2 and str(d2.get("sig") or "") == sig:
+                        self._click_xy(d2["x"], d2["y"])
+                        time.sleep(0.35)
+                        if not _same_dialog():
+                            method = "坐标点击"
+                except Exception:
+                    pass
+            # 5) 快捷键 Ctrl+Enter（界面按钮标注；不走鼠标命中测试）
+            if not method:
                 for _t, _k, _c, _vk, _mod in (
                     ("rawKeyDown", "Control", "ControlLeft", 17, 2),
                     ("keyDown", "Enter", "Enter", 13, 2),
@@ -1759,63 +2178,187 @@ class Cdp:
                                "nativeVirtualKeyCode": _vk, "modifiers": _mod})
                     time.sleep(0.04)
                 time.sleep(0.35)
-                if _gone():
+                if not _same_dialog():
                     method = "Ctrl+Enter"
+
             if method:
-                log("已自动允许（%s，云电脑确认）：%s" % (method, (d.get("text") or "")[:100]))
+                log("已自动允许（%s）：%s" % (method, prompt_text[:100]))
+                self._approve_sig = ""
                 return "clicked"
-            log("检测到「允许一次」但自动点击未生效，下一轮重试：%s" % ((d.get("text") or "")[:100]))
+            if now - getattr(self, "_approve_lastlog", 0.0) >= 10.0:
+                self._approve_lastlog = now
+                log("检测到权限弹窗但自动点击仍未生效（第 %d 轮，%s）：%s"
+                    % (getattr(self, "_approve_cycle", 0), d.get("btnText") or "", prompt_text[:100]))
             return ""
         except Exception as e:
-            log("自动点「允许一次」失败：%r" % (e,))
+            log("自动点云电脑权限弹窗失败：%r" % (e,))
             return ""
 
 
-    def ensure_local_mode(self, timeout=6.0) -> str:
-        """会话若停在「工作 · 云电脑」，发送前切回「工作 · LAPTOP-…」。
-        云电脑默认「按需确认」每跑命令都要人点（12-22 用户要求改回之前的本地电脑）；
-        本地电脑模式无需确认。"""
-        try:
-            def _chip():
-                return (self.js(
-                    "(()=>{const b=document.querySelector('[data-testid=\"chat_input_action_mode\"]');"
-                    "return b?(b.innerText||'').trim():''})()") or "").strip()
+    _LOCAL_ENV_JS = r"""
 
-            chip = _chip()
-            if not chip or ("云电脑" not in chip):
-                return chip
+(async () => {
+  const out = {ok:false, chip:'', localDeviceId:'', appId:0, scopes:[], selOk:false, runtimeType:null, sandboxReady:false, sandboxStatus:'', hasNeotix:false, err:''};
+  try {
+    out.chip = ((document.querySelector('[data-testid="chat_input_action_mode"]')||{}).innerText || '').trim();
+    out.hasNeotix = typeof window.neotix !== 'undefined' && !!window.neotix;
+    const arr = window["chunk_@flow-web/desktop"];
+    if (!Array.isArray(arr)) throw new Error("no desktop chunk array");
+    let req = null;
+    arr.push([["dbk" + Date.now() + Math.random()], {}, (r) => { req = r; }]);
+    let deviceId = "", aid = 582478;
+    try {
+      const upm = req("s").uniParamsManager;
+      deviceId = upm.getParam("device_id") || "";
+      aid = Number(upm.getParam("aid")) || 582478;
+    } catch (e) {}
+    if (!deviceId) {
+      try { deviceId = JSON.parse(localStorage.getItem("client_device_info") || "{}").deviceId || ""; } catch (e) {}
+    }
+    const dc = req("rU4");
+    const container = dc.N ? dc.N() : dc.y();
+    let tok = null;
+    try { tok = req("Cq").A.RuntimeEnvironment.Service; } catch (e) {}
+    if (!tok) {
+      try { tok = req("nP6").E("agent.runtime-environment.service"); } catch (e) {}
+    }
+    const svc = tok ? (container.getAsync ? await container.getAsync(tok) : container.get(tok)) : null;
+    if (svc && !deviceId) deviceId = svc.getState("__dbask_probe__").localDeviceId || "";
+    out.localDeviceId = deviceId;
+    out.appId = aid;
+    if (!deviceId) throw new Error("localDeviceId empty");
+    const sel = {deviceId: deviceId, runtimeType: 2, appId: aid};
 
-            def _center(el_js):
-                raw = self.js(
-                    "(()=>{const e=%s;if(!e)return '';const r=e.getBoundingClientRect();"
-                    "return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2})})()" % el_js)
-                return json.loads(raw) if raw else None
+    const scopes = [];
+    const addScope = (v) => {
+      v = String(v || "").trim();
+      if (v && v.length <= 128 && scopes.indexOf(v) < 0) scopes.push(v);
+    };
+    const m = (location.href || "").match(/\/chat\/(\d{6,})/);
+    if (m) addScope(m[1]);
+    const getSt = (name) => {
+      for (const mid of ["oi", "Qwv"]) {
+        try {
+          const m = req(mid);
+          if (m && typeof m.B === "function") {
+            const v = m.B(name);              // oi.B 直接返回 state 对象
+            if (v) return (typeof v.getState === "function") ? v.getState() : v;
+          }
+          if (m && typeof m.Q === "function") {
+            const st = m.Q(name);
+            if (st && st.getState) return st.getState();
+          }
+        } catch (e) {}
+      }
+      return null;
+    };
+    try {
+      const cv = (getSt("chatViewCoreStore") || {}).currentChatViewConfig || {};
+      for (const k of ["chatKey", "chatId", "localChatId", "localConversationId", "conversationId"]) {
+        if (typeof cv[k] === "string") addScope(cv[k]);
+      }
+    } catch (e) {}
+    try {
+      const ci = getSt("chatInputStore") || {};
+      for (const k of Object.keys(ci)) {
+        if (/^(chatId|chatKey|scopeId|conversationId|draftId|localChatId|inputConversationKey)$/i.test(k) && typeof ci[k] === "string") addScope(ci[k]);
+      }
+    } catch (e) {}
+    out.scopes = scopes.slice(0, 8);
 
-            d = _center("document.querySelector('[data-testid=\"chat_input_action_mode\"]')")
-            if not d:
-                return chip
-            self._click_xy(d["x"], d["y"])
-            time.sleep(0.6)
-            d = _center(
-                "[...document.querySelectorAll('[role=menuitem]')]"
-                ".filter(e=>{const t=(e.innerText||'').trim();const r=e.getBoundingClientRect();"
-                "return r.width>50&&r.height>20&&(t.includes('LAPTOP')||t.includes('本地电脑'))}).pop()")
-            if not d:
-                log("切回本地电脑：没找到菜单项（当前 %s）" % chip)
-                return chip
-            self._click_xy(d["x"], d["y"])
-            t0 = time.time()
-            while time.time() - t0 < timeout:
-                time.sleep(0.25)
-                cur = _chip()
-                if ("LAPTOP" in cur) or ("本地电脑" in cur):
-                    log("工作环境从「云电脑」切回「%s」" % cur)
-                    return cur
-            log("切回本地电脑没生效：%s" % (_chip() or "?"))
-            return _chip()
-        except Exception as e:
-            log("切回本地电脑失败：%r" % (e,))
-            return ""
+    let eT = null;
+    try { eT = req("QY").t; } catch (e) {}
+    for (const s of out.scopes) {
+      if (eT) { try { eT(s, sel); } catch (e) {} }
+      if (svc) { try { svc.applySyncedSelection(s, sel); } catch (e) {} }
+    }
+    const primary = m ? m[1] : (out.scopes[0] || "");
+    if (svc && primary && typeof svc.applySelection === "function") {
+      try { await svc.applySelection(primary, sel, {source: "task_runtime_env_button_select"}); } catch (e) {}
+    }
+
+    try {
+      const sbCtrl = req("TSj").sandboxEnvironmentController;
+      let sb = await sbCtrl.query();
+      if (!sb || !sb.isReady) {
+        if (!window.__dbaskSbUpdateAt || Date.now() - window.__dbaskSbUpdateAt > 30000) {
+          window.__dbaskSbUpdateAt = Date.now();
+          try { sbCtrl.requestUpdate(); } catch (e) {}
+        }
+        const t0 = Date.now();
+        while (Date.now() - t0 < 15000) {
+          await new Promise(r => setTimeout(r, 800));
+          try { sb = await sbCtrl.query(); if (sb && sb.isReady) break; } catch (e) {}
+        }
+      }
+      out.sandboxReady = !!(sb && sb.isReady);
+      out.sandboxStatus = sb ? (sb.status || "") : "";
+    } catch (e) { out.sandboxStatus = "err:" + String(e); }
+
+    let rt = null, localOk = false;
+    if (svc) {
+      for (const s of out.scopes) {
+        try {
+          const st = svc.getState(s);
+          if (st && st.selection) {
+            rt = st.selection.runtimeType;
+            if (rt === 2) localOk = true;
+          }
+        } catch (e) {}
+      }
+    }
+    out.runtimeType = rt;
+    out.selOk = localOk;
+    out.chip = ((document.querySelector('[data-testid="chat_input_action_mode"]')||{}).innerText || '').trim();
+    out.ok = !!(out.hasNeotix && out.sandboxReady && (localOk || /本地电脑|LAPTOP/.test(out.chip)));
+  } catch (e) { out.err = String(e); }
+  return out;
+})()
+"""
+
+    def _eval_async(self, expr: str, timeout: float = 25.0):
+        """执行返回 Promise 的页面表达式并等结果（局部会话原生服务调用需要 await）。"""
+        r = self.call("Runtime.evaluate", {"expression": expr, "awaitPromise": True,
+                                           "returnByValue": True}, timeout=timeout) or {}
+        res = r.get("result") or {}
+        if isinstance(res, dict) and "result" not in res and "value" in res:
+            return res.get("value")
+        return (res.get("result") or {}).get("value")
+
+    def ensure_local_mode(self, timeout=8.0) -> str:
+        """切到真正的「本地电脑」（runtimeType=2）并确认本地沙盒已就绪。
+
+        2026-12-25 重写：不再用屏幕外坐标点菜单（屏幕外菜单弹层打不开/落错位置），改为直接调用
+        豆包原生 DI 服务 RuntimeEnvironment.Service.applySyncedSelection / applySelection 写入
+        当前会话（含新任务草稿作用域）的 selectedDevice = {runtimeType: LocalPC(2), deviceId: 本机}，
+        并查询 sandboxEnvironmentController 确认本地沙盒 isReady=true（未就绪自动触发一次初始化）。
+        只有原生豆包窗口（带 window.neotix）支持本地沙盒；原生窗口默认就选本地电脑。
+        """
+        self.last_exec_local = False
+        t0 = time.time()
+        last_info = None
+        while True:
+            try:
+                info = self._eval_async(self._LOCAL_ENV_JS, timeout=22.0)
+            except Exception as e:
+                info = {"err": repr(e), "chip": ""}
+            last_info = info or {}
+            chip = (last_info.get("chip") or "").strip()
+            if last_info.get("ok"):
+                self.last_exec_local = True
+                log("本地电脑已就绪（原生沙盒 %s，runtimeType=%s，scope 数 %d，chip=%s）" %
+                    (last_info.get("sandboxStatus") or "READY", last_info.get("runtimeType"),
+                     len(last_info.get("scopes") or []), chip or "本地电脑"))
+                return chip or "本地电脑"
+            if time.time() - t0 >= timeout:
+                break
+            time.sleep(0.4)
+        last_info = last_info or {}
+        log("本地电脑就绪检查未过：hasNeotix=%s sandbox=%s(%s) selOk=%s chip=%s err=%s" % (
+            last_info.get("hasNeotix"), last_info.get("sandboxStatus"),
+            last_info.get("sandboxReady"), last_info.get("selOk"),
+            last_info.get("chip"), str(last_info.get("err"))[:120]))
+        return (last_info.get("chip") or "").strip()
 
     _PERM_JS_PRESS = (
         "(function(b){if(!b)return false;"
@@ -1885,6 +2428,35 @@ class Cdp:
 
         def _ls_ok(md):
             return (md == ls_expect) if want_full else (md in ("ask_risky", "always_ask"))
+
+        # 2026-12-25：优先直接写豆包权限状态 store（Ccw），不依赖工具栏按钮在离屏窗口里的布局。
+        try:
+            pm_js = """
+(() => {
+  try {
+    const arr = window["chunk_@flow-web/desktop"];
+    let req = null;
+    arr.push([["dbkp" + Date.now() + Math.random()], {}, (r) => { req = r; }]);
+    if (!req.m["Ccw"]) return "";
+    const wantFull = %s;
+    const mode = wantFull ? "always_allow" : "ask_risky";
+    const st = req("Ccw").R.getState();
+    st.setMode(mode);
+    if (wantFull) { try { st.markAlwaysAllowConfirmed(); } catch (e) {} }
+    let cur = st.mode;
+    try { if (req("Ccw").k) cur = req("Ccw").k() || cur; } catch (e) {}
+    cur = cur || mode;
+    try { localStorage.setItem("doubao-authorization-mode", JSON.stringify({mode: cur, confirmedAlwaysAllow: true})); } catch (e) {}
+    return cur;
+  } catch (e) { return ""; }
+})()
+""" % ("true" if want_full else "false")
+            cur_pm = self.js(pm_js) or ""
+            if _ls_ok(cur_pm):
+                log("权限已切到「%s」（权限状态 store 直设，当前=%s）" % (target_label, cur_pm))
+                return target_label
+        except Exception as e:
+            log("权限 store 直设异常，退回界面菜单方式：%r" % (e,))
 
         try:
             chip0 = (self.js(
@@ -2055,7 +2627,7 @@ class Cdp:
         旧写法搜 document.body.innerText：聊天正文里只要出现这五个字（比如让豆包分析这段报错），
         就被误判成「本地电脑被占」，白白退避 5+15+30 秒后报 no-button。"""
         try:
-            return bool(self.js(
+            txt = self.js(
                 "(()=>{const sels='[role=alert],[role=status],[data-sonner-toast],'"
                 "+'[class*=toast],[class*=Toast]';"
                 "const es=[...document.querySelectorAll(sels)];"
@@ -2063,8 +2635,12 @@ class Cdp:
                 "if(r.width<20||r.height<10)continue;"
                 "if(e.closest('[data-testid=receive_message],[data-testid=send_message],.message_text_content'))continue;"
                 "const t=(e.innerText||'').trim();"
-                "if(t.length<=120&&(t.includes('请稍后再试')||t.includes('稍后重试')))return true;}"
-                "return false})()"))
+                "if(t.length<=120&&(t.includes('请稍后再试')||t.includes('稍后重试')))return t;}"
+                "return ''})()")
+            if txt:
+                log("页面浮层提示（触发退避）：%s" % str(txt)[:120])
+                return True
+            return False
         except Exception:
             return False
 
@@ -2073,6 +2649,31 @@ class Cdp:
         self._focus_editor()
         self.clear_editor()
         self.call("Input.insertText", {"text": text})
+        # 2026-12-25：必须确认文字真进了输入框！实测编辑器刚重挂载或工具栏重渲染时 Input.insertText
+        # 会被吞，输入框仍是空的，随后点按钮后查「草稿没了」永远为真，误报 clicked 却其实发了个空消息。
+        want_len = len((text or "").strip())
+        need_min = max(1, min(6, want_len)) if want_len else 1
+        inserted_ok = False
+        for _ins in range(5):
+            got_txt = (self.js(
+                "(()=>{const es=[...document.querySelectorAll('[contenteditable=\"true\"]')]"
+                ".filter(e=>e.getBoundingClientRect().width>40);"
+                "const e=es.length?es[es.length-1]:null;return e?(e.innerText||'').trim():''})()") or "").strip()
+            got_compact = re.sub(r"\s+", "", got_txt)
+            if len(got_compact) >= need_min:
+                inserted_ok = True
+                break
+            time.sleep(0.25)
+            self._focus_editor()
+            # 先清一次残留（若有半截文本）再重插，避免重复叠加半截内容
+            try:
+                self.clear_editor()
+            except Exception:
+                pass
+            self.call("Input.insertText", {"text": text})
+        if not inserted_ok:
+            log("输入框多次写入仍为空（共需 %d 字），不点发送，直接报 no-button 交由上层重试" % want_len)
+            return "no-button"
         # 空输入框时发送按钮是隐藏的，插入文字后前端要一拍才渲染出来，
         # 所以这里轮询最多 4 秒，别只 sleep 一次就点（会拿到 no-button）。
         for _ in range(20):
@@ -2114,14 +2715,23 @@ class Cdp:
         """先试云电脑：它能和别的会话同时生成，不抢本地电脑（基础套餐没有这项，
         ensure_cloud_mode 找不到菜单项就会留在本地电脑）。留在本地电脑时，
         「请稍后再试」按 BUSY_BACKOFF 退避重试，草稿每次重写，不再一撞就放弃。"""
-        if (os.environ.get("DOUBAO_EXEC_MODE") or "").strip().lower() == "local":
-            self.ensure_local_mode()
-        else:
+        # 2026-12-25 起默认「本地电脑」（原生窗口支持多会话本地真并发，互不抢占）；
+        # 只有显式设置 DOUBAO_EXEC_MODE=cloud 才切云电脑。
+        if (os.environ.get("DOUBAO_EXEC_MODE") or "local").strip().lower() == "cloud":
             self.ensure_cloud_mode()
-        _chip_txt = (self.js(
-            "(()=>{const b=document.querySelector('[data-testid=chat_input_action_mode]');"
-            "return b?(b.innerText||'').trim():''})()") or "").strip()
-        self.last_exec_mode = ("local" if ("本地电脑" in _chip_txt or "LAPTOP-" in _chip_txt) else "cloud")
+            _chip_txt = (self.js(
+                "(()=>{const b=document.querySelector('[data-testid=chat_input_action_mode]');"
+                "return b?(b.innerText||'').trim():''})()") or "").strip()
+            self.last_exec_mode = ("cloud" if "云电脑" in _chip_txt else "local")
+        else:
+            self.ensure_local_mode()
+            _chip_txt = (self.js(
+                "(()=>{const b=document.querySelector('[data-testid=chat_input_action_mode]');"
+                "return b?(b.innerText||'').trim():''})()") or "").strip()
+            if getattr(self, "last_exec_local", False):
+                self.last_exec_mode = "local"
+            else:
+                self.last_exec_mode = ("cloud" if "云电脑" in _chip_txt else "local")
         self.ensure_full_allow(perm=getattr(self, "perm", None) or PERM_MODE)
         for i, wait in enumerate((0,) + self.BUSY_BACKOFF):
             if wait:
@@ -2145,6 +2755,23 @@ class Cdp:
         校验：URL 变化或消息数归零才算切换成功。
         """
         before_url = self.js("location.href") or ""
+        # 2026-12-25：桥刚用 Target.createTarget 开出来的窗口本来就是「新工作任务」页（chrome://doubao-chat/chat），
+        # 再点一次侧栏「新工作任务」会让 ProseMirror 编辑器二次重挂载，导致紧接着 Input.insertText 写入被重置丢失。
+        # 已是无会话号且无历史回答的新任务页时直接复用，跳过重复点击。
+        try:
+            if not re.search(r"/chat/\d{6,}", before_url):
+                n_ans0 = self.js("document.querySelectorAll(" + repr(SEL_ANSWER) + ").length") or 0
+                chip0 = (self.js(
+                    "(()=>{const b=document.querySelector('[data-testid=chat_input_action_mode]');"
+                    "return b?(b.innerText||'').trim():''})()") or "").strip()
+                if n_ans0 == 0 and chip0 and ("本地" in chip0 or "云电脑" in chip0 or "LAPTOP" in chip0 or chip0):
+                    # 确认输入区已挂载（contenteditable 存在）
+                    has_ed = self.js("!!document.querySelector('[contenteditable=\"true\"]')")
+                    if has_ed:
+                        log("当前已是新工作任务空页（%s），跳过重复点侧栏新工作任务" % (chip0[:20] or "工作"))
+                        return True
+        except Exception:
+            pass
         # 只点「新工作任务」：豆包桌面版里「新对话」是纯聊天，没有读写文件/执行操作能力。
         # 侧栏可能还没渲染出来（新账号第一次打开时最明显），先等最多 3 秒、必要时展开侧栏，
         # 但绝不再退回点「新对话」——12-08 豆包2 就是这样丢掉了文件能力。
@@ -3301,6 +3928,24 @@ def _ask_inner(args) -> int:
         if not r2["stopped"]:
             break
 
+    # 2026-12-25：新任务首轮的 URL 往往要等首字出来才从 /chat 变成 /chat/<id>。
+    # 模型慢热时发送后 3.2 秒内取不到会话号，之前只在那时发一次 chat 事件就会漏报，
+    # 导致上层桥没钉住 chat_id、下一轮误以为没绑定会话而另开新对话。收尾前补读一次。
+    try:
+        _real_chat = chat_now(cdp) or ""
+    except Exception:
+        _real_chat = ""
+    if _real_chat and (_real_chat != str(cur_chat or "") or _real_chat != str(expect_chat or "")):
+        cur_chat = _real_chat
+        expect_chat = _real_chat
+        if _sreg is not None and WIN_KEY:
+            try:
+                _sreg.claim_chat(WIN_KEY, str(_real_chat))
+            except Exception:
+                pass
+        emit({"type": "chat", "chat_id": _real_chat})
+        log("收尾补报豆包会话号：%s" % _real_chat)
+
     final = answers[-1] if answers else ""
     _fvs, _imgs = [], []
     try:
@@ -3323,6 +3968,7 @@ def _ask_inner(args) -> int:
         log("文字为空但有 %d 个图片/附件，按有答案处理" % (len(_imgs) + len(_fvs)))
     emit({"type": "final", "ok": bool((final or "").strip()), "question": q,
           "answer": final, "chars": len(final or ""), "continued": rounds,
+          "chat_id": expect_chat or "",
           "bubble": norm(cdp.last_bubble())[:120]})
     if args.json:
         print(json.dumps({
@@ -3331,6 +3977,7 @@ def _ask_inner(args) -> int:
             "answer": final,
             "chars": len(final or ""),
             "continued": rounds,
+            "chat_id": expect_chat or "",
             "bubble": norm(cdp.last_bubble())[:120],
         }, ensure_ascii=False))
     elif not STREAM:
